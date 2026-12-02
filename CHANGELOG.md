@@ -2,6 +2,13 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [1.9.4] - 2026-12-02
+
+### 修复
+
+- 鼠标滚轮在编辑区和预览区之间双向同步时，改为使用源码行锚点及块内比例，不再按两侧整页百分比硬对齐；标题、公式、表格和代码块造成的高度差异不会持续累积为滚动偏差。
+- 保留顶部与底部直接对齐，并对快速连续滚轮事件使用最后一次位置；停止滚动后忽略 AvalonEdit 的延迟滚动回显，消除预览区最后一下轻微回跳。
+
 ## [1.9.3] - 2026-12-02
 
 ### 修复
@@ -487,6 +494,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[1.9.4]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.3...v1.9.4
 [1.9.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.2...v1.9.3
 [1.9.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.1...v1.9.2
 [1.9.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.0...v1.9.1

@@ -74,9 +74,13 @@ public sealed partial class PreviewWebViewService : IDisposable
               scheduled = false;
               const root = document.scrollingElement || document.documentElement;
               const maximum = Math.max(0, root.scrollHeight - root.clientHeight);
+              const source = window.wimdSourceNavigation?.viewportPosition?.(0.5) || null;
               window.chrome.webview.postMessage({
                 type: 'scroll',
-                ratio: maximum === 0 ? 0 : root.scrollTop / maximum
+                ratio: maximum === 0 ? 0 : root.scrollTop / maximum,
+                sourceLine: source?.line ?? null,
+                atTop: root.scrollTop <= 0.5,
+                atBottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 0.5
               });
             });
           }, { passive: true });
@@ -948,6 +952,20 @@ public sealed partial class PreviewWebViewService : IDisposable
     }
 
     /// <summary>
+    /// Aligns a source line with the same relative position in the preview viewport.
+    /// The page interpolates within adjacent source anchors, so large formulas and
+    /// tables do not make global scroll percentages diverge from the editor.
+    /// </summary>
+    public Task ScrollSourceLineToViewportAsync(int zeroBasedLine, double viewportRatio)
+    {
+        string line = Math.Max(0, zeroBasedLine).ToString(CultureInfo.InvariantCulture);
+        string ratio = Math.Clamp(viewportRatio, 0.05, 0.95)
+            .ToString("R", CultureInfo.InvariantCulture);
+        return ExecuteHostScriptAsync(
+            $"window.wimdSourceNavigation?.scrollLineToViewport({line}, {ratio});");
+    }
+
+    /// <summary>
     /// Keeps the source anchor inside the middle 25%-75% of the visible preview.
     /// A caret move already inside that comfort zone is a no-op; an anchor outside
     /// it is moved only to the nearest boundary, avoiding the old jump-to-top effect.
@@ -1621,9 +1639,22 @@ public sealed partial class PreviewWebViewService : IDisposable
     private void TryRaiseScrollChanged(JsonElement root)
     {
         if (root.TryGetProperty("ratio", out JsonElement ratio)
-            && ratio.TryGetDouble(out double value))
+            && ratio.TryGetDouble(out double value)
+            && double.IsFinite(value))
         {
-            ScrollRatioChanged?.Invoke(this, new PreviewScrollChangedEventArgs(value));
+            double? sourceLine = root.TryGetProperty("sourceLine", out JsonElement source)
+                && source.TryGetDouble(out double line)
+                && double.IsFinite(line)
+                && line >= 0
+                    ? line
+                    : null;
+            bool atTop = root.TryGetProperty("atTop", out JsonElement top)
+                && top.ValueKind is JsonValueKind.True;
+            bool atBottom = root.TryGetProperty("atBottom", out JsonElement bottom)
+                && bottom.ValueKind is JsonValueKind.True;
+            ScrollRatioChanged?.Invoke(
+                this,
+                new PreviewScrollChangedEventArgs(value, sourceLine, atTop, atBottom));
         }
     }
 
