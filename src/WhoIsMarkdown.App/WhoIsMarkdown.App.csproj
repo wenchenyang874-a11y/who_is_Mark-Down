@@ -11,9 +11,9 @@
     <Product>WIMD</Product>
     <AssemblyTitle>WIMD</AssemblyTitle>
     <Description>Offline-first Markdown editor with real-time preview.</Description>
-    <Version>1.9.2</Version>
-    <FileVersion>1.9.2.0</FileVersion>
-    <AssemblyVersion>1.9.2.0</AssemblyVersion>
+    <Version>1.9.3</Version>
+    <FileVersion>1.9.3.0</FileVersion>
+    <AssemblyVersion>1.9.3.0</AssemblyVersion>
     <ApplicationIcon Condition="Exists('..\..\assets\app.ico')">..\..\assets\app.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
@@ -28,6 +28,19 @@
   <ItemGroup>
     <Resource Include="Resources\preview.css" />
     <Resource Include="Resources\mermaid.min.js" />
+    <Resource Include="Resources\KaTeX\katex.min.js" />
+    <Resource Include="Resources\KaTeX\katex.min.css" />
+    <Resource Include="Resources\KaTeX\auto-render.min.js" />
+    <None Update="Resources\KaTeX\fonts\**\*">
+      <Link>KaTeX\fonts\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Update="Resources\KaTeX\LICENSE.txt">
+      <Link>KaTeX\LICENSE.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
     <Resource Include="..\..\assets\app-icon.png" Link="Resources\app-icon.png" />
     <None Include="..\..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Diagnostics\*.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

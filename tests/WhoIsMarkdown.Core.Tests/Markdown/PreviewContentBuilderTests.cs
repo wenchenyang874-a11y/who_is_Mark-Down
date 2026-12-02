@@ -18,6 +18,7 @@ public sealed class PreviewContentBuilderTests
         Assert.Null(prepared.UpdateScript);
         Assert.False(prepared.IsPatch);
         Assert.False(prepared.ContainsMermaid);
+        Assert.False(prepared.ContainsMath);
     }
 
     [Fact]
@@ -75,6 +76,28 @@ public sealed class PreviewContentBuilderTests
         Assert.Equal("existing page", prepared.NavigationHtml);
         Assert.True(prepared.ContainsMermaid);
         Assert.Equal(0, document.Pages);
+    }
+
+    [Theory]
+    [InlineData(@"正文 $\alpha$")]
+    [InlineData(@"正文 \[ x^2 + y^2 \]")]
+    [InlineData(@"<span class=""math"">\(x\)</span>")]
+    public void Prepare_MathDelimiters_EnablesLazyOfflineRenderer(string bodyHtml)
+    {
+        PreparedPreviewContent prepared = new PreviewContentBuilder().Prepare(
+            Content(bodyHtml), null, false, true, TestContext.Current.CancellationToken);
+
+        Assert.True(prepared.ContainsMath);
+    }
+
+    [Fact]
+    public void Prepare_OrdinaryDocument_DoesNotRequestMathRenderer()
+    {
+        PreparedPreviewContent prepared = new PreviewContentBuilder().Prepare(
+            Content("<p>普通正文与价格 $ 符号</p>"), null, false, true,
+            TestContext.Current.CancellationToken);
+
+        Assert.False(prepared.ContainsMath);
     }
 
     [Fact]

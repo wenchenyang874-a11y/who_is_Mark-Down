@@ -2,6 +2,18 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [1.9.3] - 2026-12-02
+
+### 修复
+
+- 预览和 PDF 导出现在会离线渲染 Markdown 行内公式、数学块、分式、上下标和矩阵等常见 LaTeX 内容；不再把 `$$ ... $$` 生成的 `\[ ... \]` 原样显示为源码。
+- 公式只在当前文档实际出现数学标记时按需加载，普通文档不加载 KaTeX；代码块中的 `$` 和 LaTeX 保持原文，不参与渲染。
+
+### 安全
+
+- 内置固定版本 KaTeX 0.16.22 及本地字体，不依赖 CDN 或运行时下载；页面仍保持 `script-src 'none'`，仅由 WebView2 宿主注入固定渲染脚本。
+- 禁用 KaTeX 不受信任命令，并限制解析尺寸、宏展开和宿主等待时间；预览完成与 PDF 导出都会等待公式及本地字体就绪。
+
 ## [1.9.2] - 2026-11-16
 
 ### 优化
@@ -475,6 +487,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[1.9.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.2...v1.9.3
 [1.9.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.1...v1.9.2
 [1.9.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.8.11...v1.9.0

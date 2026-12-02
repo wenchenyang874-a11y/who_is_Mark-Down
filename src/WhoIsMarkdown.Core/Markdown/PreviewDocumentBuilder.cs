@@ -76,7 +76,7 @@ public sealed class PreviewDocumentBuilder : IPreviewDocumentBuilder
             "script-src 'none'; " +
             $"img-src {imageSources}; " +
             "style-src 'unsafe-inline'; " +
-            "font-src data: https://wimd-fonts.invalid;";
+            "font-src data: https://wimd-fonts.invalid https://wimd-katex.invalid;";
     }
     public string GetVisibleBody(string bodyHtml)
     {

@@ -40,6 +40,13 @@ public sealed partial class PreviewWebViewService : IDisposable
     private static readonly TimeSpan MermaidIdleTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
+    /// Host-side bound for KaTeX rendering. The page also bounds its local font
+    /// wait; this outer guard keeps a broken browser profile from stalling preview
+    /// readiness or PDF export indefinitely.
+    /// </summary>
+    private static readonly TimeSpan MathIdleTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
     /// Host-side bound for the PDF image settle wait. The page bounds itself at
     /// 3 seconds, which is what keeps a dead image host from hanging the export.
     /// </summary>
@@ -368,7 +375,9 @@ public sealed partial class PreviewWebViewService : IDisposable
     private readonly IClipboardTextService clipboardTextService;
     private readonly PreviewPreparationWorker previewPreparationWorker;
     private Func<string>? mermaidLibraryLoader;
+    private Func<string>? formulaScriptLoader;
     private bool mermaidInitialized;
+    private bool formulaInitialized;
     private readonly PreviewNavigationGate navigationGate = new();
     private readonly PreviewResourceMappingState resourceMappingState = new();
     private TaskCompletionSource<bool> previewReadySource = CreatePreviewReadySource();
@@ -398,8 +407,10 @@ public sealed partial class PreviewWebViewService : IDisposable
     public PreviewWebViewService(
         WebView2 webView,
         IClipboardTextService clipboardTextService,
-        string mermaidLibraryScript)
-        : this(webView, clipboardTextService, () => mermaidLibraryScript)
+        string mermaidLibraryScript,
+        Func<string>? formulaScriptLoader = null)
+        : this(webView, clipboardTextService, () => mermaidLibraryScript,
+            contentBuilder: null, formulaScriptLoader: formulaScriptLoader)
     {
     }
 
@@ -407,12 +418,14 @@ public sealed partial class PreviewWebViewService : IDisposable
         WebView2 webView,
         IClipboardTextService clipboardTextService,
         Func<string> mermaidLibraryLoader,
-        IPreviewContentBuilder? contentBuilder = null)
+        IPreviewContentBuilder? contentBuilder = null,
+        Func<string>? formulaScriptLoader = null)
     {
         this.webView = webView ?? throw new ArgumentNullException(nameof(webView));
         this.clipboardTextService = clipboardTextService
             ?? throw new ArgumentNullException(nameof(clipboardTextService));
         this.mermaidLibraryLoader = mermaidLibraryLoader ?? throw new ArgumentNullException(nameof(mermaidLibraryLoader));
+        this.formulaScriptLoader = formulaScriptLoader;
         previewPreparationWorker = new PreviewPreparationWorker(contentBuilder);
         this.webView.DefaultBackgroundColor = Color.Transparent;
     }
@@ -468,6 +481,8 @@ public sealed partial class PreviewWebViewService : IDisposable
         // files lazily; never serialize large fonts into each appearance update.
         core.SetVirtualHostNameToFolderMapping(BundledFontCatalog.VirtualHost,
             Path.Combine(AppContext.BaseDirectory, "Fonts"), CoreWebView2HostResourceAccessKind.Allow);
+        core.SetVirtualHostNameToFolderMapping(FormulaPreviewScript.VirtualHost,
+            Path.Combine(AppContext.BaseDirectory, "KaTeX"), CoreWebView2HostResourceAccessKind.Allow);
         await RegisterHostScriptAsync(ScrollReportingScript).ConfigureAwait(true);
         await RegisterHostScriptAsync(SourceLineNavigationScript.Script).ConfigureAwait(true);
         await RegisterHostScriptAsync(HeadingFoldScript.Script).ConfigureAwait(true);
@@ -794,6 +809,7 @@ public sealed partial class PreviewWebViewService : IDisposable
         }
 
         await WaitForMermaidRenderingAsync().WaitAsync(cancellationToken).ConfigureAwait(true);
+        await WaitForFormulaRenderingAsync().WaitAsync(cancellationToken).ConfigureAwait(true);
 
         await DiagnosticLog.MeasureAsync(DiagnosticStage.PdfFontsReady,
             () => WaitForPdfFontsAsync(cancellationToken), DiagnosticWindowId).ConfigureAwait(true);
@@ -983,6 +999,7 @@ public sealed partial class PreviewWebViewService : IDisposable
         previewPreparationWorker.Dispose();
         displayedBlocks = null;
         mermaidLibraryLoader = null;
+        formulaScriptLoader = null;
         previewPageReady = false;
         navigationInProgress = false;
         navigationGate.CancelGeneratedNavigation();
@@ -1102,6 +1119,7 @@ public sealed partial class PreviewWebViewService : IDisposable
             .WaitAsync(cancellationToken).ConfigureAwait(true);
         if (!IsCurrentPreview(snapshot)) return;
         await EnsureMermaidForBodyAsync(prepared.ContainsMermaid).ConfigureAwait(true);
+        await EnsureFormulaForBodyAsync(prepared.ContainsMath).ConfigureAwait(true);
         cancellationToken.ThrowIfCancellationRequested();
         if (!IsCurrentPreview(snapshot)) return;
 
@@ -1199,6 +1217,7 @@ public sealed partial class PreviewWebViewService : IDisposable
         }
 
         await WaitForMermaidRenderingAsync().WaitAsync(cancellationToken).ConfigureAwait(true);
+        await WaitForFormulaRenderingAsync().WaitAsync(cancellationToken).ConfigureAwait(true);
         if (!IsCurrentPreview(snapshot)) return true;
         displayedBlocks = prepared.Blocks;
         committedPreview = snapshot;
@@ -1238,6 +1257,36 @@ public sealed partial class PreviewWebViewService : IDisposable
         mermaid?.Succeed();
     }
 
+    private async Task WaitForFormulaRenderingAsync()
+    {
+        if (disposed || core is null || !formulaInitialized)
+        {
+            return;
+        }
+
+        using DiagnosticOperation? math = DiagnosticLog.Current?.Begin(
+            DiagnosticStage.PreviewMathRender, DiagnosticWindowId, onlySlow: true);
+
+        // ExecuteScriptAsync does not await promises. Publish completion into a
+        // global slot and keep the outer host timeout as the final liveness guard.
+        await WebViewScriptResult.RunAsync(
+            core,
+            """
+            (() => {
+              window.wimdMathIdle = null;
+              if (!window.wimdMath) { window.wimdMathIdle = true; return; }
+              Promise.race([
+                window.wimdMath.whenIdle(),
+                new Promise(resolve => setTimeout(resolve, 8000))
+              ]).then(() => { window.wimdMathIdle = true; });
+            })();
+            """,
+            "window.wimdMathIdle",
+            MathIdleTimeout,
+            lifetimeCancellation.Token).ConfigureAwait(true);
+        math?.Succeed();
+    }
+
     private async Task EnsureMermaidForBodyAsync(bool containsMermaid)
     {
         if (mermaidInitialized || mermaidLibraryLoader is null || core is null
@@ -1261,6 +1310,31 @@ public sealed partial class PreviewWebViewService : IDisposable
 
         mermaidInitialized = true;
         mermaidLibraryLoader = null;
+    }
+
+    private async Task EnsureFormulaForBodyAsync(bool containsMath)
+    {
+        if (formulaInitialized || formulaScriptLoader is null || core is null
+            || !containsMath)
+        {
+            return;
+        }
+
+        // Register the fixed offline renderer before navigation, then apply it to
+        // the existing DOM when formulas are introduced after the first page load.
+        string script = "if (!window.wimdMath) {\n"
+            + formulaScriptLoader() + "\n}";
+        await RegisterHostScriptAsync(script).ConfigureAwait(true);
+        ThrowIfDisposed();
+        if (previewPageReady)
+        {
+            await core.ExecuteScriptAsync(script)
+                .WaitAsync(TimeSpan.FromSeconds(15), lifetimeCancellation.Token).ConfigureAwait(true);
+            ThrowIfDisposed();
+        }
+
+        formulaInitialized = true;
+        formulaScriptLoader = null;
     }
 
     private async Task RegisterHostScriptAsync(string script)
@@ -1385,6 +1459,7 @@ public sealed partial class PreviewWebViewService : IDisposable
             // still awaiting Chromium and signal the wrong request as ready.
             processingPreview = true;
             await WaitForMermaidRenderingAsync().ConfigureAwait(true);
+            await WaitForFormulaRenderingAsync().ConfigureAwait(true);
             if (latestAppearanceStyleSheet is { } latestStyle)
             {
                 await ApplyAppearanceAsync(latestStyle)

@@ -18,6 +18,7 @@ public sealed record PreparedPreviewContent(
     string? UpdateScript,
     bool IsPatch,
     bool ContainsMermaid,
+    bool ContainsMath,
     IReadOnlyList<MarkdownRenderBlock>? Blocks);
 
 public interface IPreviewContentBuilder
@@ -53,6 +54,7 @@ public sealed class PreviewContentBuilder(IPreviewDocumentBuilder? documentBuild
         cancellationToken.ThrowIfCancellationRequested();
         bool containsMermaid = content.BodyHtml.Contains("language-mermaid", StringComparison.Ordinal)
             || content.BodyHtml.Contains("class=\"mermaid\"", StringComparison.Ordinal);
+        bool containsMath = ContainsMathDelimiters(content.BodyHtml);
         // Empty previews contain a host-owned placeholder, not semantic blocks.
         // Treating that placeholder as an empty block list would erase it on patch.
         IReadOnlyList<MarkdownRenderBlock>? blocks = content.Blocks is { Count: > 0 } ? content.Blocks : null;
@@ -76,7 +78,7 @@ public sealed class PreviewContentBuilder(IPreviewDocumentBuilder? documentBuild
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new PreparedPreviewContent(page, script, patch, containsMermaid, blocks);
+        return new PreparedPreviewContent(page, script, patch, containsMermaid, containsMath, blocks);
     }
 
     public string BuildReplacement(PreviewContent content, CancellationToken cancellationToken)
@@ -86,5 +88,55 @@ public sealed class PreviewContentBuilder(IPreviewDocumentBuilder? documentBuild
         string script = PreviewUpdateScriptBuilder.Build(documentBuilder.GetVisibleBody(content.BodyHtml));
         cancellationToken.ThrowIfCancellationRequested();
         return script;
+    }
+
+    /// <summary>
+    /// KaTeX is intentionally lazy-loaded. Detect Markdig's generated math wrapper
+    /// and the delimiters present in its rendered HTML. A false positive only loads
+    /// a local resource; scripts never gain permission.
+    /// </summary>
+    internal static bool ContainsMathDelimiters(string bodyHtml)
+    {
+        ArgumentNullException.ThrowIfNull(bodyHtml);
+        if (bodyHtml.Contains("class=\"math\"", StringComparison.Ordinal)
+            || bodyHtml.Contains("$$", StringComparison.Ordinal)
+            || bodyHtml.Contains("\\[", StringComparison.Ordinal)
+            || bodyHtml.Contains("\\(", StringComparison.Ordinal)
+            || bodyHtml.Contains("\\begin{equation}", StringComparison.Ordinal)
+            || bodyHtml.Contains("\\begin{align}", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        bool hasOpeningDollar = false;
+        for (int index = 0; index < bodyHtml.Length; index++)
+        {
+            char current = bodyHtml[index];
+            if (current == '\\')
+            {
+                index++;
+                continue;
+            }
+
+            if (current is '\r' or '\n')
+            {
+                hasOpeningDollar = false;
+                continue;
+            }
+
+            if (current != '$')
+            {
+                continue;
+            }
+
+            if (hasOpeningDollar)
+            {
+                return true;
+            }
+
+            hasOpeningDollar = true;
+        }
+
+        return false;
     }
 }

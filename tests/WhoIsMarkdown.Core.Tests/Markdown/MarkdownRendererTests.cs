@@ -71,6 +71,36 @@ public sealed class MarkdownRendererTests
     }
 
     [Fact]
+    public void RenderBody_行内公式_保留Markdig数学容器()
+    {
+        string html = renderer.RenderBody("质能方程 $E=mc^2$。");
+
+        Assert.Contains("class=\"math\"", html, StringComparison.Ordinal);
+        Assert.Contains("\\(E=mc^2\\)", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RenderBody_块公式_保留供宿主离线渲染()
+    {
+        const string markdown = """
+            $$
+            \mathbf{x}=
+            \begin{bmatrix}
+            X_0\\
+            X_1
+            \end{bmatrix}
+            $$
+            """;
+
+        string html = renderer.RenderBody(markdown);
+
+        Assert.Contains("class=\"math\"", html, StringComparison.Ordinal);
+        Assert.Contains("\\[", html, StringComparison.Ordinal);
+        Assert.Contains("\\begin{bmatrix}", html, StringComparison.Ordinal);
+        Assert.Contains("\\]", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RenderBody_TaskItems_PreservePerItemSourceLineAnchors()
     {
         string html = renderer.RenderBody("- [ ] 第一项\n- [x] 第二项");

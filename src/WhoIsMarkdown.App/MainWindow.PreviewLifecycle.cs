@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows.Threading;
 using WhoIsMarkdown.App.Services;
 using WhoIsMarkdown.Core.Settings;
@@ -87,7 +88,18 @@ public partial class MainWindow
             () => ReadComponentTextResource("preview.css", "找不到预览样式资源。"), diagnosticWindowId);
         // Ordinary documents do not pay the multi-megabyte Mermaid load/parse cost.
         PreviewWebViewService service = new(Preview, clipboardTextService,
-            () => ReadComponentTextResource("mermaid.min.js", "找不到 Mermaid 离线渲染资源。"));
+            () => ReadComponentTextResource("mermaid.min.js", "找不到 Mermaid 离线渲染资源。"),
+            contentBuilder: null,
+            formulaScriptLoader: () => FormulaPreviewScript.Build(
+                ReadComponentTextResource(
+                    Path.Combine("KaTeX", "katex.min.js"),
+                    "找不到 KaTeX 离线渲染资源。"),
+                ReadComponentTextResource(
+                    Path.Combine("KaTeX", "auto-render.min.js"),
+                    "找不到 KaTeX 自动渲染资源。"),
+                ReadComponentTextResource(
+                    Path.Combine("KaTeX", "katex.min.css"),
+                    "找不到 KaTeX 样式资源。")));
         service.DiagnosticWindowId = diagnosticWindowId;
         previewService = service;
         service.ExternalNavigationFailed += PreviewService_ExternalNavigationFailed;

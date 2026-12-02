@@ -60,7 +60,7 @@ public sealed class PreviewPreparationWorkerTests
             bool navigate, bool forceBodyReplacement, CancellationToken cancellationToken)
         {
             callback(content);
-            return new(null, content.BodyHtml, false, false, null);
+            return new(null, content.BodyHtml, false, false, false, null);
         }
 
         public string BuildReplacement(PreviewContent content, CancellationToken cancellationToken) => content.BodyHtml;

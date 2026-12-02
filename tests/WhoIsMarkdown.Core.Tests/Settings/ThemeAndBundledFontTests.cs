@@ -70,10 +70,13 @@ public sealed class ThemeAndBundledFontTests
     }
 
     [Fact]
-    public void 预览策略_只额外允许安装包内置字体虚拟域()
+    public void 预览策略_只额外允许安装包字体与公式字体虚拟域()
     {
         string html = new PreviewDocumentBuilder().Build("<p>test</p>", "");
-        Assert.Contains("font-src data: https://wimd-fonts.invalid;", html, StringComparison.Ordinal);
+        Assert.Contains(
+            "font-src data: https://wimd-fonts.invalid https://wimd-katex.invalid;",
+            html,
+            StringComparison.Ordinal);
         Assert.DoesNotContain("font-src https:;", html, StringComparison.Ordinal);
         Assert.Contains("script-src &#39;none&#39;", html, StringComparison.Ordinal);
     }
