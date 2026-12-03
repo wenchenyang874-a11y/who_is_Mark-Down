@@ -209,7 +209,11 @@ public sealed class MarkdownRenderWorkerTests
 
     private sealed class CallbackRenderer(Func<string, string> callback) : IMarkdownRenderer
     {
-        public string RenderBody(string markdown, string? documentPath = null, RemoteImagePolicy? remoteImagePolicy = null)
+        public string RenderBody(
+            string markdown,
+            string? documentPath = null,
+            RemoteImagePolicy? remoteImagePolicy = null,
+            string? localImageCacheToken = null)
             => callback(markdown);
     }
 }

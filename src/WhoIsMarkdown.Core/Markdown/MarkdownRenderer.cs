@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Markdig;
+using Markdig.Extensions.AutoIdentifiers;
 using Markdig.Renderers;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
@@ -39,6 +40,10 @@ public sealed class MarkdownRenderer : IMarkdownRenderer
         this.htmlSanitizer = htmlSanitizer
             ?? throw new ArgumentNullException(nameof(htmlSanitizer));
         pipeline = CoreOperationTrace.Measure("MarkdownPipelineBuild", () => new MarkdownPipelineBuilder()
+            // GitHub-style identifiers retain Unicode heading text. The default
+            // ASCII-only identifier produced generic IDs such as "section-1", so
+            // common Chinese table-of-contents links could never find their target.
+            .UseAutoIdentifiers(AutoIdentifierOptions.GitHub)
             .UseAdvancedExtensions()
             .UsePragmaLines()
             .Build());
@@ -47,20 +52,28 @@ public sealed class MarkdownRenderer : IMarkdownRenderer
     public string RenderBody(
         string markdown,
         string? documentPath = null,
-        RemoteImagePolicy? remoteImagePolicy = null)
-        => RenderDocument(markdown, documentPath, remoteImagePolicy).BodyHtml;
+        RemoteImagePolicy? remoteImagePolicy = null,
+        string? localImageCacheToken = null)
+        => RenderDocument(markdown, documentPath, remoteImagePolicy, localImageCacheToken).BodyHtml;
 
     public MarkdownRenderResult RenderDocument(
         string markdown,
         string? documentPath = null,
-        RemoteImagePolicy? remoteImagePolicy = null)
-        => RenderDocument(markdown, documentPath, remoteImagePolicy, CancellationToken.None);
+        RemoteImagePolicy? remoteImagePolicy = null,
+        string? localImageCacheToken = null)
+        => RenderDocument(
+            markdown,
+            documentPath,
+            remoteImagePolicy,
+            CancellationToken.None,
+            localImageCacheToken);
 
     public MarkdownRenderResult RenderDocument(
         string markdown,
         string? documentPath,
         RemoteImagePolicy? remoteImagePolicy,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? localImageCacheToken = null)
     {
         ArgumentNullException.ThrowIfNull(markdown);
         lock (renderGate)
@@ -140,7 +153,11 @@ public sealed class MarkdownRenderer : IMarkdownRenderer
         string Rewrite(string html)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string rewritten = imageUrlResolver.RewriteGeneratedHtml(html, documentPath, remoteImagePolicy);
+            string rewritten = imageUrlResolver.RewriteGeneratedHtml(
+                html,
+                documentPath,
+                remoteImagePolicy,
+                localImageCacheToken);
             cancellationToken.ThrowIfCancellationRequested();
             return rewritten;
         }

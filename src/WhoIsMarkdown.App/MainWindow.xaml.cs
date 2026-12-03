@@ -503,6 +503,12 @@ public partial class MainWindow : Window
         previewRenderPending = true;
         previewCancellation = new CancellationTokenSource();
         long version = ++previewVersion;
+        // F5 and document replacement can change an image on disk without changing
+        // its Markdown URL. Give this one full render an opaque local-resource token;
+        // ordinary incremental typing keeps URLs stable and avoids reloading images.
+        string? localImageCacheToken = forceBodyReplacement
+            ? Guid.NewGuid().ToString("N")
+            : null;
         RemoteImagePolicy remoteImagePolicy = CreateRemoteImagePolicy();
         _ = RefreshPreviewAsync(
             document.FilePath,
@@ -510,6 +516,7 @@ public partial class MainWindow : Window
             version,
             synchronizePreviewToCaretWhenReady,
             forceBodyReplacement,
+            localImageCacheToken,
             previewCancellation.Token);
     }
 
@@ -523,6 +530,7 @@ public partial class MainWindow : Window
         long version,
         bool synchronizePreviewToCaretWhenReady,
         bool forceBodyReplacement,
+        string? localImageCacheToken,
         CancellationToken cancellationToken)
     {
         long diagnosticGeneration = detailedRenderGeneration;
@@ -539,7 +547,12 @@ public partial class MainWindow : Window
             // the worker boundary; queued obsolete snapshots stay unmaterialized.
             EditorTextSnapshot snapshot = document.CaptureSnapshot();
             MarkdownRenderResult rendered = await DiagnosticLog.MeasureAsync(DiagnosticStage.MarkdownParse,
-                () => markdownRenderer.RenderSnapshotAsync(snapshot.ReadText, documentPath, remoteImagePolicy, cancellationToken)
+                () => markdownRenderer.RenderSnapshotAsync(
+                        snapshot.ReadText,
+                        documentPath,
+                        remoteImagePolicy,
+                        cancellationToken,
+                        localImageCacheToken)
                     .WaitAsync(cancellationToken), diagnosticWindowId, onlySlow: !detailed);
             cancellationToken.ThrowIfCancellationRequested();
 

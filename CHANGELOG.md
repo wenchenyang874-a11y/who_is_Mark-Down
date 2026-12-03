@@ -2,6 +2,18 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [1.9.5] - 2026-12-03
+
+### 修复
+
+- 修复本地图片在磁盘上被同名替换后，预览仍显示旧图片的问题。`F5` 或“文件 → 重新加载”现在会为本次强制重载生成本地图片缓存令牌，使 Chromium 不复用同源同文件名的旧响应，同时不影响普通输入时的增量预览。
+- 带缓存令牌的文档虚拟主机图片仍按本地文件读取并复用图片查看器；未知查询参数不会被误判为本地路径，原有目录边界与远程图片策略保持不变。
+- 修复文章内目录链接无法跳转的问题。标题 ID 改为 GitHub 兼容规则，保留中文和编号，例如 `## 1. 问题定义` 对应 `#1-问题定义`；重复标题按 `-1`、`-2` 顺序区分，不再生成通用的 `section` 锚点。导航门同时只放行当前预览文档内的片段变化，避免一次性页面许可用完后取消同页锚点。
+
+### 变更
+
+- 按用户决定，WIMD 不再按协议拦截预览链接。网页、`file:`、`data:` 和自定义协议的绝对 URI 都交给 Windows 默认处理程序；页面脚本限制保持不变，`javascript:` 与 `vbscript:` 等可执行链接仍会被清理。
+
 ## [1.9.4] - 2026-12-02
 
 ### 修复
@@ -494,6 +506,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[1.9.5]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.4...v1.9.5
 [1.9.4]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.3...v1.9.4
 [1.9.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.2...v1.9.3
 [1.9.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.1...v1.9.2

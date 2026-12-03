@@ -85,6 +85,20 @@ public sealed class DocumentReloadPresentationTests
     }
 
     [Fact]
+    public void 重新加载_强制替换预览时生成本地图片缓存令牌()
+    {
+        string mainWindowCode = ReadAppSource("MainWindow.xaml.cs");
+
+        Assert.Contains("forceBodyReplacement", mainWindowCode, StringComparison.Ordinal);
+        Assert.Contains("Guid.NewGuid().ToString(\"N\")", mainWindowCode, StringComparison.Ordinal);
+        Assert.Contains("localImageCacheToken", mainWindowCode, StringComparison.Ordinal);
+        Assert.Contains(
+            "localImageCacheToken)",
+            mainWindowCode,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void 外部修改_用目录监视器和文件戳对比识别而不靠定时轮询()
     {
         string reloadCode = ReadAppSource("MainWindow.Reload.cs");

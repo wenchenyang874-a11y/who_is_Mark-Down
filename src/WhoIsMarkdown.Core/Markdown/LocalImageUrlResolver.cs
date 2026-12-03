@@ -11,12 +11,16 @@ namespace WhoIsMarkdown.Core.Markdown;
 public sealed partial class LocalImageUrlResolver : ILocalImageUrlResolver
 {
     public const string VirtualHostName = "wimd-document.invalid";
+    private const string CacheQueryParameter = "wimd-cache";
 
     private const string InertPixel =
         "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
 
-    public string RewriteGeneratedHtml(string bodyHtml, string? documentPath,
-        RemoteImagePolicy? remoteImagePolicy = null)
+    public string RewriteGeneratedHtml(
+        string bodyHtml,
+        string? documentPath,
+        RemoteImagePolicy? remoteImagePolicy = null,
+        string? localImageCacheToken = null)
     {
         ArgumentNullException.ThrowIfNull(bodyHtml);
         if (bodyHtml.Length == 0)
@@ -32,14 +36,16 @@ public sealed partial class LocalImageUrlResolver : ILocalImageUrlResolver
                 RewriteSource(
                     match.Groups[2].Value,
                     documentDirectory,
-                    remoteImagePolicy ?? RemoteImagePolicy.TrustAll),
+                    remoteImagePolicy ?? RemoteImagePolicy.TrustAll,
+                    localImageCacheToken),
                 match.Groups[3].Value));
     }
 
     private static string RewriteSource(
         string encodedSource,
         string? documentDirectory,
-        RemoteImagePolicy remoteImagePolicy)
+        RemoteImagePolicy remoteImagePolicy,
+        string? localImageCacheToken)
     {
         string source = WebUtility.HtmlDecode(encodedSource);
         if (source.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
@@ -85,9 +91,15 @@ public sealed partial class LocalImageUrlResolver : ILocalImageUrlResolver
                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
                     StringSplitOptions.RemoveEmptyEntries)
                     .Select(Uri.EscapeDataString));
+            // F5 replaces the preview body, but an unchanged virtual-host URL can
+            // still be served from Chromium's image cache. A full-document refresh
+            // supplies a new opaque token so only local images bypass that cache.
+            string cacheSuffix = string.IsNullOrWhiteSpace(localImageCacheToken)
+                ? string.Empty
+                : $"?{CacheQueryParameter}={Uri.EscapeDataString(localImageCacheToken)}";
             // SVG uses Chromium's native image mode, exactly like raster images;
             // no application sanitizer rewrites or rejects the SVG document.
-            return $"https://{VirtualHostName}/{escapedPath}";
+            return $"https://{VirtualHostName}/{escapedPath}{cacheSuffix}";
         }
         catch (Exception exception) when (exception is ArgumentException
             or NotSupportedException
@@ -131,6 +143,24 @@ public sealed partial class LocalImageUrlResolver : ILocalImageUrlResolver
                 StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Recognizes only document-host URLs that are safe to resolve back to disk.
+    /// The reload token is an opaque cache key, not a path or remote URL capability.
+    /// </summary>
+    internal static bool IsDocumentVirtualHostUri(Uri uri)
+    {
+        if (uri.Scheme != Uri.UriSchemeHttps
+            || !uri.IsDefaultPort
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || !uri.IdnHost.Equals(VirtualHostName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return uri.Query.Length == 0 || CacheQueryRegex().IsMatch(uri.Query);
+    }
+
     private static string RemoveQueryAndFragment(string source)
     {
         int delimiter = source.IndexOfAny(['?', '#']);
@@ -142,4 +172,9 @@ public sealed partial class LocalImageUrlResolver : ILocalImageUrlResolver
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
         matchTimeoutMilliseconds: 500)]
     private static partial Regex ImageSourceRegex();
+
+    [GeneratedRegex(
+        "^\\?wimd-cache=[A-Za-z0-9_-]{1,64}$",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex CacheQueryRegex();
 }

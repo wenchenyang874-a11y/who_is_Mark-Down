@@ -1407,6 +1407,17 @@ public sealed partial class PreviewWebViewService : IDisposable
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs eventArgs)
     {
+        // Bug fix: table-of-contents links are fragment navigations within the
+        // generated document. WebView2 can raise NavigationStarting for them after the
+        // one-shot page permission has already been consumed. Allow only an exact base
+        // URI match so the fragment navigation stays inside the current generated page.
+        if (core is not null
+            && PreviewNavigationGate.IsSameDocumentFragmentNavigation(core.Source, eventArgs.Uri))
+        {
+            DiagnosticLog.Current?.Mark(DiagnosticStage.PreviewNavigationStarting, DiagnosticWindowId);
+            return;
+        }
+
         if (navigationGate.TryAllowGeneratedNavigation(eventArgs.Uri))
         {
             DiagnosticLog.Current?.Mark(DiagnosticStage.PreviewNavigationStarting, DiagnosticWindowId);
@@ -1681,9 +1692,9 @@ public sealed partial class PreviewWebViewService : IDisposable
 
     private void TryOpenExternalUri(string rawUri)
     {
-        if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? uri) || !IsAllowedExternalScheme(uri.Scheme))
+        if (!TryCreateLinkLaunchUri(rawUri, out Uri? uri) || uri is null)
         {
-            ExternalNavigationFailed?.Invoke(this, $"已阻止不安全或无效的链接：{Abbreviate(rawUri)}");
+            ExternalNavigationFailed?.Invoke(this, $"无法识别链接：{Abbreviate(rawUri)}");
             return;
         }
 
@@ -1697,6 +1708,15 @@ public sealed partial class PreviewWebViewService : IDisposable
             ExternalNavigationFailed?.Invoke(this, $"无法打开外部链接：{exception.Message}");
         }
     }
+
+    /// <summary>
+    /// Creates the launch target for a user-activated link. WIMD intentionally keeps
+    /// no protocol allowlist: Windows decides whether an HTTP, file, data or registered
+    /// custom-scheme handler is available. Relative and malformed values cannot be
+    /// passed to ShellExecute as an absolute target.
+    /// </summary>
+    internal static bool TryCreateLinkLaunchUri(string rawUri, out Uri? uri)
+        => Uri.TryCreate(rawUri, UriKind.Absolute, out uri);
 
     private void ThrowIfDisposed()
     {
@@ -1725,10 +1745,4 @@ public sealed partial class PreviewWebViewService : IDisposable
         object? DocumentIdentity,
         CancellationToken CancellationToken);
 
-    private static bool IsAllowedExternalScheme(string scheme)
-    {
-        return scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            || scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || scheme.Equals(Uri.UriSchemeMailto, StringComparison.OrdinalIgnoreCase);
-    }
 }

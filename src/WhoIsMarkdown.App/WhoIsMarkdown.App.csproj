@@ -11,9 +11,9 @@
     <Product>WIMD</Product>
     <AssemblyTitle>WIMD</AssemblyTitle>
     <Description>Offline-first Markdown editor with real-time preview.</Description>
-    <Version>1.9.4</Version>
-    <FileVersion>1.9.4.0</FileVersion>
-    <AssemblyVersion>1.9.4.0</AssemblyVersion>
+    <Version>1.9.5</Version>
+    <FileVersion>1.9.5.0</FileVersion>
+    <AssemblyVersion>1.9.5.0</AssemblyVersion>
     <ApplicationIcon Condition="Exists('..\..\assets\app.ico')">..\..\assets\app.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>

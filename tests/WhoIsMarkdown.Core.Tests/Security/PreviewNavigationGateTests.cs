@@ -37,4 +37,32 @@ public sealed class PreviewNavigationGateTests
         Assert.False(gate.TryAllowGeneratedNavigation("https://example.com/"));
         Assert.False(gate.TryAllowGeneratedNavigation("about:blank"));
     }
+
+    [Theory]
+    [InlineData("about:blank", "about:blank#1-问题定义")]
+    [InlineData("about:blank", "#1-问题定义")]
+    [InlineData(
+        "data:text/html;charset=utf-8;base64,PGgxPkhlbGxvPC9oMT4=",
+        "data:text/html;charset=utf-8;base64,PGgxPkhlbGxvPC9oMT4=#目标")]
+    public void IsSameDocumentFragmentNavigation_OnlyFragmentChanges_ReturnsTrue(
+        string currentUri,
+        string targetUri)
+    {
+        Assert.True(PreviewNavigationGate.IsSameDocumentFragmentNavigation(currentUri, targetUri));
+    }
+
+    [Theory]
+    [InlineData("about:blank", "https://example.com/#target")]
+    [InlineData("about:blank", "about:srcdoc#target")]
+    [InlineData(
+        "data:text/html,trusted",
+        "data:text/html,untrusted#target")]
+    [InlineData("about:blank", "about:blank")]
+    [InlineData("about:blank", "")]
+    public void IsSameDocumentFragmentNavigation_BaseDocumentChanges_ReturnsFalse(
+        string currentUri,
+        string targetUri)
+    {
+        Assert.False(PreviewNavigationGate.IsSameDocumentFragmentNavigation(currentUri, targetUri));
+    }
 }

@@ -907,14 +907,7 @@ public sealed class PreviewImageSaveService : IDisposable
     }
 
     private static bool IsDocumentVirtualHost(Uri uri)
-    {
-        return uri.Scheme == Uri.UriSchemeHttps
-            && uri.IsDefaultPort
-            && string.IsNullOrEmpty(uri.UserInfo)
-            && string.IsNullOrEmpty(uri.Query)
-            && string.IsNullOrEmpty(uri.Fragment)
-            && uri.IdnHost.Equals(LocalImageUrlResolver.VirtualHostName, StringComparison.OrdinalIgnoreCase);
-    }
+        => LocalImageUrlResolver.IsDocumentVirtualHostUri(uri);
 
     private static bool IsWithinDirectory(string candidate, string directory)
     {

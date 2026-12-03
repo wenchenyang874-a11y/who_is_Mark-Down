@@ -26,7 +26,11 @@ public sealed class RenderStageCancellationTests
 
     private sealed class CancelingResolver(CancellationTokenSource cancellation) : ILocalImageUrlResolver
     {
-        public string RewriteGeneratedHtml(string bodyHtml, string? documentPath, RemoteImagePolicy? remoteImagePolicy = null)
+        public string RewriteGeneratedHtml(
+            string bodyHtml,
+            string? documentPath,
+            RemoteImagePolicy? remoteImagePolicy = null,
+            string? localImageCacheToken = null)
         {
             cancellation.Cancel();
             return bodyHtml;

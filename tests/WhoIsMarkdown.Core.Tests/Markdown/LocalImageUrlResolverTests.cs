@@ -22,6 +22,45 @@ public sealed class LocalImageUrlResolverTests : IDisposable
             StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void RewriteGeneratedHtml_强制重载令牌_使同名本地图片绕过缓存()
+    {
+        string documentPath = Path.Combine(temporaryDirectory.Path, "指南.md");
+        const string html = "<p><img src=\"pic/example.png\" alt=\"示例\" /></p>";
+
+        string first = resolver.RewriteGeneratedHtml(
+            html,
+            documentPath,
+            localImageCacheToken: "reload-a");
+        string second = resolver.RewriteGeneratedHtml(
+            html,
+            documentPath,
+            localImageCacheToken: "reload-b");
+
+        Assert.Contains(
+            $"https://{LocalImageUrlResolver.VirtualHostName}/pic/example.png?wimd-cache=reload-a",
+            first,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            $"https://{LocalImageUrlResolver.VirtualHostName}/pic/example.png?wimd-cache=reload-b",
+            second,
+            StringComparison.Ordinal);
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
+    public void RewriteGeneratedHtml_强制重载令牌_不修改远程图片()
+    {
+        const string html = "<img src=\"https://example.com/image.png\" />";
+
+        string result = resolver.RewriteGeneratedHtml(
+            html,
+            documentPath: null,
+            localImageCacheToken: "reload-a");
+
+        Assert.Equal(html, result);
+    }
+
     [Theory]
     [InlineData("../outside.png")]
     public void RewriteGeneratedHtml_UnsafeOrUnsupportedImage_BecomesInert(string source)

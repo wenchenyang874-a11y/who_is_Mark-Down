@@ -9,5 +9,6 @@ public interface ILocalImageUrlResolver
     public string RewriteGeneratedHtml(
         string bodyHtml,
         string? documentPath,
-        RemoteImagePolicy? remoteImagePolicy = null);
+        RemoteImagePolicy? remoteImagePolicy = null,
+        string? localImageCacheToken = null);
 }

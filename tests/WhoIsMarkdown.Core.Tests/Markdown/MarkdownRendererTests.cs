@@ -121,4 +121,51 @@ public sealed class MarkdownRendererTests
             html,
             StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void RenderBody_强制重载令牌_改变同名本地图片URL()
+    {
+        string documentPath = Path.Combine(Path.GetTempPath(), "文档", "指南.md");
+
+        string first = renderer.RenderBody(
+            "![图](pic/example.png)",
+            documentPath,
+            localImageCacheToken: "reload-a");
+        string second = renderer.RenderBody(
+            "![图](pic/example.png)",
+            documentPath,
+            localImageCacheToken: "reload-b");
+
+        Assert.Contains("pic/example.png?wimd-cache=reload-a", first, StringComparison.Ordinal);
+        Assert.Contains("pic/example.png?wimd-cache=reload-b", second, StringComparison.Ordinal);
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
+    public void RenderBody_中文编号标题_生成GitHub兼容锚点()
+    {
+        string html = renderer.RenderBody("""
+            [问题定义](#1-问题定义)
+
+            ## 1. 问题定义
+            """);
+        string decoded = Uri.UnescapeDataString(System.Net.WebUtility.HtmlDecode(html));
+
+        Assert.Contains("href=\"#1-问题定义\"", decoded, StringComparison.Ordinal);
+        Assert.Contains("id=\"1-问题定义\"", decoded, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"section", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RenderBody_重复标题_按GitHub规则追加序号()
+    {
+        string html = renderer.RenderBody("""
+            ## 重复标题
+
+            ## 重复标题
+            """);
+
+        Assert.Matches("id=\"重复标题\"", html);
+        Assert.Matches("id=\"重复标题-1\"", html);
+    }
 }

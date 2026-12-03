@@ -75,14 +75,31 @@ public sealed class MarkdownHtmlSanitizerTests
     }
 
     [Fact]
-    public void RenderBody_DataLink_RemovesHrefButKeepsText()
+    public void RenderBody_DataAndFileLinks_ArePreserved()
     {
-        const string markdown = "<a href=\"data:text/html,unsafe\">不要打开</a>";
+        const string markdown = """
+            <a href="data:text/html,hello">数据文档</a>
+            <a href="file:///C:/Temp/document.md">本地文档</a>
+            """;
 
         string html = renderer.RenderBody(markdown);
 
-        Assert.DoesNotContain("href=", html, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("不要打开", html, StringComparison.Ordinal);
+        Assert.Contains("href=\"data:text/html,hello\"", html, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("href=\"file:///C:/Temp/document.md\"", html, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RenderBody_ExecutableLinkSchemes_AreRemoved()
+    {
+        const string markdown = """
+            <a href="javascript:alert(1)">脚本链接</a>
+            <a href="vbscript:msgbox(1)">旧脚本链接</a>
+            """;
+
+        string html = renderer.RenderBody(markdown);
+
+        Assert.DoesNotContain("javascript:", html, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("vbscript:", html, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

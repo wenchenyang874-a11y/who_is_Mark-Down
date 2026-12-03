@@ -132,6 +132,56 @@ public sealed class PreviewImageSaveServiceTests
     }
 
     [Fact]
+    public async Task 保存_带重载令牌的文档虚拟主机图片_仍读取本地最新文件()
+    {
+        using TemporaryDirectory temporary = new();
+        string documentPath = Path.Combine(temporary.Path, "说明.md");
+        string imageDirectory = Path.Combine(temporary.Path, "img");
+        Directory.CreateDirectory(imageDirectory);
+        await File.WriteAllTextAsync(documentPath, "# test", TestContext.Current.CancellationToken);
+        byte[] expected = [8, 6, 7, 5, 3, 0, 9];
+        await File.WriteAllBytesAsync(
+            Path.Combine(imageDirectory, "截图.png"),
+            expected,
+            TestContext.Current.CancellationToken);
+        using PreviewImageSaveService service = new(new RecordingHandler(
+            _ => throw new InvalidOperationException("本地图片不应联网")));
+
+        PreviewImageSaveSource source = service.Resolve(
+            "https://wimd-document.invalid/img/%E6%88%AA%E5%9B%BE.png?wimd-cache=reload-a",
+            documentPath,
+            "截图",
+            RemoteImagePolicy.BlockAll);
+        string target = Path.Combine(temporary.Path, "副本.png");
+        bool saved = await service.SaveAsync(
+            source,
+            target,
+            TestContext.Current.CancellationToken);
+
+        Assert.True(saved);
+        Assert.Equal(expected, await File.ReadAllBytesAsync(
+            target,
+            TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void 文档虚拟主机图片_未知查询参数不按本地文件处理()
+    {
+        using TemporaryDirectory temporary = new();
+        string documentPath = Path.Combine(temporary.Path, "说明.md");
+        using PreviewImageSaveService service = new(new RecordingHandler(
+            _ => throw new InvalidOperationException("此测试不发起网络请求")));
+
+        PreviewImageSaveSource source = service.Resolve(
+            "https://wimd-document.invalid/img/source.png?path=outside",
+            documentPath,
+            "图片",
+            RemoteImagePolicy.TrustAll);
+
+        Assert.True(source.RequiresNetwork);
+    }
+
+    [Fact]
     public async Task 准备后另存_原图被修改_保存查看器已验证的字节()
     {
         using TemporaryDirectory temporary = new();

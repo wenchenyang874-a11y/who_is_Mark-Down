@@ -61,7 +61,8 @@ public sealed class MarkdownRenderWorker : IDisposable
         Func<string> readSnapshot,
         string? documentPath,
         RemoteImagePolicy? policy,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? localImageCacheToken = null)
     {
         ArgumentNullException.ThrowIfNull(readSnapshot);
         return queue.RunAsync(() =>
@@ -73,7 +74,12 @@ public sealed class MarkdownRenderWorker : IDisposable
             // The parent request awaits on the UI thread; this scope names the
             // actual worker, including batched render/filter stages and locks.
             return CoreOperationTrace.Measure("RenderExecution",
-                () => current.RenderDocument(markdown, documentPath, policy, cancellationToken));
+                () => current.RenderDocument(
+                    markdown,
+                    documentPath,
+                    policy,
+                    cancellationToken,
+                    localImageCacheToken));
         }, cancellationToken);
     }
 

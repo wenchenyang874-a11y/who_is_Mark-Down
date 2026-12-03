@@ -7,7 +7,7 @@ namespace WhoIsMarkdown.Core.Markdown;
 /// <summary>
 /// Applies WIMD's explicit raw-HTML allowlist after Markdig rendering. The library
 /// parser handles malformed markup safely; this policy removes executable content,
-/// inline CSS, event handlers, unsafe URL schemes, and unsupported attributes.
+/// inline CSS, event handlers, executable link schemes, and unsupported attributes.
 /// </summary>
 public sealed class MarkdownHtmlSanitizer
 {
@@ -52,9 +52,12 @@ public sealed class MarkdownHtmlSanitizer
         sanitizer.AllowedCssProperties.Clear();
         sanitizer.AllowedAtRules.Clear();
         sanitizer.AllowedSchemes.Clear();
-        sanitizer.AllowedSchemes.UnionWith(["http", "https", "mailto", "data"]);
+        sanitizer.AllowedSchemes.UnionWith(["http", "https", "data"]);
         sanitizer.UriAttributes.Clear();
-        sanitizer.UriAttributes.UnionWith(["href", "src"]);
+        // Per the user's 2026-12-03 decision, WIMD no longer filters link protocols.
+        // Keep URI filtering on image sources; user-activated href values are handed
+        // to Windows so file:, data:, web and registered custom protocols all work.
+        sanitizer.UriAttributes.Add("src");
         sanitizer.PostProcessNode += OnPostProcessNode;
         return sanitizer;
     }
@@ -224,8 +227,10 @@ public sealed class MarkdownHtmlSanitizer
             return;
         }
 
-        string? href = element.GetAttribute("href");
-        if (href?.StartsWith("data:", StringComparison.OrdinalIgnoreCase) == true)
+        string? href = element.GetAttribute("href")?.TrimStart();
+        if (href is not null
+            && (href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)
+                || href.StartsWith("vbscript:", StringComparison.OrdinalIgnoreCase)))
         {
             element.RemoveAttribute("href");
         }
