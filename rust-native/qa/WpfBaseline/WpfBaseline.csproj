@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.17763.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="WIMD"><HintPath>$(BaselineDir)/WIMD.dll</HintPath></Reference>
+    <Reference Include="WhoIsMarkdown.Core"><HintPath>$(BaselineDir)/WhoIsMarkdown.Core.dll</HintPath></Reference>
+    <Reference Include="ICSharpCode.AvalonEdit"><HintPath>$(BaselineDir)/ICSharpCode.AvalonEdit.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Web.WebView2.Core"><HintPath>$(BaselineDir)/Microsoft.Web.WebView2.Core.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Web.WebView2.Wpf"><HintPath>$(BaselineDir)/Microsoft.Web.WebView2.Wpf.dll</HintPath></Reference>
+    <Reference Include="Markdig"><HintPath>$(BaselineDir)/Markdig.dll</HintPath></Reference>
+    <Content Include="$(BaselineDir)/WebView2Loader.dll"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><Link>WebView2Loader.dll</Link></Content>
+  </ItemGroup>
+</Project>
