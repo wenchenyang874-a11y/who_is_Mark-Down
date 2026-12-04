@@ -88,7 +88,7 @@ def main():
                 directory = out / f"{case}-{index + 1:02d}-{engine}"
                 directory.mkdir()
                 log = directory / ("native.jsonl" if engine == "native" else "baseline.json")
-                command = [native, document, "--log", log] if engine == "native" else [wpf, document, xaml, directory]
+                command = [native, document, "--log", log, "--state-dir", directory / "state"] if engine == "native" else [wpf, document, xaml, directory]
                 entry = one(engine, command, log, environment)
                 entry.update(case=case, pair=index + 1, fixture_bytes=document.stat().st_size, fixture_sha256=source_hash)
                 samples.append(entry)

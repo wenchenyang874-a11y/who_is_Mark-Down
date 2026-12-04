@@ -1,0 +1,8 @@
+[package]
+name = "wimd-markdown"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pulldown-cmark = { version = "=0.13.6", default-features = false }

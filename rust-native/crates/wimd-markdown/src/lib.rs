@@ -1,0 +1,10 @@
+//! Markdown model and layout input for native WIMD consumers.
+//!
+//! Parsing, source mapping and presentation structure are independent of
+//! windows, files, networking and concrete drawing or font APIs.
+
+mod layout;
+mod parse;
+
+pub use layout::{Block, BlockContent, BlockStyle, Layout, ViewportFlow};
+pub use parse::{Document, Heading, InlineKind, Node, NodeKind, RowAlignment, SourceSpan};

@@ -1,0 +1,99 @@
+use std::ffi::CString;
+
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    UI::WindowsAndMessaging::SendMessageW,
+};
+
+const SCI_SETTEXT: u32 = 2181;
+const SCI_GETTEXT: u32 = 2182;
+const SCI_GETTEXTLENGTH: u32 = 2183;
+const SCI_SETCODEPAGE: u32 = 2037;
+const SCI_SETMARGINTYPEN: u32 = 2240;
+const SCI_SETMARGINWIDTHN: u32 = 2242;
+const SCI_STYLESETFORE: u32 = 2051;
+const SCI_STYLESETSIZE: u32 = 2055;
+const SCI_STYLESETFONT: u32 = 2056;
+const SCI_STYLECLEARALL: u32 = 2050;
+const SCI_SETWRAPMODE: u32 = 2268;
+const SCI_SETTECHNOLOGY: u32 = 2630;
+const SCI_SETIMEINTERACTION: u32 = 2678;
+const SCI_EMPTYUNDOBUFFER: u32 = 2175;
+const SCI_SETMARGINS: u32 = 2252;
+const SCI_SETEOLMODE: u32 = 2031;
+const SCI_SETSAVEPOINT: u32 = 2014;
+const SCI_GETMODIFY: u32 = 2159;
+const SCI_GETFIRSTVISIBLELINE: u32 = 2152;
+const SCI_DOCLINEFROMVISIBLE: u32 = 2221;
+const SCI_VISIBLEFROMDOCLINE: u32 = 2220;
+const SCI_SETFIRSTVISIBLELINE: u32 = 2613;
+
+pub const SCEN_CHANGE: usize = 768;
+pub const SCN_UPDATEUI: u32 = 2007;
+
+pub fn configure(editor: HWND) {
+    call(editor, SCI_SETTECHNOLOGY, 1, 0);
+    call(editor, SCI_SETCODEPAGE, 65001, 0);
+    call(editor, SCI_SETIMEINTERACTION, 1, 0);
+    call(editor, SCI_STYLESETFONT, 32, c"Consolas".as_ptr() as isize);
+    call(editor, SCI_STYLESETSIZE, 32, 12);
+    call(editor, SCI_STYLESETFORE, 32, 0x382819);
+    call(editor, SCI_STYLECLEARALL, 0, 0);
+    call(editor, SCI_STYLESETFORE, 33, 0x817565);
+    call(editor, SCI_SETMARGINS, 1, 0);
+    call(editor, SCI_SETMARGINTYPEN, 0, 1);
+    call(editor, SCI_SETMARGINWIDTHN, 0, 45);
+    call(editor, SCI_SETWRAPMODE, 1, 0);
+}
+
+pub fn set_text(editor: HWND, text: &str) {
+    let newline = text
+        .bytes()
+        .position(|value| value == b'\r' || value == b'\n')
+        .map(|index| &text.as_bytes()[index..]);
+    let mode = match newline {
+        Some(value) if value.starts_with(b"\r\n") => 0,
+        Some(value) if value.starts_with(b"\r") => 1,
+        _ => 2,
+    };
+    let text = CString::new(text).expect("the loader rejects NUL and the new document is trusted");
+    call(editor, SCI_SETEOLMODE, mode, 0);
+    call(editor, SCI_SETTEXT, 0, text.as_ptr() as isize);
+    call(editor, SCI_EMPTYUNDOBUFFER, 0, 0);
+    mark_saved(editor);
+}
+
+pub fn snapshot(editor: HWND) -> String {
+    let length = call(editor, SCI_GETTEXTLENGTH, 0, 0).max(0) as usize;
+    let mut buffer = vec![0_u8; length + 1];
+    call(
+        editor,
+        SCI_GETTEXT,
+        buffer.len(),
+        buffer.as_mut_ptr() as isize,
+    );
+    buffer.truncate(length);
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+pub fn mark_saved(editor: HWND) {
+    call(editor, SCI_SETSAVEPOINT, 0, 0);
+}
+
+pub fn is_dirty(editor: HWND) -> bool {
+    call(editor, SCI_GETMODIFY, 0, 0) != 0
+}
+
+pub fn first_source_line(editor: HWND) -> usize {
+    let display = call(editor, SCI_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    call(editor, SCI_DOCLINEFROMVISIBLE, display, 0).max(0) as usize
+}
+
+pub fn scroll_to_source(editor: HWND, line: usize) {
+    let display = call(editor, SCI_VISIBLEFROMDOCLINE, line, 0).max(0) as usize;
+    call(editor, SCI_SETFIRSTVISIBLELINE, display, 0);
+}
+
+fn call(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+    unsafe { SendMessageW(window, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
+}

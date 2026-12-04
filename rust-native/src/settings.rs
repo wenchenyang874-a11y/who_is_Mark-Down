@@ -1,0 +1,187 @@
+use std::{
+    fs::{self, OpenOptions, TryLockError},
+    io,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+use crate::document::{self, Failure};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Mode {
+    #[default]
+    Split,
+    Editor,
+    Preview,
+}
+
+impl Mode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Split => Self::Editor,
+            Self::Editor => Self::Preview,
+            Self::Preview => Self::Split,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Editor => "editor",
+            Self::Preview => "preview",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub mode: Mode,
+    pub ratio: u32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Split,
+            ratio: 500,
+            width: 1100,
+            height: 730,
+        }
+    }
+}
+
+pub fn default_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("WIMD.NativePreview"))
+}
+
+/// Refuse reparse points on the app's own state directory and entries. The
+/// canonical parent is compared to the production data root before writing.
+pub fn guard(root: &Path) -> io::Result<PathBuf> {
+    let parent = root
+        .parent()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .canonicalize()?;
+    let name = root.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let target = parent.join(name);
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local).canonicalize()?;
+        for legacy in ["WIMD", "WhoIsMarkdown"] {
+            let legacy = local.join(legacy);
+            let canonical = legacy.canonicalize().unwrap_or(legacy);
+            let matches = |item: &Path, protected: &Path| {
+                item.to_string_lossy()
+                    .to_lowercase()
+                    .starts_with(&(protected.to_string_lossy().to_lowercase() + "\\"))
+                    || item
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&protected.to_string_lossy())
+            };
+            if matches(&target, &canonical) || matches(&canonical, &target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Production profile boundary",
+                ));
+            }
+        }
+    }
+    match fs::create_dir(&target) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    let info = fs::symlink_metadata(&target)?;
+    if !info.is_dir() || info.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "State directory is a reparse point",
+        ));
+    }
+    Ok(target)
+}
+
+pub fn safe_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(value) if !value.is_file() || value.file_attributes() & 0x400 != 0 => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn decode(bytes: &[u8]) -> Option<Settings> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let number = |name: &str, fallback: i64| value[name].as_i64().unwrap_or(fallback);
+    Some(Settings {
+        mode: match value["mode"].as_str() {
+            Some("editor") => Mode::Editor,
+            Some("preview") => Mode::Preview,
+            _ => Mode::Split,
+        },
+        ratio: number("ratio", 500).clamp(180, 820) as u32,
+        width: number("width", 1100).clamp(500, 3200) as i32,
+        height: number("height", 730).clamp(360, 2200) as i32,
+    })
+}
+
+pub fn load(root: &Path) -> Result<(Settings, bool), Failure> {
+    let root = guard(root).map_err(|error| Failure::at("settings_root", error))?;
+    let file = root.join("window.json");
+    safe_entry(&file).map_err(|error| Failure::at("settings_path", error))?;
+    Ok(match document::read_existing(&file)? {
+        Some(bytes) => match decode(&bytes) {
+            Some(settings) => (settings, false),
+            None => (Settings::default(), true),
+        },
+        None => (Settings::default(), false),
+    })
+}
+
+pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Failure> {
+    let root = guard(root).map_err(|error| Failure::at("settings_root", error))?;
+    let lock_path = root.join("window.lock");
+    safe_entry(&lock_path).map_err(|error| Failure::at("settings_lock", error))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|error| Failure::at("settings_lock", error))?;
+    let limit = Instant::now() + Duration::from_secs(1);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < limit => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            Err(error) => return Err(Failure::at("settings_lock", error.into())),
+        }
+    }
+    let destination = root.join("window.json");
+    safe_entry(&destination).map_err(|error| Failure::at("settings_path", error))?;
+    let bytes = document::read_existing(&destination)?;
+    let mut combined = bytes.as_deref().and_then(decode).unwrap_or_default();
+    if changed.mode != previous.mode {
+        combined.mode = changed.mode;
+    }
+    if changed.ratio != previous.ratio {
+        combined.ratio = changed.ratio;
+    }
+    if changed.width != previous.width {
+        combined.width = changed.width;
+    }
+    if changed.height != previous.height {
+        combined.height = changed.height;
+    }
+    let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height}).to_string();
+    document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})
+}
