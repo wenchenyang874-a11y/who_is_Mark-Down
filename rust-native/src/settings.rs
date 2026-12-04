@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -37,12 +37,32 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SidebarMode {
+    Workspace,
+    #[default]
+    Recent,
+    Outline,
+}
+
+impl SidebarMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Recent => "recent",
+            Self::Outline => "outline",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub mode: Mode,
     pub ratio: u32,
     pub width: i32,
     pub height: i32,
+    pub sidebar: SidebarMode,
+    pub sidebar_visible: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +72,8 @@ impl Default for Settings {
             ratio: 500,
             width: 1100,
             height: 730,
+            sidebar: SidebarMode::Recent,
+            sidebar_visible: true,
         }
     }
 }
@@ -129,6 +151,12 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
         ratio: number("ratio", 500).clamp(180, 820) as u32,
         width: number("width", 1100).clamp(500, 3200) as i32,
         height: number("height", 730).clamp(360, 2200) as i32,
+        sidebar: match value["sidebar"].as_str() {
+            Some("workspace") => SidebarMode::Workspace,
+            Some("outline") => SidebarMode::Outline,
+            _ => SidebarMode::Recent,
+        },
+        sidebar_visible: value["sidebar_visible"].as_bool().unwrap_or(true),
     })
 }
 
@@ -147,25 +175,7 @@ pub fn load(root: &Path) -> Result<(Settings, bool), Failure> {
 
 pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Failure> {
     let root = guard(root).map_err(|error| Failure::at("settings_root", error))?;
-    let lock_path = root.join("window.lock");
-    safe_entry(&lock_path).map_err(|error| Failure::at("settings_lock", error))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(|error| Failure::at("settings_lock", error))?;
-    let limit = Instant::now() + Duration::from_secs(1);
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) if Instant::now() < limit => {
-                thread::sleep(Duration::from_millis(20))
-            }
-            Err(error) => return Err(Failure::at("settings_lock", error.into())),
-        }
-    }
+    let _lock = lock_entry(&root.join("window.lock"))?;
     let destination = root.join("window.json");
     safe_entry(&destination).map_err(|error| Failure::at("settings_path", error))?;
     let bytes = document::read_existing(&destination)?;
@@ -182,6 +192,34 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.height != previous.height {
         combined.height = changed.height;
     }
-    let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height}).to_string();
+    if changed.sidebar != previous.sidebar {
+        combined.sidebar = changed.sidebar;
+    }
+    if changed.sidebar_visible != previous.sidebar_visible {
+        combined.sidebar_visible = changed.sidebar_visible;
+    }
+    let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
+        "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible}).to_string();
     document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})
+}
+
+pub fn lock_entry(lock_path: &Path) -> Result<File, Failure> {
+    safe_entry(lock_path).map_err(|error| Failure::at("settings_lock", error))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|error| Failure::at("settings_lock", error))?;
+    let limit = Instant::now() + Duration::from_secs(1);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if Instant::now() < limit => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            Err(error) => return Err(Failure::at("settings_lock", error.into())),
+        }
+    }
 }

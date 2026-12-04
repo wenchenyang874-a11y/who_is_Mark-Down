@@ -25,6 +25,15 @@ pub struct FileVersion {
     pub bom: bool,
 }
 
+impl FileVersion {
+    pub fn changed_on_disk(&self) -> bool {
+        match read_existing(&self.path) {
+            Ok(bytes) => bytes.as_deref() != Some(self.bytes.as_ref()),
+            Err(_) => false,
+        }
+    }
+}
+
 pub struct Loaded {
     pub text: String,
     pub version: FileVersion,

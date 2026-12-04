@@ -27,6 +27,21 @@ const SCI_GETFIRSTVISIBLELINE: u32 = 2152;
 const SCI_DOCLINEFROMVISIBLE: u32 = 2221;
 const SCI_VISIBLEFROMDOCLINE: u32 = 2220;
 const SCI_SETFIRSTVISIBLELINE: u32 = 2613;
+const SCI_LINESONSCREEN: u32 = 2370;
+const SCI_SETTARGETRANGE: u32 = 2686;
+const SCI_REPLACETARGET: u32 = 2194;
+const SCI_BEGINUNDOACTION: u32 = 2078;
+const SCI_ENDUNDOACTION: u32 = 2079;
+const SCI_GETCURRENTPOS: u32 = 2008;
+const SCI_GETANCHOR: u32 = 2009;
+const SCI_SETSEL: u32 = 2160;
+
+#[derive(Clone, Copy)]
+pub struct View {
+    first_line: usize,
+    caret: usize,
+    anchor: usize,
+}
 
 pub const SCEN_CHANGE: usize = 768;
 pub const SCN_UPDATEUI: u32 = 2007;
@@ -89,9 +104,49 @@ pub fn first_source_line(editor: HWND) -> usize {
     call(editor, SCI_DOCLINEFROMVISIBLE, display, 0).max(0) as usize
 }
 
+pub fn view(editor: HWND) -> View {
+    View {
+        first_line: first_source_line(editor),
+        caret: call(editor, SCI_GETCURRENTPOS, 0, 0).max(0) as usize,
+        anchor: call(editor, SCI_GETANCHOR, 0, 0).max(0) as usize,
+    }
+}
+
+pub fn restore_view(editor: HWND, text: &str, view: View) {
+    let anchor = text.floor_char_boundary(view.anchor.min(text.len()));
+    let caret = text.floor_char_boundary(view.caret.min(text.len()));
+    call(editor, SCI_SETSEL, anchor, caret as isize);
+    scroll_to_source(editor, view.first_line);
+}
+
+pub fn middle_source_line(editor: HWND) -> usize {
+    let display = call(editor, SCI_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let count = call(editor, SCI_LINESONSCREEN, 0, 0).max(0) as usize;
+    call(
+        editor,
+        SCI_DOCLINEFROMVISIBLE,
+        display.saturating_add(count / 2),
+        0,
+    )
+    .max(0) as usize
+}
+
 pub fn scroll_to_source(editor: HWND, line: usize) {
     let display = call(editor, SCI_VISIBLEFROMDOCLINE, line, 0).max(0) as usize;
     call(editor, SCI_SETFIRSTVISIBLELINE, display, 0);
+}
+
+pub fn replace_marker(editor: HWND, offset: usize, value: u8) {
+    // Using the target range leaves the user selection and caret in place.
+    call(editor, SCI_BEGINUNDOACTION, 0, 0);
+    call(editor, SCI_SETTARGETRANGE, offset, (offset + 1) as isize);
+    call(
+        editor,
+        SCI_REPLACETARGET,
+        1,
+        std::ptr::from_ref(&value) as isize,
+    );
+    call(editor, SCI_ENDUNDOACTION, 0, 0);
 }
 
 fn call(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {

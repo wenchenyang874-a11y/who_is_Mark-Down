@@ -6,5 +6,5 @@
 mod layout;
 mod parse;
 
-pub use layout::{Block, BlockContent, BlockStyle, Layout, ViewportFlow};
+pub use layout::{Block, BlockContent, BlockStyle, Layout, ViewportFlow, task_replacement};
 pub use parse::{Document, Heading, InlineKind, Node, NodeKind, RowAlignment, SourceSpan};

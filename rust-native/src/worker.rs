@@ -34,6 +34,11 @@ pub enum Response {
     SettingsSaved(Result<(), Failure>),
     LogExported(Result<(), Failure>),
     Images(u64, Vec<(String, Option<crate::images::Pixels>)>),
+    WorkspaceRoot(u64, Result<crate::navigation::Listing, Failure>),
+    WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
+    Recent(bool, Result<Vec<PathBuf>, Failure>),
+    ExternalCheck(u64, bool),
+    NewWindow(Result<(), Failure>),
 }
 
 #[derive(Default)]
@@ -120,10 +125,64 @@ impl Worker {
         wake.notify_one();
     }
 
-    pub fn open(&self, operation: u64, path: PathBuf) {
+    pub fn open(&self, operation: u64, path: PathBuf, boundary: Option<PathBuf>) {
         self.perform(move |log| {
             log.event("open_worker_started", json!({"operation": operation}));
-            Response::Loaded(operation, document::load(&path))
+            let loaded = match boundary {
+                Some(root) => {
+                    crate::navigation::inside(&root, &path).and_then(|path| document::load(&path))
+                }
+                None => document::load(&path),
+            };
+            Response::Loaded(operation, loaded)
+        });
+    }
+
+    pub fn scan_workspace(&self, root: PathBuf, epoch: u64, node: Option<(usize, PathBuf)>) {
+        self.perform(move |_| match node {
+            Some((item, path)) => {
+                Response::WorkspaceNode(item, epoch, crate::navigation::list(&root, &path))
+            }
+            None => Response::WorkspaceRoot(epoch, crate::navigation::list(&root, &root)),
+        });
+    }
+
+    pub fn recent(&self, root: PathBuf, opened: Option<PathBuf>) {
+        self.perform(move |_| {
+            Response::Recent(opened.is_some(), crate::navigation::recent(&root, opened))
+        });
+    }
+
+    pub fn check_external(&self, epoch: u64, file: FileVersion) {
+        self.perform(move |_| Response::ExternalCheck(epoch, file.changed_on_disk()));
+    }
+
+    pub fn new_window(
+        &self,
+        profile: Option<PathBuf>,
+        document: Option<PathBuf>,
+        boundary: Option<PathBuf>,
+    ) {
+        self.perform(move |_| {
+            Response::NewWindow((|| {
+                let exe = std::env::current_exe()
+                    .map_err(|error| Failure::at("window_executable", error))?;
+                let mut command = std::process::Command::new(exe);
+                if let Some(profile) = profile {
+                    command.arg("--state-dir").arg(profile);
+                }
+                if let Some(document) = document {
+                    let document = match boundary {
+                        Some(ref root) => crate::navigation::inside(root, &document)?,
+                        None => document,
+                    };
+                    command.arg(document);
+                }
+                command
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|error| Failure::at("window_spawn", error))
+            })())
         });
     }
 

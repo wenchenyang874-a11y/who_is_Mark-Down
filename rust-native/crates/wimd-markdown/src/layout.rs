@@ -1,4 +1,8 @@
-use crate::parse::{Document, InlineKind, Node, NodeKind, RowAlignment, SourceSpan, plain};
+use std::{collections::HashSet, ops::Range};
+
+use crate::parse::{
+    Document, Heading, InlineKind, Node, NodeKind, RowAlignment, SourceSpan, plain,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockStyle {
@@ -11,6 +15,11 @@ pub enum BlockStyle {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlockContent {
     Text(String),
+    Task {
+        text: String,
+        checked: bool,
+        marker: Range<usize>,
+    },
     TableRow {
         header: bool,
         cells: Vec<String>,
@@ -36,13 +45,33 @@ pub struct Block {
 #[derive(Default)]
 pub struct Layout {
     pub blocks: Vec<Block>,
+    pub headings: Vec<Heading>,
+    heading_ends: Vec<usize>,
 }
 
 impl Layout {
     pub fn from_document(document: &Document) -> Self {
         let mut blocks = Vec::new();
         build(&document.nodes, 0, false, &mut blocks);
-        Self { blocks }
+        let mut following = Vec::<usize>::new();
+        let mut heading_ends = vec![usize::MAX; document.headings.len()];
+        for (index, heading) in document.headings.iter().enumerate().rev() {
+            while following
+                .last()
+                .is_some_and(|&next| document.headings[next].depth > heading.depth)
+            {
+                following.pop();
+            }
+            if let Some(&next) = following.last() {
+                heading_ends[index] = document.headings[next].source.start_line;
+            }
+            following.push(index);
+        }
+        Self {
+            blocks,
+            headings: document.headings.clone(),
+            heading_ends,
+        }
     }
 
     pub fn row_at_line(&self, line: usize) -> usize {
@@ -50,6 +79,71 @@ impl Layout {
             .partition_point(|row| row.source.start_line <= line)
             .saturating_sub(1)
     }
+
+    pub fn heading_at_line(&self, line: usize) -> Option<usize> {
+        self.headings
+            .partition_point(|heading| heading.source.start_line <= line)
+            .checked_sub(1)
+    }
+
+    pub fn heading_on_line(&self, line: usize) -> Option<&Heading> {
+        let heading = self.headings.get(self.heading_at_line(line)?)?;
+        (heading.source.start_line == line).then_some(heading)
+    }
+
+    /// Model indices stay stable when the current screen folds sections.
+    /// Hidden nested ranges are unioned without rescanning the document.
+    pub fn visible_rows(&self, folded: &HashSet<String>) -> Vec<usize> {
+        let mut hidden = self
+            .headings
+            .iter()
+            .zip(&self.heading_ends)
+            .filter(|(heading, _)| folded.contains(&heading.anchor))
+            .peekable();
+        let mut until = 0;
+        let mut rows = Vec::with_capacity(self.blocks.len());
+        for (index, block) in self.blocks.iter().enumerate() {
+            let line = block.source.start_line;
+            while hidden
+                .peek()
+                .is_some_and(|(heading, _)| heading.source.start_line < line)
+            {
+                if let Some((_, end)) = hidden.next() {
+                    until = until.max(*end);
+                }
+            }
+            if line >= until {
+                rows.push(index);
+            }
+        }
+        rows
+    }
+
+    pub fn reveal(&self, line: usize, folded: &mut HashSet<String>) {
+        for (heading, &end) in self.headings.iter().zip(&self.heading_ends) {
+            if heading.source.start_line < line && line < end {
+                folded.remove(&heading.anchor);
+            }
+        }
+    }
+}
+
+/// Resolve an editable checkbox against the same UTF-8 source used to parse it.
+/// Callers can replace exactly the one ASCII marker byte in their undo buffer.
+pub fn task_replacement(source: &str, marker: Range<usize>, checked: bool) -> Option<(usize, u8)> {
+    source
+        .as_bytes()
+        .get(marker.clone())?
+        .windows(3)
+        .enumerate()
+        .find_map(|(offset, token)| {
+            let replacement = match (checked, token) {
+                (true, b"[x]" | b"[X]") => b' ',
+                (false, b"[ ]") => b'x',
+                _ => return None,
+            };
+            Some((marker.start + offset + 1, replacement))
+        })
 }
 
 /// Backend-neutral vertical flow measured in the consumer's logical units.
@@ -116,9 +210,8 @@ fn build(nodes: &[Node], indent: u16, quote: bool, blocks: &mut Vec<Block>) {
                         .iter()
                         .position(|child| !matches!(child.kind, NodeKind::Inline(_)))
                         .unwrap_or(item.children.len());
-                    let (first, rest) = if inline_end > 0 {
-                        let (inline, rest) = item.children.split_at(inline_end);
-                        (plain(inline), rest)
+                    let (inline, rest) = if inline_end > 0 {
+                        item.children.split_at(inline_end)
                     } else if let Some((
                         Node {
                             kind: NodeKind::Paragraph,
@@ -128,13 +221,30 @@ fn build(nodes: &[Node], indent: u16, quote: bool, blocks: &mut Vec<Block>) {
                         rest,
                     )) = item.children.split_first()
                     {
-                        (plain(children), rest)
+                        (children.as_slice(), rest)
                     } else {
-                        (String::new(), item.children.as_slice())
+                        (&[][..], item.children.as_slice())
+                    };
+                    let content = if let Some((
+                        Node {
+                            kind: NodeKind::Inline(InlineKind::Task(checked)),
+                            source,
+                            ..
+                        },
+                        rest,
+                    )) = inline.split_first()
+                    {
+                        BlockContent::Task {
+                            text: plain(rest),
+                            checked: *checked,
+                            marker: source.bytes.clone(),
+                        }
+                    } else {
+                        BlockContent::Text(marker + &plain(inline))
                     };
                     blocks.push(Block {
                         style: body,
-                        content: BlockContent::Text(marker + &first),
+                        content,
                         source: item.source.clone(),
                         indent,
                     });

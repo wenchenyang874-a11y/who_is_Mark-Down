@@ -1,5 +1,9 @@
-use std::{cell::RefCell, collections::HashMap};
-use wimd_markdown::{Block, BlockContent, BlockStyle, RowAlignment, ViewportFlow};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+use wimd_markdown::{BlockContent, BlockStyle, Layout, RowAlignment, ViewportFlow};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -36,6 +40,31 @@ struct Surface {
     ink: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
     bitmaps: RefCell<HashMap<String, ID2D1Bitmap>>,
+}
+
+pub struct Scene<'a> {
+    pub layout: &'a Layout,
+    pub visible_rows: &'a [usize],
+    pub start: usize,
+    pub folded: &'a HashSet<String>,
+    pub images: &'a HashMap<String, Option<Pixels>>,
+}
+
+#[derive(Clone)]
+pub enum Interaction {
+    Task { marker: Range<usize>, checked: bool },
+    Fold(String),
+}
+
+pub struct Hit {
+    pub bounds: D2D_RECT_F,
+    pub target: Interaction,
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub count: usize,
+    pub hits: Vec<Hit>,
 }
 
 impl Preview {
@@ -97,12 +126,10 @@ impl Preview {
         window: HWND,
         size: D2D_SIZE_U,
         dpi: f32,
-        blocks: &[Block],
-        start: usize,
-        images: &HashMap<String, Option<Pixels>>,
-    ) -> Result<usize> {
+        scene: Scene<'_>,
+    ) -> Result<Frame> {
         if size.width == 0 || size.height == 0 {
-            return Ok(0);
+            return Ok(Frame::default());
         }
         unsafe {
             if self.surface.is_none() {
@@ -155,14 +182,8 @@ impl Preview {
             surface
                 .bitmaps
                 .borrow_mut()
-                .retain(|key, _| images.contains_key(key));
-            let content = self.draw_blocks(
-                surface,
-                size,
-                dpi,
-                &blocks[start.min(blocks.len())..],
-                images,
-            );
+                .retain(|key, _| scene.images.contains_key(key));
+            let content = self.draw_blocks(surface, size, dpi, scene);
             let end = surface.target.EndDraw(None, None);
             if end.is_err() {
                 self.surface = None;
@@ -176,15 +197,16 @@ impl Preview {
         surface: &Surface,
         size: D2D_SIZE_U,
         dpi: f32,
-        blocks: &[Block],
-        images: &HashMap<String, Option<Pixels>>,
-    ) -> Result<usize> {
+        scene: Scene<'_>,
+    ) -> Result<Frame> {
         let mut flow = ViewportFlow::new(
             size.width as f32 * 96.0 / dpi,
             size.height as f32 * 96.0 / dpi,
         );
-        let mut drawn = 0;
-        for block in blocks {
+        let mut frame = Frame::default();
+        let start = scene.visible_rows.partition_point(|row| *row < scene.start);
+        for &index in &scene.visible_rows[start..] {
+            let block = &scene.layout.blocks[index];
             let Some((x, y, width)) = flow.position(block.indent) else {
                 break;
             };
@@ -196,12 +218,38 @@ impl Preview {
                 BlockStyle::Body | BlockStyle::Quote => &self.body,
             };
             if let BlockContent::Image { destination, .. } = &block.content
-                && let Some(Some(pixels)) = images.get(destination)
+                && let Some(Some(pixels)) = scene.images.get(destination)
                 && let Ok(image_height) = surface.image(destination, pixels, x, y, width)
             {
                 flow.advance(image_height, false);
-                drawn += 1;
+                frame.count += 1;
                 continue;
+            }
+            if matches!(block.style, BlockStyle::Heading(_))
+                && let Some(heading) = scene.layout.heading_on_line(block.source.start_line)
+            {
+                let folded = scene.folded.contains(&heading.anchor);
+                let marker = self.text_layout(if folded { "▸" } else { "▾" }, &self.body, 20.0)?;
+                unsafe {
+                    surface.target.DrawTextLayout(
+                        Vector2 {
+                            X: x - 18.0,
+                            Y: y + 4.0,
+                        },
+                        &marker,
+                        &surface.ink,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+                frame.hits.push(Hit {
+                    bounds: D2D_RECT_F {
+                        left: x - 22.0,
+                        top: y,
+                        right: x,
+                        bottom: y + 27.0,
+                    },
+                    target: Interaction::Fold(heading.anchor.clone()),
+                });
             }
             match &block.content {
                 BlockContent::TableRow {
@@ -271,6 +319,67 @@ impl Preview {
                     }
                     flow.advance(8.0, false);
                 }
+                BlockContent::Task {
+                    text,
+                    checked,
+                    marker,
+                } => {
+                    let bounds = D2D_RECT_F {
+                        left: x + 1.0,
+                        top: y + 2.0,
+                        right: x + 17.0,
+                        bottom: y + 18.0,
+                    };
+                    let layout =
+                        self.text_layout(text.trim_start(), format, (width - 24.0).max(1.0))?;
+                    unsafe {
+                        surface
+                            .target
+                            .DrawRectangle(&bounds, &surface.ink, 1.0, None);
+                        if *checked {
+                            surface.target.DrawLine(
+                                Vector2 {
+                                    X: x + 4.0,
+                                    Y: y + 10.0,
+                                },
+                                Vector2 {
+                                    X: x + 8.0,
+                                    Y: y + 14.0,
+                                },
+                                &surface.ink,
+                                1.5,
+                                None,
+                            );
+                            surface.target.DrawLine(
+                                Vector2 {
+                                    X: x + 8.0,
+                                    Y: y + 14.0,
+                                },
+                                Vector2 {
+                                    X: x + 14.0,
+                                    Y: y + 6.0,
+                                },
+                                &surface.ink,
+                                1.5,
+                                None,
+                            );
+                        }
+                        surface.target.DrawTextLayout(
+                            Vector2 { X: x + 24.0, Y: y },
+                            &layout,
+                            &surface.ink,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                    frame.hits.push(Hit {
+                        bounds,
+                        target: Interaction::Task {
+                            marker: marker.clone(),
+                            checked: *checked,
+                        },
+                    });
+                    flow.advance(text_height(&layout)?.max(18.0), false);
+                }
                 content => {
                     let display = match content {
                         BlockContent::Text(text) => text.as_str(),
@@ -302,9 +411,9 @@ impl Preview {
                     flow.advance(height, false);
                 }
             }
-            drawn += 1;
+            frame.count += 1;
         }
-        Ok(drawn)
+        Ok(frame)
     }
 
     fn text_layout(

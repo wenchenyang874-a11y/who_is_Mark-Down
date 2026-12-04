@@ -79,3 +79,31 @@ fn flow_uses_measured_heights_and_stops_below_the_viewport() {
     flow.advance(34.0, true);
     assert_eq!(flow.position(0), None);
 }
+
+#[test]
+fn nested_sections_and_task_marker_bytes_are_backend_neutral() {
+    use std::collections::HashSet;
+    use wimd_markdown::task_replacement;
+
+    let source = "# 根\r\n\r\n> - [X] 中文任务\r\n\r\n## 分节\r\n\r\n当前内容\r\n\r\n# 后续\r\n";
+    let layout = Layout::from_document(&Document::parse(source));
+    let task = layout
+        .blocks
+        .iter()
+        .find_map(|row| match &row.content {
+            BlockContent::Task {
+                marker, checked, ..
+            } => Some((marker.clone(), *checked)),
+            _ => None,
+        })
+        .expect("GFM task marker under a quote");
+    let (position, value) = task_replacement(source, task.0, task.1).unwrap();
+    assert_eq!(source.as_bytes()[position], b'X');
+    assert_eq!(value, b' ');
+
+    let mut folded = HashSet::from(["根".to_owned(), "分节".to_owned()]);
+    assert_eq!(layout.visible_rows(&folded), [0, 4]);
+    layout.reveal(4, &mut folded);
+    assert!(folded.contains("分节"));
+    assert_eq!(layout.visible_rows(&folded), [0, 1, 2, 4]);
+}

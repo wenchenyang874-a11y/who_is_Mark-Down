@@ -12,7 +12,7 @@ USER32.EnumChildWindows.argtypes = (w.HWND, WNDENUMPROC, w.LPARAM)
 USER32.GetDlgCtrlID.argtypes = (w.HWND,)
 
 
-def file_dialog(child, path):
+def file_dialog(child, path, folder=False):
     def find_ready_dialog():
         window = matching_window(child.pid, "#32770")
         if not window or not USER32.IsWindowVisible(window):
@@ -38,6 +38,17 @@ def file_dialog(child, path):
     window, field = wait_until(find_ready_dialog, child)
     text = ct.create_unicode_buffer(str(path))
     message(field, 0x000C, 0, ct.addressof(text))
+    if folder:
+        from capture_hwnd import capture
+        button = USER32.GetDlgItem(window, 1)
+        assert button, "Missing folder selection button"
+        USER32.PostMessageW(button, 0x00F5, 0, 0)
+        try:
+            wait_until(lambda: not matching_window(child.pid, "#32770"), child, 3)
+        except TimeoutError:
+            capture(window, path.parent / "folder-picker.png")
+            raise
+        return
     command(window, 1)
     wait_until(lambda: not matching_window(child.pid, "#32770"), child)
 

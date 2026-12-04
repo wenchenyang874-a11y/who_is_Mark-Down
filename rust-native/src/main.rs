@@ -6,15 +6,17 @@ mod dialog;
 mod document;
 mod editor;
 mod images;
+mod navigation;
 mod preview;
 mod settings;
+mod sidebar;
 mod worker;
 
 use app::{APP, App, Intent};
 use diagnostics::Diagnostics;
 use preview::Preview;
 use serde_json::json;
-use settings::{Mode, Settings};
+use settings::{Mode, Settings, SidebarMode};
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::PathBuf, time::Instant};
 use windows::{
     Win32::{
@@ -25,7 +27,10 @@ use windows::{
             LoadLibraryExW,
         },
         UI::{
-            Controls::NMHDR,
+            Controls::{
+                ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR,
+                TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+            },
             HiDpi::*,
             Input::KeyboardAndMouse::{
                 GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
@@ -46,12 +51,17 @@ const OPEN: usize = 102;
 const SAVE: usize = 103;
 const SAVE_AS: usize = 104;
 const QUIT: usize = 105;
+const NEW_WINDOW: usize = 106;
+const WORKSPACE: usize = 107;
+const RELOAD: usize = 108;
 const CYCLE: usize = 120;
 const SPLIT: usize = 121;
 const EDITOR: usize = 122;
 const PREVIEW: usize = 123;
 const NARROW_EDITOR: usize = 124;
 const NARROW_PREVIEW: usize = 125;
+const FOCUS_NEXT: usize = 126;
+const FOCUS_PREVIOUS: usize = 127;
 const EXPORT_LOG: usize = 140;
 
 #[derive(Clone, Copy)]
@@ -65,6 +75,7 @@ pub struct Window {
     preview_tab: HWND,
     splitter: HWND,
     status: HWND,
+    sidebar: sidebar::Controls,
 }
 
 fn main() {
@@ -73,6 +84,7 @@ fn main() {
     let mut log = None;
     let mut root = settings::default_root();
     let mut document = None;
+    let mut workspace = None;
     while let Some(arg) = args.next() {
         if arg == OsStr::new("--log") {
             log = args.next().map(PathBuf::from);
@@ -81,6 +93,11 @@ fn main() {
                 std::process::exit(2);
             };
             root = Some(PathBuf::from(path));
+        } else if arg == OsStr::new("--workspace") {
+            let Some(path) = args.next() else {
+                std::process::exit(2);
+            };
+            workspace = Some(PathBuf::from(path));
         } else if !arg.to_string_lossy().starts_with("--") {
             document = Some(PathBuf::from(arg));
         } else {
@@ -88,7 +105,7 @@ fn main() {
         }
     }
     let diagnostics = Diagnostics::new(entry, log.clone(), root.as_deref());
-    if let Err(error) = unsafe { run(diagnostics, root, document) } {
+    if let Err(error) = unsafe { run(diagnostics, root, document, workspace) } {
         if let Some(log) = log {
             let diagnostic =
                 Diagnostics::new(entry, Some(log.with_extension("startup-error.jsonl")), None);
@@ -118,9 +135,18 @@ unsafe fn run(
     diagnostics: Diagnostics,
     root: Option<PathBuf>,
     document: Option<PathBuf>,
+    workspace: Option<PathBuf>,
 ) -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        if !InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TREEVIEW_CLASSES,
+        })
+        .as_bool()
+        {
+            return Err(Error::from_thread());
+        }
         let dll = wide(
             std::env::current_exe()
                 .map_err(Error::from)?
@@ -202,8 +228,60 @@ unsafe fn run(
         let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP, 0)?;
         let editor_tab = child(w!("BUTTON"), w!("编辑"), WS_TABSTOP, NARROW_EDITOR)?;
         let preview_tab = child(w!("BUTTON"), w!("预览"), WS_TABSTOP, NARROW_PREVIEW)?;
+        let tab_flags = WS_TABSTOP | WINDOW_STYLE((BS_PUSHLIKE | BS_AUTORADIOBUTTON) as u32);
+        let tree_flags = WS_TABSTOP
+            | WS_BORDER
+            | WINDOW_STYLE(TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS);
+        let side = sidebar::Controls {
+            workspace_tab: child(
+                w!("BUTTON"),
+                w!("工作区"),
+                tab_flags,
+                sidebar::WORKSPACE_TAB,
+            )?,
+            recent_tab: child(w!("BUTTON"), w!("最近"), tab_flags, sidebar::RECENT_TAB)?,
+            outline_tab: child(w!("BUTTON"), w!("目录"), tab_flags, sidebar::OUTLINE_TAB)?,
+            toggle: child(
+                w!("BUTTON"),
+                w!("侧栏"),
+                WS_TABSTOP,
+                sidebar::SIDEBAR_TOGGLE,
+            )?,
+            workspace: child(
+                WC_TREEVIEWW,
+                w!("工作区文件树"),
+                tree_flags,
+                sidebar::WORKSPACE_TREE,
+            )?,
+            recent: child(
+                WC_TREEVIEWW,
+                w!("最近文件"),
+                tree_flags,
+                sidebar::RECENT_TREE,
+            )?,
+            outline: child(
+                WC_TREEVIEWW,
+                w!("文档目录"),
+                tree_flags,
+                sidebar::OUTLINE_TREE,
+            )?,
+        };
+        sidebar::initialize(side);
         let font = GetStockObject(DEFAULT_GUI_FONT);
-        for item in [left_label, right_label, status, editor_tab, preview_tab] {
+        for item in [
+            left_label,
+            right_label,
+            status,
+            editor_tab,
+            preview_tab,
+            side.workspace_tab,
+            side.recent_tab,
+            side.outline_tab,
+            side.toggle,
+            side.workspace,
+            side.recent,
+            side.outline,
+        ] {
             SendMessageW(
                 item,
                 WM_SETFONT,
@@ -224,6 +302,7 @@ unsafe fn run(
             preview_tab,
             splitter,
             status,
+            sidebar: side,
         };
         APP.with_borrow_mut(|slot| *slot = Some(App::new(window, diagnostics, root)));
         layout(host);
@@ -235,9 +314,12 @@ unsafe fn run(
         });
         app::focus_current();
         if let Some(document) = document {
-            app::open(document);
+            app::open(document, None);
         } else {
             app::refresh_title();
+        }
+        if let Some(workspace) = workspace {
+            sidebar::start_workspace(workspace);
         }
         PostMessageW(Some(host), STARTED, WPARAM(0), LPARAM(0))?;
 
@@ -263,12 +345,15 @@ unsafe fn run(
 fn make_menu() -> Result<HMENU> {
     unsafe {
         let menu = CreateMenu()?;
-        for (name, commands) in [
+        for (index, (name, commands)) in [
             (
                 w!("文件(&F)"),
                 vec![
                     (NEW, w!("新建\tCtrl+N")),
+                    (NEW_WINDOW, w!("新窗口\tCtrl+Shift+N")),
                     (OPEN, w!("打开…\tCtrl+O")),
+                    (WORKSPACE, w!("打开工作区文件夹…")),
+                    (RELOAD, w!("重新加载\tF5")),
                     (SAVE, w!("保存\tCtrl+S")),
                     (SAVE_AS, w!("另存为…\tCtrl+Shift+S")),
                     (QUIT, w!("退出\tAlt+F4")),
@@ -281,13 +366,29 @@ fn make_menu() -> Result<HMENU> {
                     (SPLIT, w!("编辑 + 预览")),
                     (EDITOR, w!("仅编辑")),
                     (PREVIEW, w!("仅预览")),
+                    (FOCUS_NEXT, w!("切换窗格焦点\tF6")),
                 ],
             ),
             (w!("帮助(&H)"), vec![(EXPORT_LOG, w!("导出本次诊断日志…"))]),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let popup = CreatePopupMenu()?;
             for (id, label) in commands {
                 AppendMenuW(popup, MF_STRING, id, label)?;
+            }
+            if index == 1 {
+                let panes = CreatePopupMenu()?;
+                for (id, label) in [
+                    (sidebar::WORKSPACE_TAB, w!("工作区")),
+                    (sidebar::RECENT_TAB, w!("最近文件")),
+                    (sidebar::OUTLINE_TAB, w!("文档目录")),
+                    (sidebar::SIDEBAR_TOGGLE, w!("显示或隐藏侧栏\tCtrl+Shift+B")),
+                ] {
+                    AppendMenuW(panes, MF_STRING, id, label)?;
+                }
+                AppendMenuW(popup, MF_POPUP, panes.0 as usize, w!("侧栏"))?;
             }
             AppendMenuW(menu, MF_POPUP, popup.0 as usize, name)?;
         }
@@ -303,7 +404,12 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
     let shift = unsafe { GetKeyState(0x10) } < 0;
     let id = match (message.wParam.0, control, shift) {
         (0x78, false, _) => CYCLE,
+        (0x74, false, _) => RELOAD,
+        (0x75, false, false) => FOCUS_NEXT,
+        (0x75, false, true) => FOCUS_PREVIOUS,
         (0x4e, true, false) => NEW,
+        (0x4e, true, true) => NEW_WINDOW,
+        (0x42, true, true) => sidebar::SIDEBAR_TOGGLE,
         (0x4f, true, false) => OPEN,
         (0x53, true, false) => SAVE,
         (0x53, true, true) => SAVE_AS,
@@ -316,11 +422,19 @@ fn command(id: usize) {
     match id {
         NEW => app::request(Intent::New),
         OPEN => app::command_open(),
+        WORKSPACE => app::command_workspace(),
+        NEW_WINDOW => app::new_window(None, None),
+        RELOAD => app::reload(),
+        sidebar::WORKSPACE_TAB => app::set_sidebar_mode(SidebarMode::Workspace),
+        sidebar::RECENT_TAB => app::set_sidebar_mode(SidebarMode::Recent),
+        sidebar::OUTLINE_TAB => app::set_sidebar_mode(SidebarMode::Outline),
+        sidebar::SIDEBAR_TOGGLE => app::toggle_sidebar(),
         SAVE | SAVE_AS => app::save(id == SAVE_AS, None),
         QUIT => app::request(Intent::Close),
         SPLIT => app::set_mode(Mode::Split),
         EDITOR => app::set_mode(Mode::Editor),
         PREVIEW => app::set_mode(Mode::Preview),
+        FOCUS_NEXT | FOCUS_PREVIOUS => focus_pane(id == FOCUS_PREVIOUS),
         CYCLE => {
             let next = APP.with_borrow(|slot| slot.as_ref().map(|app| app.settings.mode.next()));
             if let Some(mode) = next {
@@ -341,6 +455,37 @@ fn command(id: usize) {
         }
         EXPORT_LOG => app::export_log(),
         _ => (),
+    }
+}
+
+fn focus_pane(reverse: bool) {
+    let Some(window) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) else {
+        return;
+    };
+    let mut choices: Vec<_> = [
+        window.sidebar.workspace,
+        window.sidebar.recent,
+        window.sidebar.outline,
+        window.sidebar.toggle,
+        window.editor,
+        window.preview,
+    ]
+    .into_iter()
+    .filter(|&item| unsafe { IsWindowVisible(item).as_bool() })
+    .collect();
+    if reverse {
+        choices.reverse();
+    }
+    if choices.is_empty() {
+        return;
+    }
+    unsafe {
+        let current = GetFocus();
+        let next = choices
+            .iter()
+            .position(|&item| item == current)
+            .map_or(0, |index| (index + 1) % choices.len());
+        let _ = SetFocus(Some(choices[next]));
     }
 }
 
@@ -372,25 +517,37 @@ fn layout(host: HWND) {
     let Some(area) = Geometry::of(host) else {
         return;
     };
-    let Some((window, mode, ratio, narrow, show_editor, show_preview)) =
-        APP.with_borrow_mut(|slot| {
-            let app = slot.as_mut()?;
-            let mode = app.settings.mode;
-            let narrow = mode == Mode::Split && area.width < area.scale(660);
-            app.show_editor =
-                mode == Mode::Editor || mode == Mode::Split && (!narrow || !app.narrow_preview);
-            app.show_preview =
-                mode == Mode::Preview || mode == Mode::Split && (!narrow || app.narrow_preview);
-            app.suppress_scroll = true;
-            Some((
-                app.window,
-                mode,
-                app.settings.ratio,
-                narrow,
-                app.show_editor,
-                app.show_preview,
-            ))
-        })
+    let Some((
+        window,
+        mode,
+        ratio,
+        narrow,
+        show_editor,
+        show_preview,
+        side_mode,
+        side_visible,
+        overlay,
+    )) = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let mode = app.settings.mode;
+        let narrow = mode == Mode::Split && area.width < area.scale(660);
+        app.show_editor =
+            mode == Mode::Editor || mode == Mode::Split && (!narrow || !app.narrow_preview);
+        app.show_preview =
+            mode == Mode::Preview || mode == Mode::Split && (!narrow || app.narrow_preview);
+        app.suppress_scroll = true;
+        Some((
+            app.window,
+            mode,
+            app.settings.ratio,
+            narrow,
+            app.show_editor,
+            app.show_preview,
+            app.settings.sidebar,
+            app.settings.sidebar_visible,
+            app.sidebar_overlay,
+        ))
+    })
     else {
         return;
     };
@@ -398,9 +555,22 @@ fn layout(host: HWND) {
         let old_focus = GetFocus();
         let both = show_editor && show_preview;
         let footer = area.scale(27);
+        let dock = sidebar::arrange(
+            window.sidebar,
+            &area,
+            footer,
+            side_mode,
+            side_visible,
+            overlay,
+        );
+        let header_start = if dock == 0 && !overlay {
+            area.scale(72)
+        } else {
+            dock
+        };
         let top = area.scale(if narrow { 40 } else { 31 });
         let split_width = if both { area.scale(8) } else { 0 };
-        let usable = (area.width - split_width).max(0);
+        let usable = (area.width - dock - split_width).max(0);
         let left_width = if both {
             (usable * ratio as i32 / 1000).clamp(area.scale(230), usable - area.scale(230))
         } else if show_editor {
@@ -408,14 +578,21 @@ fn layout(host: HWND) {
         } else {
             0
         };
-        let right_left = left_width + split_width;
+        let right_left = dock + left_width + split_width;
         let right_width = (area.width - right_left).max(0);
         let pane_height = (area.height - footer - top).max(0);
         let position = |control, x, y, width, height, visible| {
             let _ = MoveWindow(control, x, y, width, height, true);
             let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         };
-        position(window.editor, 0, top, left_width, pane_height, show_editor);
+        position(
+            window.editor,
+            dock,
+            top,
+            left_width,
+            pane_height,
+            show_editor,
+        );
         position(
             window.preview,
             right_left,
@@ -426,23 +603,23 @@ fn layout(host: HWND) {
         );
         position(
             window.left_label,
-            area.scale(10),
+            header_start + area.scale(10),
             area.scale(7),
-            left_width,
+            (dock + left_width - header_start - area.scale(10)).max(0),
             top - area.scale(7),
             show_editor && !narrow,
         );
         position(
             window.right_label,
-            right_left + area.scale(10),
+            right_left.max(header_start) + area.scale(10),
             area.scale(7),
-            right_width,
+            (area.width - right_left.max(header_start) - area.scale(10)).max(0),
             top - area.scale(7),
             show_preview && !narrow,
         );
         position(
             window.splitter,
-            left_width,
+            dock + left_width,
             top,
             split_width,
             pane_height,
@@ -450,7 +627,7 @@ fn layout(host: HWND) {
         );
         position(
             window.editor_tab,
-            area.scale(8),
+            header_start + area.scale(8),
             area.scale(4),
             area.scale(72),
             area.scale(28),
@@ -458,7 +635,7 @@ fn layout(host: HWND) {
         );
         position(
             window.preview_tab,
-            area.scale(84),
+            header_start + area.scale(84),
             area.scale(4),
             area.scale(72),
             area.scale(28),
@@ -550,7 +727,10 @@ unsafe extern "system" fn main_proc(
 ) -> LRESULT {
     unsafe {
         match message {
-            WM_SIZE => layout(window),
+            WM_SIZE => {
+                layout(window);
+                app::publish_outline();
+            }
             WM_EXITSIZEMOVE => app::mark_layout_changed(),
             WM_DPICHANGED => {
                 let rect = &*(lparam.0 as *const RECT);
@@ -571,8 +751,11 @@ unsafe extern "system" fn main_proc(
                 let notification = &*(lparam.0 as *const NMHDR);
                 if notification.code == editor::SCN_UPDATEUI {
                     app::editor_scrolled();
+                } else {
+                    sidebar::notification(notification);
                 }
             }
+            WM_ACTIVATE if wparam.0 & 0xffff != 0 => app::check_external(),
             WM_TIMER if wparam.0 == PARSE_TIMER => {
                 let _ = KillTimer(Some(window), PARSE_TIMER);
                 app::submit_preview();
@@ -621,9 +804,19 @@ unsafe extern "system" fn splitter_proc(
                     && ScreenToClient(host, &mut cursor).as_bool()
                     && let Some(geometry) = Geometry::of(host)
                 {
+                    let visible = APP.with_borrow(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|app| app.settings.sidebar_visible)
+                    });
+                    let dock = if visible && geometry.width >= geometry.scale(900) {
+                        geometry.scale(236)
+                    } else {
+                        0
+                    };
                     change_ratio(
                         host,
-                        (cursor.x * 1000 / geometry.width.max(1)).clamp(180, 820) as u32,
+                        ((cursor.x - dock) * 1000 / (geometry.width - dock).max(1)).clamp(180, 820)
+                            as u32,
                     );
                 }
             }
@@ -669,8 +862,11 @@ unsafe extern "system" fn preview_proc(
         match message {
             WM_SIZE => {
                 APP.with_borrow_mut(|slot| {
-                    if let Some(renderer) = slot.as_mut().and_then(|app| app.renderer.as_mut()) {
-                        renderer.resize();
+                    if let Some(app) = slot.as_mut() {
+                        app.preview_hits.clear();
+                        if let Some(renderer) = app.renderer.as_mut() {
+                            renderer.resize();
+                        }
                     }
                 });
                 let _ = InvalidateRect(Some(window), None, false);
@@ -700,12 +896,18 @@ unsafe extern "system" fn preview_proc(
                                 }
                             }
                         }
-                        match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, &app.layout.blocks, app.preview_start, &app.images) {
-                            Ok(count) => {
+                        let scene = preview::Scene {
+                            layout: &app.layout, visible_rows: &app.visible_rows, start: app.preview_start,
+                            folded: &app.folded, images: &app.images,
+                        };
+                        match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
+                            Ok(frame) => {
+                                app.drawn_blocks = frame.count;
+                                app.preview_hits = frame.hits;
                                 if app.drawn_revision != app.parsed_revision {
                                     app.drawn_revision = app.parsed_revision;
                                     app.diagnostics.log.event("preview_first_draw", json!({
-                                        "revision": app.parsed_revision, "blocks_drawn": count, "draw_ms": start.elapsed().as_secs_f64() * 1000.0,
+                                        "revision": app.parsed_revision, "blocks_drawn": app.drawn_blocks, "draw_ms": start.elapsed().as_secs_f64() * 1000.0,
                                     }));
                                 }
                                 true
@@ -723,6 +925,12 @@ unsafe extern "system" fn preview_proc(
                 let _ = EndPaint(window, &paint);
             }
             WM_MOUSEWHEEL => app::wheel((wparam.0 >> 16) as i16),
+            WM_LBUTTONUP => {
+                let dpi = GetDpiForWindow(window).max(96) as f32;
+                let x = f32::from(lparam.0 as i16) * 96.0 / dpi;
+                let y = f32::from((lparam.0 >> 16) as i16) * 96.0 / dpi;
+                app::preview_click(x, y);
+            }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
     }
