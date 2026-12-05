@@ -26,6 +26,17 @@ pub enum InlineKind {
     Task(bool),
 }
 
+impl InlineKind {
+    pub(crate) fn plain_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) | Self::Code(value) | Self::Math { source: value, .. } => Some(value),
+            Self::Break { hard } => Some(if *hard { "\n" } else { " " }),
+            Self::Task(done) => Some(if *done { "[✓] " } else { "[ ] " }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NodeKind {
     Heading(u8),
@@ -72,14 +83,48 @@ pub struct Document {
     pub headings: Vec<Heading>,
 }
 
+/// CommonMark is the base grammar. Defaults are the WIMD document profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParseOptions {
+    pub tables: bool,
+    pub task_lists: bool,
+    pub strikethrough: bool,
+    pub math: bool,
+}
+
+impl ParseOptions {
+    pub const COMMONMARK: Self = Self {
+        tables: false,
+        task_lists: false,
+        strikethrough: false,
+        math: false,
+    };
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            tables: true,
+            task_lists: true,
+            strikethrough: true,
+            math: true,
+        }
+    }
+}
+
 impl Document {
     /// Lines are zero-based and byte spans refer to the original UTF-8 text.
     /// Raw HTML and URL destinations remain inert data for the host policy.
     pub fn parse(source: &str) -> Self {
-        let options = Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_MATH;
+        Self::parse_with_options(source, ParseOptions::default())
+    }
+
+    pub fn parse_with_options(source: &str, profile: ParseOptions) -> Self {
+        let mut options = Options::empty();
+        options.set(Options::ENABLE_TABLES, profile.tables);
+        options.set(Options::ENABLE_TASKLISTS, profile.task_lists);
+        options.set(Options::ENABLE_STRIKETHROUGH, profile.strikethrough);
+        options.set(Options::ENABLE_MATH, profile.math);
         let bytes = source.as_bytes();
         let starts: Vec<_> = std::iter::once(0)
             .chain(bytes.iter().enumerate().filter_map(|(index, byte)| {
@@ -97,12 +142,11 @@ impl Document {
         let mut document = Self::default();
         let mut stack = Vec::<Node>::new();
         for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-            let source = span(range);
             let node = match event {
                 Event::Start(tag) => {
                     stack.push(Node {
                         kind: container(tag),
-                        source,
+                        source: span(range),
                         children: Vec::new(),
                     });
                     continue;
@@ -114,7 +158,7 @@ impl Document {
                     let Some(kind) = leaf(event) else { continue };
                     Node {
                         kind,
-                        source,
+                        source: span(range),
                         children: Vec::new(),
                     }
                 }
@@ -201,15 +245,12 @@ pub(crate) fn plain(nodes: &[Node]) -> String {
 fn append_plain(nodes: &[Node], text: &mut String) {
     for node in nodes {
         match &node.kind {
-            NodeKind::Inline(InlineKind::Text(value) | InlineKind::Code(value)) => {
-                text.push_str(value)
-            }
-            NodeKind::Inline(InlineKind::Math { source, .. }) => text.push_str(source),
-            NodeKind::Inline(InlineKind::Break { hard }) => {
-                text.push(if *hard { '\n' } else { ' ' })
-            }
-            NodeKind::Inline(InlineKind::Task(done)) => {
-                text.push_str(if *done { "[✓] " } else { "[ ] " })
+            NodeKind::Inline(kind) => {
+                if let Some(value) = kind.plain_text() {
+                    text.push_str(value);
+                } else {
+                    append_plain(&node.children, text);
+                }
             }
             NodeKind::RawHtml(_) => (),
             _ => append_plain(&node.children, text),

@@ -1,5 +1,6 @@
 use std::{collections::HashSet, ops::Range};
 
+use crate::inline::RichText;
 use crate::parse::{
     Document, Heading, InlineKind, Node, NodeKind, RowAlignment, SourceSpan, plain,
 };
@@ -14,15 +15,19 @@ pub enum BlockStyle {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlockContent {
-    Text(String),
-    Task {
+    Text(RichText),
+    Code {
         text: String,
+        language: Option<String>,
+    },
+    Task {
+        text: RichText,
         checked: bool,
         marker: Range<usize>,
     },
     TableRow {
         header: bool,
-        cells: Vec<String>,
+        cells: Vec<RichText>,
         align: Vec<RowAlignment>,
     },
     Image {
@@ -44,8 +49,9 @@ pub struct Block {
 /// renderer's job; navigation uses this ordered source index in every view.
 #[derive(Default)]
 pub struct Layout {
-    pub blocks: Vec<Block>,
-    pub headings: Vec<Heading>,
+    blocks: Vec<Block>,
+    headings: Vec<Heading>,
+    anchors: Vec<usize>,
     heading_ends: Vec<usize>,
 }
 
@@ -67,11 +73,26 @@ impl Layout {
             }
             following.push(index);
         }
+        let mut anchors: Vec<_> = (0..document.headings.len()).collect();
+        anchors.sort_unstable_by(|&left, &right| {
+            document.headings[left]
+                .anchor
+                .cmp(&document.headings[right].anchor)
+        });
         Self {
             blocks,
             headings: document.headings.clone(),
+            anchors,
             heading_ends,
         }
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    pub fn headings(&self) -> &[Heading] {
+        &self.headings
     }
 
     pub fn row_at_line(&self, line: usize) -> usize {
@@ -91,9 +112,40 @@ impl Layout {
         (heading.source.start_line == line).then_some(heading)
     }
 
+    pub fn heading_for_anchor(&self, anchor: &str) -> Option<&Heading> {
+        let index = self
+            .anchors
+            .binary_search_by(|&index| self.headings[index].anchor.as_str().cmp(anchor))
+            .ok()?;
+        self.headings.get(self.anchors[index])
+    }
+
+    /// Resolve a same-document link, including UTF-8 percent escapes.
+    pub fn heading_for_fragment(&self, destination: &str) -> Option<&Heading> {
+        let fragment = destination.strip_prefix('#')?;
+        if !fragment.contains('%') {
+            return self.heading_for_anchor(fragment);
+        }
+        let mut bytes = fragment.bytes();
+        let mut decoded = Vec::with_capacity(fragment.len());
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                decoded.push((high * 16 + low) as u8);
+            } else {
+                decoded.push(byte);
+            }
+        }
+        self.heading_for_anchor(std::str::from_utf8(&decoded).ok()?)
+    }
+
     /// Model indices stay stable when the current screen folds sections.
     /// Hidden nested ranges are unioned without rescanning the document.
     pub fn visible_rows(&self, folded: &HashSet<String>) -> Vec<usize> {
+        if folded.is_empty() {
+            return (0..self.blocks.len()).collect();
+        }
         let mut hidden = self
             .headings
             .iter()
@@ -191,10 +243,16 @@ fn build(nodes: &[Node], indent: u16, quote: bool, blocks: &mut Vec<Block>) {
         let content = match &node.kind {
             NodeKind::Heading(depth) => (
                 BlockStyle::Heading(*depth),
-                BlockContent::Text(plain(&node.children)),
+                BlockContent::Text(RichText::new(&node.children, String::new())),
             ),
             NodeKind::Paragraph => (body, paragraph(node)),
-            NodeKind::CodeBlock(_) => (BlockStyle::Code, BlockContent::Text(plain(&node.children))),
+            NodeKind::CodeBlock(language) => (
+                BlockStyle::Code,
+                BlockContent::Code {
+                    text: plain(&node.children),
+                    language: language.clone(),
+                },
+            ),
             NodeKind::Quote => {
                 build(&node.children, indent.saturating_add(1), true, blocks);
                 continue;
@@ -235,12 +293,12 @@ fn build(nodes: &[Node], indent: u16, quote: bool, blocks: &mut Vec<Block>) {
                     )) = inline.split_first()
                     {
                         BlockContent::Task {
-                            text: plain(rest),
+                            text: RichText::new(rest, String::new()),
                             checked: *checked,
                             marker: source.bytes.clone(),
                         }
                     } else {
-                        BlockContent::Text(marker + &plain(inline))
+                        BlockContent::Text(RichText::new(inline, marker))
                     };
                     blocks.push(Block {
                         style: body,
@@ -257,7 +315,7 @@ fn build(nodes: &[Node], indent: u16, quote: bool, blocks: &mut Vec<Block>) {
                     let cells = row
                         .children
                         .iter()
-                        .map(|cell| plain(&cell.children))
+                        .map(|cell| RichText::new(&cell.children, String::new()))
                         .collect();
                     blocks.push(Block {
                         style: body,
@@ -275,8 +333,8 @@ fn build(nodes: &[Node], indent: u16, quote: bool, blocks: &mut Vec<Block>) {
             NodeKind::Rule => (body, BlockContent::Rule),
             NodeKind::RawHtml(_) => continue,
             NodeKind::Inline(_) => {
-                let text = plain(std::slice::from_ref(node));
-                if text.is_empty() {
+                let text = RichText::new(std::slice::from_ref(node), String::new());
+                if text.text.is_empty() {
                     continue;
                 }
                 (body, BlockContent::Text(text))
@@ -304,5 +362,5 @@ fn paragraph(node: &Node) -> BlockContent {
             destination: destination.clone(),
         };
     }
-    BlockContent::Text(plain(&node.children))
+    BlockContent::Text(RichText::new(&node.children, String::new()))
 }

@@ -13,16 +13,20 @@ Windows x64 原生原型使用 Win32、Scintilla 与 DirectWrite / Direct2D。�
 
 ## Markdown 模块
 
-`crates/wimd-markdown` 是独立 Rust crate，可单独编译和测试。它使用 `pulldown-cmark` 构建带 UTF-8 字节范围及源行的语义模型，生成标题锚点和通用布局输入。Win32、文件读取、图片解码、链接处理和 DirectWrite / Direct2D 均由宿主或适配层负责。
+`crates/wimd-markdown` 是可独立编译和测试的 Rust crate。`Document::parse` 使用 WIMD 语法配置，`Document::parse_with_options` 可选择 CommonMark 基线，或显式启用表格、任务列表、删除线及公式识别。模块接收 UTF-8 源码，输出语义树、标题索引和逻辑块。Win32、文件与图片 I/O、链接处理及 DirectWrite / Direct2D 由宿主负责。
 
 ```text
 Markdown 源码 → Document（语义、源码范围、标题）
-             → Layout（逻辑块、源行索引）
+             → Layout（逻辑块、行内片段、标题与源行索引）
              → ViewportFlow（向后端请求测量时的逻辑位置）
              → Windows 排版与绘制
 ```
 
-支持范围由转换规则和测试明确，原始 HTML 与资源地址作为模型数据传递。网页特性、完整 CommonMark/GFM 对照、富文本命中测试和 PDF 共用布局可在该接口上分阶段验收。
+段落、标题、列表、任务项和表格单元格共用 `RichText`。行内片段分别保留显示文本的 UTF-8 范围与原始 Markdown 词元范围，实体、转义和代码分隔符可以改变两者长度。样式和链接可跨多个片段。代码块单独保留语言标记与正文，预览提供复制。围栏代码块使用独立底色，行内代码按实际换行位置绘制同色背景。大纲、同页链接和折叠共用标题索引；链接接受中文及百分号编码的片段，同名标题由各自锚点区分。普通绝对链接交给 Windows 处理。
+
+原生宿主把显示范围转为 DirectWrite 的 UTF-16 位置，使用排版结果命中换行后的链接。自动排版仍按视口需求执行。同一文档修订和窗格宽度下，重绘复用最多 192 条文本布局，另设 192 KiB 文本和范围预算。文档修订、DPI、宽度或绘图设备变化时按关联资源失效。首帧及首次缓存命中记录创建数和复用数，日志使用修订号和耗时定位问题。
+
+公式保留语义和可读源码，原始 HTML 保留为数据。完整公式与 Mermaid 绘制、HTML 子集、跨块文本选择和 PDF 消费者由后续渲染能力逐项接入。
 
 ## 构建和验证
 
@@ -30,8 +34,11 @@ Markdown 源码 → Document（语义、源码范围、标题）
 
 ```powershell
 cargo test --workspace --offline --locked
+cargo test -p wimd-markdown --offline --locked
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 .\build-portable.ps1 -ScintillaArchive <wscite569.zip 的路径> -OutputDirectory <新的便携目录>
 ```
 
 脚本按 SHA-256 检查官方包和 Scintilla DLL。便携产物包含程序、`Scintilla.dll` 及官方许可。Windows 行为测试使用 `qa/round2.py`、`qa/round2_dialogs.py`、`qa/round3.py`、`qa/round3_interactions.py` 和 `qa/round3_shell.py`，向它们传入产物 EXE 与各自的新测试输出目录。脚本使用自建合成文档和独立设置，窗口操作只发送给本次启动的测试进程。
+
+`qa/round4_render.py <EXE> <输出目录> --baseline <第三轮 EXE>` 验证 emoji 后的折行链接能定位正确同名标题、光标与文档未被改动，并检查重绘的排版复用。交替比较同一篇合成长文档的首次绘制点、解析到逻辑模型耗时和重复重绘往返。往返测量包含 Windows 消息派发与呈现耗时。

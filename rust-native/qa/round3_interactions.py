@@ -57,8 +57,14 @@ def main():
         assert not message(editor, 2159)
         command(host, 152)
         outline = wait_until(lambda: USER32.GetDlgItem(host, 156), child)
-        parent = wait_until(lambda: tree_children(outline, 0), child)[0]
-        section = wait_until(lambda: tree_children(outline, parent), child)[0]
+
+        def first_section():
+            # Before the posted command runs, the hidden tree has a temporary root.
+            if USER32.IsWindowVisible(outline) and (roots := tree_children(outline, 0)):
+                return tree_children(outline, roots[0])
+            return []
+
+        section = wait_until(first_section, child)[0]
         activate(outline, section)
         wait_until(lambda: event(log, "outline_navigate", lambda row: row["details"]["revealed"] == 1), child)
         assert not message(editor, 2159)

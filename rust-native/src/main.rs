@@ -8,6 +8,7 @@ mod editor;
 mod images;
 mod navigation;
 mod preview;
+mod preview_actions;
 mod settings;
 mod sidebar;
 mod worker;
@@ -20,7 +21,7 @@ use settings::{Mode, Settings, SidebarMode};
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::PathBuf, time::Instant};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{Direct2D::Common::D2D_SIZE_U, Gdi::*},
         System::LibraryLoader::{
             GetModuleHandleW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -863,10 +864,7 @@ unsafe extern "system" fn preview_proc(
             WM_SIZE => {
                 APP.with_borrow_mut(|slot| {
                     if let Some(app) = slot.as_mut() {
-                        app.preview_hits.clear();
-                        if let Some(renderer) = app.renderer.as_mut() {
-                            renderer.resize();
-                        }
+                        app.preview_frame = preview::Frame::default();
                     }
                 });
                 let _ = InvalidateRect(Some(window), None, false);
@@ -897,22 +895,31 @@ unsafe extern "system" fn preview_proc(
                             }
                         }
                         let scene = preview::Scene {
-                            layout: &app.layout, visible_rows: &app.visible_rows, start: app.preview_start,
+                            layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start,
                             folded: &app.folded, images: &app.images,
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {
                                 app.drawn_blocks = frame.count;
-                                app.preview_hits = frame.hits;
                                 if app.drawn_revision != app.parsed_revision {
                                     app.drawn_revision = app.parsed_revision;
                                     app.diagnostics.log.event("preview_first_draw", json!({
                                         "revision": app.parsed_revision, "blocks_drawn": app.drawn_blocks, "draw_ms": start.elapsed().as_secs_f64() * 1000.0,
+                                        "text_layouts_built": frame.layouts_built, "text_layout_hits": frame.layout_hits,
                                     }));
                                 }
+                                if frame.layout_hits > 0 && app.layout_reuse_revision != app.parsed_revision {
+                                    app.layout_reuse_revision = app.parsed_revision;
+                                    app.diagnostics.log.event("preview_text_layout_reused", json!({
+                                        "revision": app.parsed_revision, "hits": frame.layout_hits, "built": frame.layouts_built,
+                                        "draw_ms": start.elapsed().as_secs_f64() * 1000.0,
+                                    }));
+                                }
+                                app.preview_frame = frame;
                                 true
                             }
                             Err(error) => {
+                                app.preview_frame = preview::Frame::default();
                                 app.diagnostics.log.event("preview_draw_failed", json!({"hresult": error.code().0}));
                                 false
                             }
@@ -925,6 +932,20 @@ unsafe extern "system" fn preview_proc(
                 let _ = EndPaint(window, &paint);
             }
             WM_MOUSEWHEEL => app::wheel((wparam.0 >> 16) as i16),
+            WM_SETCURSOR if (lparam.0 as u16) == HTCLIENT as u16 => {
+                let mut point = POINT::default();
+                let dpi = GetDpiForWindow(window).max(96) as f32;
+                if GetCursorPos(&mut point).is_ok()
+                    && ScreenToClient(window, &mut point).as_bool()
+                    && app::preview_target(point.x as f32 * 96.0 / dpi, point.y as f32 * 96.0 / dpi)
+                        .is_some()
+                    && let Ok(cursor) = LoadCursorW(None, IDC_HAND)
+                {
+                    SetCursor(Some(cursor));
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_LBUTTONUP => {
                 let dpi = GetDpiForWindow(window).max(96) as f32;
                 let x = f32::from(lparam.0 as i16) * 96.0 / dpi;

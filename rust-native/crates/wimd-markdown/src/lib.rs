@@ -3,8 +3,12 @@
 //! Parsing, source mapping and presentation structure are independent of
 //! windows, files, networking and concrete drawing or font APIs.
 
+mod inline;
 mod layout;
 mod parse;
 
+pub use inline::{InlineStyle, LinkRun, RichText, TextRun};
 pub use layout::{Block, BlockContent, BlockStyle, Layout, ViewportFlow, task_replacement};
-pub use parse::{Document, Heading, InlineKind, Node, NodeKind, RowAlignment, SourceSpan};
+pub use parse::{
+    Document, Heading, InlineKind, Node, NodeKind, ParseOptions, RowAlignment, SourceSpan,
+};

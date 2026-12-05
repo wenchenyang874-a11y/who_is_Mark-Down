@@ -21,7 +21,8 @@ use crate::{
     dialog,
     document::{Failure, FileVersion},
     editor, layout,
-    preview::{Hit, Interaction, Preview},
+    preview::{Frame, Interaction, Preview},
+    preview_actions,
     settings::{Mode, Settings, SidebarMode},
     sidebar, wide,
     worker::{Response, Worker},
@@ -40,9 +41,10 @@ pub struct App {
     pub preview_start: usize,
     pub visible_rows: Vec<usize>,
     pub folded: HashSet<String>,
-    pub preview_hits: Vec<Hit>,
+    pub preview_frame: Frame,
     pub revision: u64,
     pub drawn_revision: Option<u64>,
+    pub layout_reuse_revision: Option<u64>,
     pub parsed_revision: Option<u64>,
     pub settings: Settings,
     pub narrow_preview: bool,
@@ -113,9 +115,10 @@ impl App {
             preview_start: 0,
             visible_rows: Vec::new(),
             folded: HashSet::new(),
-            preview_hits: Vec::new(),
+            preview_frame: Frame::default(),
             revision: 0,
             drawn_revision: None,
+            layout_reuse_revision: None,
             parsed_revision: None,
             settings: Settings::default(),
             narrow_preview: false,
@@ -166,7 +169,7 @@ impl App {
     fn update_preview_rows(&mut self) {
         self.visible_rows = self.layout.visible_rows(&self.folded);
         self.preview_start = self.visible_anchor(self.preview_start);
-        self.preview_hits.clear();
+        self.preview_frame = Frame::default();
     }
 
     pub fn ready_for_input(&self) {
@@ -246,7 +249,7 @@ pub fn publish_outline() {
             && app.parsed_revision == Some(app.revision)
             && unsafe { IsWindowVisible(app.window.sidebar.outline).as_bool() }
         {
-            sidebar::update_outline(app.revision, &app.layout.headings);
+            sidebar::update_outline(app.revision, app.layout.headings());
             sidebar::follow(app.editor_line);
         }
     });
@@ -523,7 +526,7 @@ fn apply_text(text: &str, saved: Option<FileVersion>, restore_view: Option<edito
         app.preview_start = 0;
         app.visible_rows.clear();
         app.folded.clear();
-        app.preview_hits.clear();
+        app.preview_frame = Frame::default();
         app.parsed_revision = None;
         app.drawn_revision = None;
         Some(app.window.editor)
@@ -616,10 +619,10 @@ pub fn receive_work() {
                         app.diagnostics.log.event("preview_superseded", json!({"revision": revision}));
                         return false;
                     }
-                    let anchor = app.layout.blocks.get(app.preview_start).map_or(app.editor_line, |block| block.source.start_line);
+                    let anchor = app.layout.blocks().get(app.preview_start).map_or(app.editor_line, |block| block.source.start_line);
                     app.preview_start = layout.row_at_line(anchor);
-                    app.diagnostics.log.event("markdown_parsed", json!({"revision": revision, "blocks": layout.blocks.len(), "parse_ms": elapsed_ms}));
-                    app.folded.retain(|anchor| layout.headings.iter().any(|heading| heading.anchor == *anchor));
+                    app.diagnostics.log.event("markdown_parsed", json!({"revision": revision, "blocks": layout.blocks().len(), "parse_ms": elapsed_ms}));
+                    app.folded.retain(|anchor| layout.heading_for_anchor(anchor).is_some());
                     app.parsed_revision = Some(revision);
                     app.layout = layout;
                     app.update_preview_rows();
@@ -958,7 +961,7 @@ pub fn editor_scrolled() {
             return Some(false);
         }
         app.preview_start = row;
-        app.preview_hits.clear();
+        app.preview_frame = Frame::default();
         app.diagnostics
             .log
             .event("editor_scroll_mapped", json!({"line": line, "row": row}));
@@ -974,6 +977,10 @@ pub fn editor_scrolled() {
 }
 
 pub fn navigate_heading(revision: u64, line: usize) {
+    navigate_to_heading(revision, line, "outline_navigate");
+}
+
+fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
     let target = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         if app.revision != revision || app.parsed_revision != Some(revision) {
@@ -985,7 +992,7 @@ pub fn navigate_heading(revision: u64, line: usize) {
         app.preview_start = app.layout.row_at_line(line);
         app.update_preview_rows();
         app.diagnostics.log.event(
-            "outline_navigate",
+            stage,
             json!({"revision": revision, "line": line, "row": app.preview_start, "revealed": previously_folded - app.folded.len()}),
         );
         let overlay = app.sidebar_overlay;
@@ -1042,8 +1049,8 @@ pub fn wheel(delta: i16) {
             return None;
         }
         app.preview_start = row;
-        app.preview_hits.clear();
-        let line = app.layout.blocks.get(row)?.source.start_line;
+        app.preview_frame = Frame::default();
+        let line = app.layout.blocks().get(row)?.source.start_line;
         if app.parsed_revision != Some(app.revision) {
             return None;
         }
@@ -1053,7 +1060,7 @@ pub fn wheel(delta: i16) {
         app.suppress_scroll = true;
         let follow = app
             .layout
-            .blocks
+            .blocks()
             .get(app.visible_rows[(position + app.drawn_blocks / 2).min(maximum)])
             .map_or(line, |block| block.source.start_line);
         Some((app.window.editor, line, follow))
@@ -1073,25 +1080,23 @@ pub fn wheel(delta: i16) {
     queue_images();
 }
 
-pub fn preview_click(x: f32, y: f32) {
-    let hit = APP.with_borrow(|slot| {
+pub fn preview_target(x: f32, y: f32) -> Option<Interaction> {
+    APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
         if app.parsed_revision != Some(app.revision) {
             return None;
         }
-        let action = app
-            .preview_hits
-            .iter()
-            .find(|hit| {
-                let bounds = &hit.bounds;
-                x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom
-            })?
-            .target
-            .clone();
-        Some((app.window.editor, action))
-    });
-    match hit {
-        Some((editor, Interaction::Task { marker, checked })) => {
+        app.preview_frame.interaction_at(x, y)
+    })
+}
+
+pub fn preview_click(x: f32, y: f32) {
+    match preview_target(x, y) {
+        Some(Interaction::Task { marker, checked }) => {
+            let Some(editor) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor))
+            else {
+                return;
+            };
             let snapshot = editor::snapshot(editor);
             if let Some((offset, value)) =
                 wimd_markdown::task_replacement(&snapshot, marker, checked)
@@ -1099,7 +1104,7 @@ pub fn preview_click(x: f32, y: f32) {
                 editor::replace_marker(editor, offset, value);
             }
         }
-        Some((_, Interaction::Fold(anchor))) => {
+        Some(Interaction::Fold(anchor)) => {
             APP.with_borrow_mut(|slot| {
                 let Some(app) = slot.as_mut() else { return };
                 let collapsed = app.folded.insert(anchor.clone());
@@ -1114,8 +1119,82 @@ pub fn preview_click(x: f32, y: f32) {
             invalidate_preview();
             queue_images();
         }
+        Some(Interaction::Link(destination)) => follow_preview_link(&destination),
+        Some(Interaction::CopyCode(row)) => copy_preview_code(row),
         None => (),
     }
+}
+
+fn follow_preview_link(destination: &str) {
+    if destination.starts_with('#') {
+        let target = APP.with_borrow(|slot| {
+            let app = slot.as_ref()?;
+            let line = if destination == "#" {
+                0
+            } else {
+                app.layout
+                    .heading_for_fragment(destination)?
+                    .source
+                    .start_line
+            };
+            Some((app.revision, line))
+        });
+        if let Some((revision, line)) = target {
+            navigate_to_heading(revision, line, "preview_fragment_navigate");
+        } else {
+            status("当前文档中找不到此链接的标题。");
+        }
+        return;
+    }
+    let Some(uri) = preview_actions::external_uri(destination) else {
+        status("此链接需要可由 Windows 打开的绝对地址。");
+        return;
+    };
+    if let Some(owner) = App::host() {
+        let start = std::time::Instant::now();
+        let result = preview_actions::launch_link(owner, uri);
+        APP.with_borrow(|slot| {
+            if let Some(app) = slot.as_ref() {
+                app.diagnostics.log.event("preview_external_link", json!({
+                    "success": result.is_ok(), "shell_error": result.err(), "duration_ms": start.elapsed().as_secs_f64() * 1000.0,
+                }));
+            }
+        });
+        if let Err(code) = result {
+            status(&format!("Windows 无法打开链接（系统代码 {code}）。"));
+        }
+    }
+}
+
+fn copy_preview_code(row: usize) {
+    let code = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let BlockContent::Code { text, .. } = &app.layout.blocks().get(row)?.content else {
+            return None;
+        };
+        Some((
+            app.window.host,
+            (text.len() <= preview_actions::CODE_COPY_LIMIT).then(|| text.clone()),
+        ))
+    });
+    let Some((owner, code)) = code else { return };
+    let Some(code) = code else {
+        status("代码块超过 4 MiB，可在编辑区选择并复制所需内容。");
+        return;
+    };
+    let result = preview_actions::copy_text(owner, &code);
+    APP.with_borrow(|slot| {
+        if let Some(app) = slot.as_ref() {
+            app.diagnostics.log.event("preview_code_copy", json!({
+                "success": result.is_ok(), "bytes": code.len(), "hresult": result.as_ref().err().map(|error| error.code().0),
+            }));
+        }
+    });
+    status(if result.is_ok() {
+        "代码已复制。"
+    } else {
+        "无法写入剪贴板，请重试。"
+    });
 }
 
 fn queue_images() {
@@ -1141,7 +1220,7 @@ fn queue_images() {
             .iter()
             .skip(start)
             .take(18)
-            .map(|&row| &app.layout.blocks[row])
+            .map(|&row| &app.layout.blocks()[row])
         {
             if let BlockContent::Image { destination, .. } = &block.content
                 && !visible.contains(destination)

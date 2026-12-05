@@ -1,4 +1,6 @@
-use wimd_markdown::{BlockContent, Document, InlineKind, Layout, Node, NodeKind, RowAlignment};
+use wimd_markdown::{
+    BlockContent, Document, InlineKind, Layout, Node, NodeKind, ParseOptions, RowAlignment,
+};
 
 fn visits(nodes: &[Node], test: impl Fn(&NodeKind) -> bool + Copy) -> bool {
     nodes
@@ -16,8 +18,8 @@ fn anchors_and_line_mapping_use_original_utf8_and_crlf() {
     assert_eq!(doc.headings[1].depth, 2);
     assert!(source[doc.headings[1].source.bytes.clone()].starts_with("## 1. 问题定义"));
     let layout = Layout::from_document(&doc);
-    assert_eq!(layout.blocks[layout.row_at_line(3)].source.start_line, 2);
-    assert_eq!(layout.blocks[layout.row_at_line(4)].source.start_line, 4);
+    assert_eq!(layout.blocks()[layout.row_at_line(3)].source.start_line, 2);
+    assert_eq!(layout.blocks()[layout.row_at_line(4)].source.start_line, 4);
 }
 
 #[test]
@@ -35,11 +37,11 @@ fn code_tasks_tables_and_images_retain_semantics() {
         |kind| matches!(kind, NodeKind::CodeBlock(Some(language)) if language == "markdown")
     ));
     let layout = Layout::from_document(&doc);
-    assert!(layout.blocks.iter().any(
+    assert!(layout.blocks().iter().any(
         |row| matches!(&row.content, BlockContent::TableRow { header: true, cells, align }
-        if cells == &["名称", "数量"] && align == &[RowAlignment::Left, RowAlignment::Right])
+        if cells.iter().map(|cell| cell.text.as_str()).eq(["名称", "数量"]) && align == &[RowAlignment::Left, RowAlignment::Right])
     ));
-    assert!(layout.blocks.iter().any(
+    assert!(layout.blocks().iter().any(
         |row| matches!(&row.content, BlockContent::Image { alt, destination }
         if alt == "示例" && destination == "img/a.png")
     ));
@@ -53,19 +55,16 @@ fn raw_markup_is_inert_and_nested_blocks_remain_source_ordered() {
         NodeKind::RawHtml(_)
     )));
     let layout = Layout::from_document(&doc);
-    assert!(layout.blocks.len() >= 3);
+    assert!(layout.blocks().len() >= 3);
     assert!(
         layout
-            .blocks
+            .blocks()
             .windows(2)
             .all(|rows| rows[0].source.start_line <= rows[1].source.start_line)
     );
-    assert!(
-        layout
-            .blocks
-            .iter()
-            .all(|row| !matches!(&row.content, BlockContent::Text(text) if text.contains("alert")))
-    );
+    assert!(layout.blocks().iter().all(
+        |row| !matches!(&row.content, BlockContent::Text(text) if text.text.contains("alert"))
+    ));
 }
 
 #[test]
@@ -88,7 +87,7 @@ fn nested_sections_and_task_marker_bytes_are_backend_neutral() {
     let source = "# 根\r\n\r\n> - [X] 中文任务\r\n\r\n## 分节\r\n\r\n当前内容\r\n\r\n# 后续\r\n";
     let layout = Layout::from_document(&Document::parse(source));
     let task = layout
-        .blocks
+        .blocks()
         .iter()
         .find_map(|row| match &row.content {
             BlockContent::Task {
@@ -106,4 +105,69 @@ fn nested_sections_and_task_marker_bytes_are_backend_neutral() {
     layout.reveal(4, &mut folded);
     assert!(folded.contains("分节"));
     assert_eq!(layout.visible_rows(&folded), [0, 1, 2, 4]);
+}
+
+#[test]
+fn rich_runs_keep_nested_styles_links_and_original_token_ranges() {
+    let source = "## [***中文🙂*** 和 `代码`](#下一节)\r\n\r\n> - [ ] ~~完成~~ &amp; $x^2$  \r\n>   第二行\r\n\r\n| [`a`](#下一节) |\r\n| --- |\r\n| **b** |\r\n\r\n## 下一节\r\n\r\n## 下一节\r\n";
+    let layout = Layout::from_document(&Document::parse(source));
+    let BlockContent::Text(heading) = &layout.blocks()[0].content else {
+        panic!("heading")
+    };
+    assert_eq!(heading.text, "中文🙂 和 代码");
+    let bold_italic = &heading.runs[0];
+    assert!(bold_italic.style.strong && bold_italic.style.emphasis);
+    assert_eq!(&heading.text[bold_italic.display.clone()], "中文🙂");
+    assert_eq!(&source[bold_italic.source.bytes.clone()], "中文🙂");
+    let code = heading.runs.last().unwrap();
+    assert!(code.style.monospace);
+    assert_eq!(&source[code.source.bytes.clone()], "`代码`");
+    let link = &heading.links[0];
+    assert_eq!(&heading.text[link.display.clone()], "中文🙂 和 代码");
+    assert_eq!(link.destination, "#下一节");
+    assert_eq!(
+        layout
+            .heading_for_fragment("#%E4%B8%8B%E4%B8%80%E8%8A%82-1")
+            .unwrap()
+            .source
+            .start_line,
+        11
+    );
+    assert!(layout.heading_for_fragment("#%E4%XX").is_none());
+
+    let BlockContent::Task { text, .. } = &layout.blocks()[1].content else {
+        panic!("task")
+    };
+    assert!(text.runs.iter().any(|run| run.style.strikethrough));
+    assert!(
+        text.runs
+            .iter()
+            .any(|run| &source[run.source.bytes.clone()] == "&amp;"
+                && &text.text[run.display.clone()] == "&")
+    );
+    assert!(text.text.contains("$x^2$\n第二行"));
+    let BlockContent::TableRow { cells, .. } = &layout.blocks()[2].content else {
+        panic!("table")
+    };
+    assert_eq!(cells[0].links[0].destination, "#下一节");
+    assert!(cells[0].runs[0].style.monospace);
+}
+
+#[test]
+fn commonmark_profile_keeps_fenced_code_and_disables_extensions() {
+    let source = "- [ ] 任务\n\n~~线~~ $a$\n\n```rust\nfn main() {}\n```\n";
+    let layout = Layout::from_document(&Document::parse_with_options(
+        source,
+        ParseOptions::COMMONMARK,
+    ));
+    assert!(
+        matches!(&layout.blocks()[0].content, BlockContent::Text(text) if text.text == "• [ ] 任务")
+    );
+    assert!(
+        matches!(&layout.blocks()[1].content, BlockContent::Text(text) if text.text == "~~线~~ $a$")
+    );
+    assert!(
+        matches!(&layout.blocks()[2].content, BlockContent::Code { text, language }
+        if text == "fn main() {}\n" && language.as_deref() == Some("rust"))
+    );
 }
