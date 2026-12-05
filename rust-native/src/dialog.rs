@@ -5,23 +5,36 @@ use windows::{
     core::{PCWSTR, PWSTR, w},
 };
 
-pub fn file(owner: HWND, save: bool, log_file: bool) -> Result<Option<PathBuf>, u32> {
+#[derive(Clone, Copy)]
+pub enum FileKind {
+    Markdown,
+    Log,
+    Pdf,
+}
+
+pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, u32> {
     let mut buffer = vec![0_u16; 32_768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrFilter: if log_file {
-            w!("诊断日志 (*.jsonl)\0*.jsonl\0\0")
-        } else {
-            w!("Markdown 文件 (*.md;*.markdown)\0*.md;*.markdown\0所有文件 (*.*)\0*.*\0\0")
+        lpstrFilter: match kind {
+            FileKind::Log => w!("诊断日志 (*.jsonl)\0*.jsonl\0\0"),
+            FileKind::Pdf => w!("PDF 文件 (*.pdf)\0*.pdf\0\0"),
+            FileKind::Markdown => {
+                w!("Markdown 文件 (*.md;*.markdown)\0*.md;*.markdown\0所有文件 (*.*)\0*.*\0\0")
+            }
         },
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: buffer.len() as u32,
-        lpstrDefExt: if log_file { w!("jsonl") } else { w!("md") },
-        lpstrTitle: if log_file {
-            w!("导出本次诊断日志")
-        } else {
-            PCWSTR::null()
+        lpstrDefExt: match kind {
+            FileKind::Markdown => w!("md"),
+            FileKind::Log => w!("jsonl"),
+            FileKind::Pdf => w!("pdf"),
+        },
+        lpstrTitle: match kind {
+            FileKind::Log => w!("导出本次诊断日志"),
+            FileKind::Pdf => w!("导出为 PDF"),
+            FileKind::Markdown => PCWSTR::null(),
         },
         Flags: OFN_NOCHANGEDIR
             | OFN_EXPLORER

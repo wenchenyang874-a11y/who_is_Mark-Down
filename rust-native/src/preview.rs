@@ -4,7 +4,9 @@ use std::{
     ops::Range,
     rc::Rc,
 };
-use wimd_markdown::{BlockContent, BlockStyle, Layout, RichText, RowAlignment, ViewportFlow};
+use wimd_markdown::{
+    BlockContent, BlockStyle, Graphic, Highlight, Layout, RichText, RowAlignment, ViewportFlow,
+};
 use windows::{
     Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND},
@@ -24,7 +26,10 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-use crate::images::Pixels;
+use crate::{
+    images::Pixels,
+    preview_selection::{Position, Selection},
+};
 
 pub struct Preview {
     graphics: ID2D1Factory,
@@ -35,6 +40,7 @@ pub struct Preview {
     headings: [IDWriteTextFormat; 3],
     fold_markers: [IDWriteTextLayout; 2],
     copy_label: IDWriteTextLayout,
+    code_arrows: [IDWriteTextLayout; 2],
     surface: Option<Surface>,
     layouts: RefCell<TextCache>,
 }
@@ -47,7 +53,9 @@ struct Surface {
     border: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
     code_background: ID2D1SolidColorBrush,
-    bitmaps: RefCell<HashMap<String, ID2D1Bitmap>>,
+    selection: ID2D1SolidColorBrush,
+    bitmaps: RefCell<HashMap<Graphic, ID2D1Bitmap>>,
+    code_colors: RefCell<HashMap<[u8; 3], ID2D1SolidColorBrush>>,
 }
 
 pub struct Scene<'a> {
@@ -56,7 +64,12 @@ pub struct Scene<'a> {
     pub visible_rows: &'a [usize],
     pub start: usize,
     pub folded: &'a HashSet<String>,
-    pub images: &'a HashMap<String, Option<Pixels>>,
+    pub details: &'a HashSet<usize>,
+    pub images: &'a HashMap<Graphic, Option<Pixels>>,
+    pub image_revision: u64,
+    pub code_offsets: &'a HashMap<usize, f32>,
+    pub selection: Option<Selection>,
+    pub keyboard_index: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -65,6 +78,8 @@ pub enum Interaction {
     Fold(String),
     Link(String),
     CopyCode(usize),
+    Details(usize),
+    CodeOffset(usize, f32),
 }
 
 struct Hit {
@@ -74,6 +89,7 @@ struct Hit {
 
 struct TextHit {
     bounds: D2D_RECT_F,
+    x: f32,
     text: Rc<MeasuredText>,
 }
 
@@ -82,8 +98,11 @@ pub struct Frame {
     pub count: usize,
     pub layouts_built: usize,
     pub layout_hits: usize,
+    pub graphics_drawn: usize,
     hits: Vec<Hit>,
     text_hits: Vec<TextHit>,
+    selection: Option<Selection>,
+    keyboard: Vec<Hit>,
 }
 
 impl Frame {
@@ -105,7 +124,7 @@ impl Frame {
                 hit.text
                     .layout
                     .HitTestPoint(
-                        x - hit.bounds.left,
+                        x - hit.x,
                         y - hit.bounds.top,
                         &mut trailing,
                         &mut inside,
@@ -125,13 +144,153 @@ impl Frame {
                 .then(|| Interaction::Link(destination.clone()))
         })
     }
+
+    pub fn text_position(&self, x: f32, y: f32) -> Option<Position> {
+        let distance = |hit: &TextHit| {
+            let dx = (hit.bounds.left - x).max(x - hit.bounds.right).max(0.0);
+            let dy = (hit.bounds.top - y).max(y - hit.bounds.bottom).max(0.0);
+            (dx * dx + dy * dy).sqrt()
+        };
+        let hit = self
+            .text_hits
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let mut trailing = BOOL::default();
+        let mut inside = BOOL::default();
+        let mut metric = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            hit.text
+                .layout
+                .HitTestPoint(
+                    x - hit.x,
+                    y - hit.bounds.top,
+                    &mut trailing,
+                    &mut inside,
+                    &mut metric,
+                )
+                .ok()?;
+        }
+        let unit = metric.textPosition + if trailing.as_bool() { metric.length } else { 0 };
+        Some(Position {
+            row: hit.text.key.0,
+            column: hit.text.key.1,
+            unit: unit.min(hit.text.units),
+        })
+    }
+
+    pub fn keyboard_count(&self) -> usize {
+        self.keyboard.len()
+    }
+
+    pub fn keyboard_target(&self, index: usize) -> Option<Interaction> {
+        self.keyboard.get(index).map(|hit| hit.target.clone())
+    }
+
+    fn keyboard_targets(&mut self, viewport_height: f32) {
+        self.keyboard.extend(
+            self.hits
+                .iter()
+                .filter(|hit| hit.bounds.top < viewport_height)
+                .map(|hit| Hit {
+                    bounds: hit.bounds,
+                    target: hit.target.clone(),
+                }),
+        );
+        for hit in &self.text_hits {
+            for (range, destination) in &hit.text.links {
+                let (mut x, mut y) = (0.0, 0.0);
+                let mut metric = DWRITE_HIT_TEST_METRICS::default();
+                if unsafe {
+                    hit.text.layout.HitTestTextPosition(
+                        range.start,
+                        false,
+                        &mut x,
+                        &mut y,
+                        &mut metric,
+                    )
+                }
+                .is_ok()
+                    && hit.bounds.top + metric.top < viewport_height
+                {
+                    let bounds = D2D_RECT_F {
+                        left: hit.x + metric.left,
+                        top: hit.bounds.top + metric.top,
+                        right: (hit.x + metric.left + metric.width.max(10.0)).min(hit.bounds.right),
+                        bottom: hit.bounds.top + metric.top + metric.height,
+                    };
+                    self.keyboard.push(Hit {
+                        bounds,
+                        target: Interaction::Link(destination.clone()),
+                    });
+                }
+            }
+        }
+        self.keyboard.sort_by(|left, right| {
+            left.bounds
+                .top
+                .total_cmp(&right.bounds.top)
+                .then_with(|| left.bounds.left.total_cmp(&right.bounds.left))
+        });
+    }
 }
 
 struct MeasuredText {
     layout: IDWriteTextLayout,
+    key: TextKey,
+    units: u32,
     height: f32,
+    width: f32,
     links: Vec<(Range<u32>, String)>,
     code_backgrounds: Vec<D2D_RECT_F>,
+    graphics: Vec<(D2D_RECT_F, ID2D1Bitmap)>,
+}
+
+/// DirectWrite reserves the inline space. Direct2D draws the bitmap with the
+/// same hit-test metrics after the text pass.
+#[windows_core::implement(IDWriteInlineObject)]
+struct InlineBox {
+    width: f32,
+    height: f32,
+}
+
+impl IDWriteInlineObject_Impl for InlineBox_Impl {
+    fn Draw(
+        &self,
+        _: *const std::ffi::c_void,
+        _: windows_core::Ref<IDWriteTextRenderer>,
+        _: f32,
+        _: f32,
+        _: BOOL,
+        _: BOOL,
+        _: windows_core::Ref<windows_core::IUnknown>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetMetrics(&self) -> Result<DWRITE_INLINE_OBJECT_METRICS> {
+        Ok(DWRITE_INLINE_OBJECT_METRICS {
+            width: self.width,
+            height: self.height,
+            baseline: self.height * 0.8,
+            supportsSideways: false.into(),
+        })
+    }
+
+    fn GetOverhangMetrics(&self) -> Result<DWRITE_OVERHANG_METRICS> {
+        Ok(DWRITE_OVERHANG_METRICS::default())
+    }
+
+    fn GetBreakConditions(
+        &self,
+        before: *mut DWRITE_BREAK_CONDITION,
+        after: *mut DWRITE_BREAK_CONDITION,
+    ) -> Result<()> {
+        unsafe {
+            *before = DWRITE_BREAK_CONDITION_NEUTRAL;
+            *after = DWRITE_BREAK_CONDITION_NEUTRAL;
+        }
+        Ok(())
+    }
 }
 
 type TextKey = (usize, usize);
@@ -142,6 +301,7 @@ struct TextSpec<'a> {
     format: &'a IDWriteTextFormat,
     width: f32,
     alignment: Option<RowAlignment>,
+    code: Option<&'a [Highlight]>,
 }
 
 impl<'a> TextSpec<'a> {
@@ -152,6 +312,7 @@ impl<'a> TextSpec<'a> {
             format,
             width,
             alignment: None,
+            code: None,
         }
     }
 
@@ -167,14 +328,14 @@ impl<'a> TextSpec<'a> {
 /// invalidate it, and retained text has both a size and an entry budget.
 #[derive(Default)]
 struct TextCache {
-    context: Option<(Option<u64>, u32, u32)>,
+    context: Option<(Option<u64>, u64, u32, u32)>,
     entries: HashMap<TextKey, (Rc<MeasuredText>, usize)>,
     order: VecDeque<TextKey>,
     bytes: usize,
 }
 
 impl TextCache {
-    fn prepare(&mut self, context: (Option<u64>, u32, u32)) {
+    fn prepare(&mut self, context: (Option<u64>, u64, u32, u32)) {
         if self.context != Some(context) {
             *self = Self {
                 context: Some(context),
@@ -238,6 +399,7 @@ impl Preview {
             };
             let fold_markers = [label("▾", 20.0)?, label("▸", 20.0)?];
             let copy_label = label("复制", 44.0)?;
+            let code_arrows = [label("‹", 14.0)?, label("›", 14.0)?];
             Ok(Self {
                 graphics,
                 text_factory,
@@ -247,6 +409,7 @@ impl Preview {
                 headings,
                 fold_markers,
                 copy_label,
+                code_arrows,
                 surface: None,
                 layouts: RefCell::new(TextCache::default()),
             })
@@ -288,9 +451,12 @@ impl Preview {
                     }
                 }
             }
-            self.layouts
-                .get_mut()
-                .prepare((scene.revision, size.width, dpi.to_bits()));
+            self.layouts.get_mut().prepare((
+                scene.revision,
+                scene.image_revision,
+                size.width,
+                dpi.to_bits(),
+            ));
             if self.surface.is_none() {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
                     dpiX: dpi,
@@ -341,6 +507,15 @@ impl Preview {
                     },
                     None,
                 )?;
+                let selection = target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.56,
+                        g: 0.72,
+                        b: 0.98,
+                        a: 0.58,
+                    },
+                    None,
+                )?;
                 self.surface = Some(Surface {
                     target,
                     size,
@@ -349,7 +524,9 @@ impl Preview {
                     border,
                     link,
                     code_background,
+                    selection,
                     bitmaps: RefCell::new(HashMap::new()),
+                    code_colors: RefCell::new(HashMap::new()),
                 });
             }
             let surface = self.surface.as_ref().expect("surface initialized");
@@ -384,7 +561,10 @@ impl Preview {
             size.width as f32 * 96.0 / dpi,
             size.height as f32 * 96.0 / dpi,
         );
-        let mut frame = Frame::default();
+        let mut frame = Frame {
+            selection: scene.selection,
+            ..Frame::default()
+        };
         let start = scene.visible_rows.partition_point(|row| *row < scene.start);
         for &row in &scene.visible_rows[start..] {
             let block = &scene.layout.blocks()[row];
@@ -398,12 +578,13 @@ impl Preview {
                 BlockStyle::Code => &self.code,
                 BlockStyle::Body | BlockStyle::Quote => &self.body,
             };
-            if let BlockContent::Image { destination, .. } = &block.content
-                && let Some(Some(pixels)) = scene.images.get(destination)
-                && let Ok(image_height) = surface.image(destination, pixels, x, y, width)
+            if let BlockContent::Graphic { graphic, .. } = &block.content
+                && let Some(Some(pixels)) = scene.images.get(graphic)
+                && let Ok(image_height) = surface.image(graphic, pixels, x, y, width)
             {
                 flow.advance(image_height, false);
                 frame.count += 1;
+                frame.graphics_drawn += 1;
                 continue;
             }
             if matches!(block.style, BlockStyle::Heading(_))
@@ -453,6 +634,7 @@ impl Preview {
                             },
                             surface,
                             &mut frame,
+                            scene.images,
                         )?;
                         row_height = row_height.max(layout.height + 12.0);
                         layouts.push(layout);
@@ -515,6 +697,7 @@ impl Preview {
                         TextSpec::rich(text, format, text_width),
                         surface,
                         &mut frame,
+                        scene.images,
                     )?;
                     unsafe {
                         surface
@@ -559,14 +742,20 @@ impl Preview {
                     });
                     flow.advance(layout.height.max(18.0), false);
                 }
-                BlockContent::Code { text, .. } => {
+                BlockContent::Code {
+                    text, highlights, ..
+                } => {
                     let padding = (width / 8.0).min(12.0);
                     let content_width = (width - 2.0 * padding).max(1.0);
                     let measured = self.measure(
                         (row, 0),
-                        TextSpec::plain(text, format, content_width),
+                        TextSpec {
+                            code: Some(highlights),
+                            ..TextSpec::plain(text, format, content_width)
+                        },
                         surface,
                         &mut frame,
+                        scene.images,
                     )?;
                     let text_top = y + 41.0;
                     let height = text_top - y + measured.height.max(18.0) + padding;
@@ -608,18 +797,118 @@ impl Preview {
                         bounds,
                         target: Interaction::CopyCode(row),
                     });
-                    surface.draw_text(&mut frame, &measured, x + padding, text_top, content_width);
+                    let maximum = (measured.width - content_width).max(0.0);
+                    let offset = scene
+                        .code_offsets
+                        .get(&row)
+                        .copied()
+                        .unwrap_or_default()
+                        .min(maximum);
+                    if maximum > 0.0 {
+                        for (index, target) in [
+                            (offset - content_width * 0.7).max(0.0),
+                            (offset + content_width * 0.7).min(maximum),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if target == offset {
+                                continue;
+                            }
+                            let left = x + padding + index as f32 * 24.0;
+                            let rect = D2D_RECT_F {
+                                left,
+                                top: bounds.top,
+                                right: left + 22.0,
+                                bottom: bounds.bottom,
+                            };
+                            unsafe {
+                                surface
+                                    .target
+                                    .DrawRectangle(&rect, &surface.border, 1.0, None);
+                                surface.target.DrawTextLayout(
+                                    Vector2 {
+                                        X: left + 7.0,
+                                        Y: rect.top + 2.0,
+                                    },
+                                    &self.code_arrows[index],
+                                    &surface.link,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                );
+                            }
+                            frame.hits.push(Hit {
+                                bounds: rect,
+                                target: Interaction::CodeOffset(row, target),
+                            });
+                        }
+                    }
+                    let clip = D2D_RECT_F {
+                        left: x + padding,
+                        right: content_right,
+                        top: text_top,
+                        bottom: y + height,
+                    };
+                    unsafe {
+                        surface
+                            .target
+                            .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                    }
+                    surface.draw_text(
+                        &mut frame,
+                        &measured,
+                        clip.left - offset,
+                        text_top,
+                        content_width + offset,
+                    );
+                    unsafe {
+                        surface.target.PopAxisAlignedClip();
+                    }
                     flow.advance(height, false);
+                }
+                BlockContent::Details { summary, open, .. } => {
+                    let collapsed = *open == scene.details.contains(&row);
+                    let text_width = (width - 24.0).max(1.0);
+                    let measured = self.measure(
+                        (row, 0),
+                        TextSpec::rich(summary, &self.bold, text_width),
+                        surface,
+                        &mut frame,
+                        scene.images,
+                    )?;
+                    let height = measured.height.max(18.0);
+                    let bounds = D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + width,
+                        bottom: y + height + 5.0,
+                    };
+                    unsafe {
+                        surface
+                            .target
+                            .FillRectangle(&bounds, &surface.code_background);
+                        surface.target.DrawTextLayout(
+                            Vector2 { X: x + 3.0, Y: y },
+                            &self.fold_markers[usize::from(collapsed)],
+                            &surface.ink,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                    surface.draw_text(&mut frame, &measured, x + 24.0, y, text_width);
+                    frame.hits.push(Hit {
+                        bounds,
+                        target: Interaction::Details(row),
+                    });
+                    flow.advance(height + 5.0, false);
                 }
                 content => {
                     let spec = match content {
                         BlockContent::Text(text) => TextSpec::rich(text, format, width),
-                        BlockContent::Image { alt, .. } if !alt.is_empty() => {
-                            TextSpec::plain(alt, format, width)
+                        BlockContent::Graphic { fallback, .. } if !fallback.is_empty() => {
+                            TextSpec::plain(fallback, format, width)
                         }
                         _ => TextSpec::plain("图片", format, width),
                     };
-                    let layout = self.measure((row, 0), spec, surface, &mut frame)?;
+                    let layout = self.measure((row, 0), spec, surface, &mut frame, scene.images)?;
                     let height = layout.height.max(18.0);
                     unsafe {
                         if block.style == BlockStyle::Quote {
@@ -641,6 +930,17 @@ impl Preview {
             }
             frame.count += 1;
         }
+        frame.keyboard_targets(size.height as f32 * 96.0 / dpi);
+        if let Some(hit) = scene
+            .keyboard_index
+            .and_then(|index| frame.keyboard.get(index))
+        {
+            unsafe {
+                surface
+                    .target
+                    .DrawRectangle(&hit.bounds, &surface.link, 2.0, None);
+            }
+        }
         Ok(frame)
     }
 
@@ -650,6 +950,7 @@ impl Preview {
         spec: TextSpec<'_>,
         surface: &Surface,
         frame: &mut Frame,
+        images: &HashMap<Graphic, Option<Pixels>>,
     ) -> Result<Rc<MeasuredText>> {
         let mut cache = self.layouts.borrow_mut();
         if let Some((text, _)) = cache.entries.get(&key) {
@@ -672,7 +973,21 @@ impl Preview {
         }
         let mut links = Vec::new();
         let mut code_ranges = Vec::new();
+        let mut placements = Vec::new();
         let mut bytes = text.len() * size_of::<u16>();
+        if let Some(highlights) = spec.code {
+            unsafe {
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            }
+            let mut offsets = Utf16Offsets::new(spec.text);
+            for run in highlights {
+                let color = surface.code_color(run.rgb)?;
+                unsafe {
+                    layout.SetDrawingEffect(&color, offsets.range(&run.display))?;
+                }
+                bytes += size_of::<DWRITE_TEXT_RANGE>();
+            }
+        }
         if let Some(rich) = spec.rich {
             let mut offsets = Utf16Offsets::new(spec.text);
             for run in &rich.runs {
@@ -711,15 +1026,67 @@ impl Preview {
                 links.push((range.startPosition..end, link.destination.clone()));
                 bytes += link.destination.len() + size_of::<(Range<u32>, String)>();
             }
+            let mut offsets = Utf16Offsets::new(spec.text);
+            for item in &rich.graphics {
+                let Some(Some(pixels)) = images.get(&item.graphic) else {
+                    continue;
+                };
+                let range = offsets.range(&item.display);
+                let maximum = if matches!(item.graphic, Graphic::Math { .. }) {
+                    96.0
+                } else {
+                    64.0
+                };
+                let scale = (spec.width / pixels.natural_width)
+                    .min(maximum / pixels.natural_height)
+                    .min(1.0);
+                let width = (pixels.natural_width * scale).max(1.0);
+                let height = (pixels.natural_height * scale).max(1.0);
+                let object: IDWriteInlineObject = InlineBox { width, height }.into();
+                unsafe {
+                    layout.SetInlineObject(&object, range)?;
+                }
+                placements.push((
+                    range.startPosition,
+                    width,
+                    height,
+                    surface.bitmap(&item.graphic, pixels)?,
+                ));
+            }
         }
-        let height = text_height(&layout)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.GetMetrics(&mut metrics)?;
+        }
         let code_backgrounds = inline_code_bounds(&layout, &code_ranges, spec.width)?;
         bytes += code_backgrounds.len() * size_of::<D2D_RECT_F>();
+        let mut graphics = Vec::with_capacity(placements.len());
+        for (position, width, height, bitmap) in placements {
+            let (mut x, mut y) = (0.0, 0.0);
+            let mut metric = DWRITE_HIT_TEST_METRICS::default();
+            unsafe {
+                layout.HitTestTextPosition(position, false, &mut x, &mut y, &mut metric)?;
+            }
+            let top = metric.top + (metric.height - height).max(0.0) / 2.0;
+            graphics.push((
+                D2D_RECT_F {
+                    left: metric.left,
+                    top,
+                    right: metric.left + width,
+                    bottom: top + height,
+                },
+                bitmap,
+            ));
+        }
         let measured = Rc::new(MeasuredText {
             layout,
-            height,
+            key,
+            units: text.len() as u32,
+            height: metrics.height,
+            width: metrics.widthIncludingTrailingWhitespace,
             links,
             code_backgrounds,
+            graphics,
         });
         cache.insert(key, Rc::clone(&measured), bytes);
         frame.layouts_built += 1;
@@ -798,14 +1165,6 @@ fn inline_code_bounds(
     Ok(bounds)
 }
 
-fn text_height(layout: &IDWriteTextLayout) -> Result<f32> {
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    unsafe {
-        layout.GetMetrics(&mut metrics)?;
-    }
-    Ok(metrics.height)
-}
-
 impl Surface {
     fn draw_text(&self, frame: &mut Frame, text: &Rc<MeasuredText>, x: f32, y: f32, width: f32) {
         unsafe {
@@ -823,27 +1182,76 @@ impl Surface {
                 self.target
                     .FillRoundedRectangle(&panel, &self.code_background);
             }
+            if let Some(selection) = frame.selection {
+                let range = selection.in_item(text.key.0, text.key.1, text.units);
+                if !range.is_empty() {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: range.start,
+                        length: range.end - range.start,
+                    };
+                    if let Ok(boxes) = inline_code_bounds(&text.layout, &[range], width) {
+                        for rect in boxes {
+                            let bounds = D2D_RECT_F {
+                                left: x + rect.left,
+                                top: y + rect.top,
+                                right: x + rect.right,
+                                bottom: y + rect.bottom,
+                            };
+                            self.target.FillRectangle(&bounds, &self.selection);
+                        }
+                    }
+                }
+            }
             self.target.DrawTextLayout(
                 Vector2 { X: x, Y: y },
                 &text.layout,
                 &self.ink,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
+            for (bounds, bitmap) in &text.graphics {
+                let bounds = D2D_RECT_F {
+                    left: x + bounds.left,
+                    top: y + bounds.top,
+                    right: x + bounds.right,
+                    bottom: y + bounds.bottom,
+                };
+                self.target.DrawBitmap(
+                    bitmap,
+                    Some(&bounds),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                frame.graphics_drawn += 1;
+            }
         }
-        if !text.links.is_empty() {
-            frame.text_hits.push(TextHit {
-                bounds: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + width,
-                    bottom: y + text.height,
-                },
-                text: Rc::clone(text),
-            });
-        }
+        frame.text_hits.push(TextHit {
+            bounds: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + text.height,
+            },
+            x,
+            text: Rc::clone(text),
+        });
     }
 
-    fn image(&self, key: &str, pixels: &Pixels, x: f32, y: f32, width: f32) -> Result<f32> {
+    fn code_color(&self, rgb: [u8; 3]) -> Result<ID2D1SolidColorBrush> {
+        let mut colors = self.code_colors.borrow_mut();
+        if let Some(color) = colors.get(&rgb) {
+            return Ok(color.clone());
+        }
+        let [r, g, b] = rgb.map(|value| f32::from(value) / 255.0);
+        let brush = unsafe {
+            self.target
+                .CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a: 1.0 }, None)?
+        };
+        colors.insert(rgb, brush.clone());
+        Ok(brush)
+    }
+
+    fn bitmap(&self, key: &Graphic, pixels: &Pixels) -> Result<ID2D1Bitmap> {
         let mut bitmaps = self.bitmaps.borrow_mut();
         if !bitmaps.contains_key(key) {
             let size = D2D_SIZE_U {
@@ -868,8 +1276,13 @@ impl Surface {
             };
             bitmaps.insert(key.to_owned(), bitmap);
         }
-        let width = width.min(pixels.width as f32);
-        let height = width * pixels.height as f32 / pixels.width as f32;
+        Ok(bitmaps[key].clone())
+    }
+
+    fn image(&self, key: &Graphic, pixels: &Pixels, x: f32, y: f32, width: f32) -> Result<f32> {
+        let bitmap = self.bitmap(key, pixels)?;
+        let width = width.min(pixels.natural_width);
+        let height = width * pixels.natural_height / pixels.natural_width;
         let bounds = D2D_RECT_F {
             left: x,
             top: y,
@@ -878,7 +1291,7 @@ impl Surface {
         };
         unsafe {
             self.target.DrawBitmap(
-                &bitmaps[key],
+                &bitmap,
                 Some(&bounds),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,

@@ -4,16 +4,49 @@ param(
     [string] $ScintillaArchive,
 
     [Parameter(Mandatory)]
+    [string] $TypstArchive,
+
+    [Parameter(Mandatory)]
+    [string] $MermaidArchive,
+
+    [Parameter(Mandatory)]
+    [string] $MermaidLicense,
+
+    [Parameter(Mandatory)]
+    [string] $MiTeXArchive,
+
+    [Parameter(Mandatory)]
     [string] $OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
-$archive = (Resolve-Path -LiteralPath $ScintillaArchive).Path
-$archiveHash = '68DABC521837F548298D584831C81B0FA5CDDC7C21C2EF253F5B3CC56289A747'
-$dllHash = '15E48BD363335C63BE69CC0709E5275E301E122F44AD18390F4D16047657DBC9'
-if ((Get-FileHash -LiteralPath $archive).Hash -ne $archiveHash) {
-    throw 'The Scintilla 5.6.9 official SciTE archive does not match the checked archive.'
+
+function Resolve-VerifiedFile([string] $Path, [string] $Hash) {
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    if ((Get-FileHash -LiteralPath $resolved).Hash -ne $Hash) {
+        throw "The checksum does not match the pinned file at $resolved"
+    }
+    return $resolved
 }
+
+function Expand-PinnedEntries([string] $Archive, [string] $Directory, [hashtable] $Entries) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        foreach ($name in $Entries.Keys) {
+            $entry = $zip.GetEntry($name)
+            if ($null -eq $entry) { throw "The archive is missing $name" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $Directory $Entries[$name]))
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+$scintilla = Resolve-VerifiedFile $ScintillaArchive '68DABC521837F548298D584831C81B0FA5CDDC7C21C2EF253F5B3CC56289A747'
+$typst = Resolve-VerifiedFile $TypstArchive '19CE3551153C2FE7EE9FA2F95208310C8F4D3209FEDB699E0333FAF8913F6736'
+$mermaid = Resolve-VerifiedFile $MermaidArchive '11DF20C6A2B22C6DAD95A8F0176C5530D4DC9DE36EF289653EE9FEA13027B14C'
+$mermaidNotice = Resolve-VerifiedFile $MermaidLicense '57ED7943C34463678A150769D4A4F6C95D2A190FE2C1977F74BC883492C94B86'
+$mitex = Resolve-VerifiedFile $MiTeXArchive '0159E214845E49CBDC332D9D572DA112DAE5AD248072E0A7680D38C8307C2E15'
 
 $destination = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $destination) {
@@ -28,21 +61,25 @@ try {
     }
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
-    try {
-        New-Item -ItemType Directory -Path $destination | Out-Null
-        foreach ($name in @('Scintilla.dll', 'License.txt')) {
-            $entry = $zip.GetEntry("wscite/$name")
-            if ($null -eq $entry) { throw "The archive is missing $name." }
-            $file = Join-Path $destination $name
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $file)
-        }
-        if ((Get-FileHash -LiteralPath (Join-Path $destination 'Scintilla.dll')).Hash -ne $dllHash) {
-            throw 'The extracted Scintilla DLL does not match the checked DLL.'
-        }
-    } finally {
-        $zip.Dispose()
+    New-Item -ItemType Directory -Path $destination | Out-Null
+    Expand-PinnedEntries $scintilla $destination @{ 'wscite/Scintilla.dll' = 'Scintilla.dll'; 'wscite/License.txt' = 'License.txt' }
+    $helpers = Join-Path $destination 'render-tools'
+    $package = Join-Path $helpers 'packages/local/mitex/0.2.7'
+    New-Item -ItemType Directory -Path $package -Force | Out-Null
+    Expand-PinnedEntries $typst $helpers @{
+        'typst-x86_64-pc-windows-msvc/typst.exe' = 'typst.exe'
+        'typst-x86_64-pc-windows-msvc/LICENSE' = 'typst-LICENSE'
+        'typst-x86_64-pc-windows-msvc/NOTICE' = 'typst-NOTICE'
     }
+    Expand-PinnedEntries $mermaid $helpers @{ 'mmdr.exe' = 'mmdr.exe' }
+    Copy-Item -LiteralPath $mermaidNotice -Destination (Join-Path $helpers 'mmdr-LICENSE')
+    tar.exe -xf $mitex -C $package
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $package 'typst.toml'))) {
+        throw 'MiTeX package extraction failed.'
+    }
+    $null = Resolve-VerifiedFile (Join-Path $destination 'Scintilla.dll') '15E48BD363335C63BE69CC0709E5275E301E122F44AD18390F4D16047657DBC9'
+    $null = Resolve-VerifiedFile (Join-Path $helpers 'typst.exe') '081217A463ADB006F8894B44227FE4B9C9E91FC85F5463D5948E8370DB9BB31E'
+    $null = Resolve-VerifiedFile (Join-Path $helpers 'mmdr.exe') '4040E3828440E56B2B54FF5BDB2570FFF91AC1A60C4A49F25F713D9CDDFC2CE9'
     Copy-Item -LiteralPath '.\target\release\wimd-native-probe.exe' -Destination $destination
     Write-Output $destination
 } finally {

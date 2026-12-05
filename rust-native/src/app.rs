@@ -2,10 +2,14 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde_json::json;
-use wimd_markdown::{BlockContent, Layout};
+use wimd_markdown::{BlockContent, Graphic, Layout};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -23,6 +27,7 @@ use crate::{
     editor, layout,
     preview::{Frame, Interaction, Preview},
     preview_actions,
+    preview_selection::{self, Position, Selection},
     settings::{Mode, Settings, SidebarMode},
     sidebar, wide,
     worker::{Response, Worker},
@@ -41,6 +46,7 @@ pub struct App {
     pub preview_start: usize,
     pub visible_rows: Vec<usize>,
     pub folded: HashSet<String>,
+    pub details: HashSet<usize>,
     pub preview_frame: Frame,
     pub revision: u64,
     pub drawn_revision: Option<u64>,
@@ -50,18 +56,26 @@ pub struct App {
     pub narrow_preview: bool,
     pub sidebar_overlay: bool,
     pub drawn_blocks: usize,
+    pub drawn_graphics: usize,
     pub show_editor: bool,
     pub show_preview: bool,
     pub suppress_scroll: bool,
     pub editor_line: usize,
     pub wheel_remainder: i32,
-    pub images: HashMap<String, Option<crate::images::Pixels>>,
+    pub images: HashMap<Graphic, Option<crate::images::Pixels>>,
+    pub image_revision: u64,
+    pub code_offsets: HashMap<usize, f32>,
+    pub preview_selection: Option<Selection>,
+    pub preview_keyboard: Option<usize>,
+    preview_drag: Option<(Position, f32, f32)>,
     image_epoch: u64,
     image_loading: bool,
     options_origin: Settings,
     options_touched: bool,
     root: Option<PathBuf>,
     saved: Option<FileVersion>,
+    pending_fragment: Option<String>,
+    pending_reader: bool,
     pending_save: Option<SaveRequest>,
     saving_old_revision: Option<String>,
     active_open: Option<OpenRequest>,
@@ -71,6 +85,7 @@ pub struct App {
     setting_text: bool,
     closing: bool,
     exporting: bool,
+    pdf_export: Option<(u64, Arc<AtomicBool>)>,
     file_epoch: u64,
     external_pending: bool,
     external_reported: bool,
@@ -81,6 +96,7 @@ pub struct App {
 pub enum Intent {
     New,
     Open(PathBuf, Option<PathBuf>),
+    Link(PathBuf, String),
     Reload(PathBuf),
     Close,
 }
@@ -91,6 +107,7 @@ struct OpenRequest {
     path: PathBuf,
     boundary: Option<PathBuf>,
     restore_view: Option<editor::View>,
+    fragment: Option<String>,
 }
 struct SaveRequest {
     operation: u64,
@@ -115,6 +132,7 @@ impl App {
             preview_start: 0,
             visible_rows: Vec::new(),
             folded: HashSet::new(),
+            details: HashSet::new(),
             preview_frame: Frame::default(),
             revision: 0,
             drawn_revision: None,
@@ -124,18 +142,26 @@ impl App {
             narrow_preview: false,
             sidebar_overlay: false,
             drawn_blocks: 0,
+            drawn_graphics: 0,
             show_editor: true,
             show_preview: true,
             suppress_scroll: false,
             editor_line: 0,
             wheel_remainder: 0,
             images: HashMap::new(),
+            image_revision: 0,
+            code_offsets: HashMap::new(),
+            preview_selection: None,
+            preview_keyboard: None,
+            preview_drag: None,
             image_epoch: 0,
             image_loading: false,
             options_origin: Settings::default(),
             options_touched: false,
             root,
             saved: None,
+            pending_fragment: None,
+            pending_reader: false,
             pending_save: None,
             saving_old_revision: None,
             active_open: None,
@@ -145,6 +171,7 @@ impl App {
             setting_text: false,
             closing: false,
             exporting: false,
+            pdf_export: None,
             file_epoch: 0,
             external_pending: false,
             external_reported: false,
@@ -167,9 +194,12 @@ impl App {
     }
 
     fn update_preview_rows(&mut self) {
-        self.visible_rows = self.layout.visible_rows(&self.folded);
+        self.visible_rows = self
+            .layout
+            .visible_rows_with_details(&self.folded, &self.details);
         self.preview_start = self.visible_anchor(self.preview_start);
         self.preview_frame = Frame::default();
+        self.preview_keyboard = None;
     }
 
     pub fn ready_for_input(&self) {
@@ -355,7 +385,7 @@ pub fn command_open() {
         return;
     }
     let Some(host) = App::host() else { return };
-    match dialog::file(host, false, false) {
+    match dialog::file(host, false, dialog::FileKind::Markdown) {
         Ok(Some(path)) => request(Intent::Open(path, None)),
         Err(code) => dialog_failure(code),
         Ok(None) => (),
@@ -391,20 +421,21 @@ fn perform(intent: Intent) {
     match intent {
         Intent::New => {
             cancel_open();
-            apply_text("", None, None);
+            apply_text("", None, None, None);
             status("已新建文档。");
         }
         Intent::Open(path, boundary) => open(path, boundary),
-        Intent::Reload(path) => load(path, None, true),
+        Intent::Link(path, fragment) => load(path, None, false, Some(fragment)),
+        Intent::Reload(path) => load(path, None, true, None),
         Intent::Close => close(),
     }
 }
 
 pub fn open(path: PathBuf, boundary: Option<PathBuf>) {
-    load(path, boundary, false);
+    load(path, boundary, false, None);
 }
 
-fn load(path: PathBuf, boundary: Option<PathBuf>, restore: bool) {
+fn load(path: PathBuf, boundary: Option<PathBuf>, restore: bool, fragment: Option<String>) {
     let saved_view = if restore {
         APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor))
             .map(editor::view)
@@ -420,6 +451,7 @@ fn load(path: PathBuf, boundary: Option<PathBuf>, restore: bool) {
             path,
             boundary,
             restore_view: saved_view,
+            fragment,
         };
         app.latest_open = Some(operation);
         app.diagnostics
@@ -458,7 +490,7 @@ pub fn save(as_new: bool, after: Option<Intent>) {
     };
     let choose = as_new || saved.is_none();
     let target = if choose {
-        match dialog::file(host, true, false) {
+        match dialog::file(host, true, dialog::FileKind::Markdown) {
             Ok(Some(path)) => path,
             Err(code) => {
                 dialog_failure(code);
@@ -506,7 +538,12 @@ fn dirty() -> bool {
     }
 }
 
-fn apply_text(text: &str, saved: Option<FileVersion>, restore_view: Option<editor::View>) {
+fn apply_text(
+    text: &str,
+    saved: Option<FileVersion>,
+    restore_view: Option<editor::View>,
+    fragment: Option<String>,
+) {
     let opened = saved.as_ref().map(|file| file.path.clone());
     let Some(editor) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
@@ -514,9 +551,11 @@ fn apply_text(text: &str, saved: Option<FileVersion>, restore_view: Option<edito
         app.suppress_scroll = true;
         app.revision += 1;
         app.saved = saved;
+        app.pending_fragment = fragment;
         app.file_epoch += 1;
         app.external_reported = false;
         app.image_epoch += 1;
+        app.image_revision += 1;
         app.images.clear();
         if let Some(renderer) = app.renderer.as_mut() {
             renderer.drop_images();
@@ -526,6 +565,11 @@ fn apply_text(text: &str, saved: Option<FileVersion>, restore_view: Option<edito
         app.preview_start = 0;
         app.visible_rows.clear();
         app.folded.clear();
+        app.details.clear();
+        app.code_offsets.clear();
+        app.preview_selection = None;
+        app.preview_keyboard = None;
+        app.preview_drag = None;
         app.preview_frame = Frame::default();
         app.parsed_revision = None;
         app.drawn_revision = None;
@@ -577,7 +621,10 @@ pub fn edited() {
 pub fn submit_preview() {
     let requested = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
-        if (!app.show_preview && app.settings.sidebar != SidebarMode::Outline)
+        if (!app.show_preview
+            && app.settings.sidebar != SidebarMode::Outline
+            && app.pending_fragment.is_none()
+            && !app.pending_reader)
             || app.closing
             || app.parsed_revision == Some(app.revision)
         {
@@ -613,26 +660,47 @@ pub fn receive_work() {
                 layout,
                 elapsed_ms,
             } => {
-                let redraw = APP.with_borrow_mut(|slot| {
-                    let Some(app) = slot.as_mut() else { return false };
+                let result = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
                     if app.revision != revision || app.closing {
                         app.diagnostics.log.event("preview_superseded", json!({"revision": revision}));
-                        return false;
+                        return None;
                     }
                     let anchor = app.layout.blocks().get(app.preview_start).map_or(app.editor_line, |block| block.source.start_line);
                     app.preview_start = layout.row_at_line(anchor);
                     app.diagnostics.log.event("markdown_parsed", json!({"revision": revision, "blocks": layout.blocks().len(), "parse_ms": elapsed_ms}));
                     app.folded.retain(|anchor| layout.heading_for_anchor(anchor).is_some());
+                    app.details.retain(|row| app.layout.blocks().get(*row).zip(layout.blocks().get(*row)).is_some_and(|(old, new)| old == new));
+                    app.code_offsets.retain(|row, _| app.layout.blocks().get(*row).zip(layout.blocks().get(*row)).is_some_and(|(old, new)| old == new));
                     app.parsed_revision = Some(revision);
+                    app.preview_selection = None;
+                    app.preview_keyboard = None;
+                    app.preview_drag = None;
                     app.layout = layout;
                     app.update_preview_rows();
-                    app.show_preview
+                    Some((app.show_preview, app.pending_fragment.take().map(|fragment| app.layout.line_for_fragment(&fragment))))
                 });
+                let Some((redraw, fragment)) = result else {
+                    continue;
+                };
+                match fragment {
+                    Some(Some(line)) => {
+                        navigate_to_heading(revision, line, "preview_document_link")
+                    }
+                    Some(None) => status("已打开文档，该文档中找不到链接的标题。"),
+                    None => (),
+                }
                 if redraw {
                     invalidate_preview();
                     queue_images();
                 }
                 publish_outline();
+                if APP.with_borrow_mut(|slot| {
+                    slot.as_mut()
+                        .is_some_and(|app| std::mem::take(&mut app.pending_reader))
+                }) {
+                    show_reader();
+                }
             }
             Response::Loaded(operation, loaded) => {
                 let current = APP.with_borrow_mut(|slot| {
@@ -647,15 +715,19 @@ pub fn receive_work() {
                         return None;
                     }
                     app.latest_open = None;
-                    Some((request.revision == app.revision, request.restore_view))
+                    Some((
+                        request.revision == app.revision,
+                        request.restore_view,
+                        request.fragment,
+                    ))
                 });
                 match (current, loaded) {
-                    (Some((true, restore_view)), Ok(value)) => {
-                        apply_text(&value.text, Some(value.version), restore_view);
+                    (Some((true, restore_view, fragment)), Ok(value)) => {
+                        apply_text(&value.text, Some(value.version), restore_view, fragment);
                         status("文档已打开。");
                     }
-                    (Some((true, _)), Err(error)) => report("打开失败", operation, &error),
-                    (Some((false, _)), _) => status("打开期间文档已有新的编辑，保留当前内容。"),
+                    (Some((true, _, _)), Err(error)) => report("打开失败", operation, &error),
+                    (Some((false, _, _)), _) => status("打开期间文档已有新的编辑，保留当前内容。"),
                     (None, _) => (),
                 }
             }
@@ -703,27 +775,49 @@ pub fn receive_work() {
                     Err(error) => report("诊断导出失败", 0, &error),
                 }
             }
-            Response::Images(epoch, images) => {
+            Response::PdfExported(operation, result) => {
+                let active = APP.with_borrow_mut(|slot| {
+                    let Some(app) = slot.as_mut() else { return false };
+                    if app.pdf_export.as_ref().is_none_or(|(id, _)| *id != operation) { return false; }
+                    app.pdf_export = None;
+                    app.diagnostics.log.event("pdf_export_finished", json!({"operation": operation, "ok": result.is_ok(), "phase": result.as_ref().err().map(|error| error.phase)}));
+                    !app.closing
+                });
+                if active {
+                    match result {
+                        Ok(summary) if summary.missing_graphics == 0 => status("PDF 已导出。"),
+                        Ok(summary) => status(&format!(
+                            "PDF 已导出。{} 项资源使用文字占位。",
+                            summary.missing_graphics
+                        )),
+                        Err(error) if error.phase == "pdf_cancelled" => status("已取消 PDF 导出。"),
+                        Err(error) => report("PDF 导出失败", operation, &error),
+                    }
+                }
+                close_when_idle();
+            }
+            Response::GraphicReady(epoch, graphic, image, finished) => {
                 let redraw = APP.with_borrow_mut(|slot| {
                     let Some(app) = slot.as_mut() else {
                         return false;
                     };
-                    app.image_loading = false;
+                    if finished { app.image_loading = false; }
                     if epoch != app.image_epoch {
                         return false;
                     }
-                    let decoded = images.iter().filter(|(_, image)| image.is_some()).count();
-                    app.diagnostics.log.event(
-                        "local_images_completed",
-                        json!({"decoded": decoded, "failed": images.len()-decoded}),
-                    );
-                    app.images.extend(images);
+                    if matches!(graphic, Graphic::Image(_)) {
+                        app.diagnostics.log.event("local_images_completed", json!({"decoded": usize::from(image.is_some()), "failed": usize::from(image.is_none())}));
+                    }
+                    app.images.insert(graphic, image);
+                    app.image_revision += 1;
                     app.show_preview
                 });
                 if redraw {
                     invalidate_preview();
                 }
-                queue_images();
+                if finished {
+                    queue_images();
+                }
             }
             Response::WorkspaceRoot(epoch, listing) => sidebar::finish_root(epoch, listing),
             Response::WorkspaceNode(item, epoch, listing) => {
@@ -818,6 +912,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
         let current = pending.revision == app.revision;
         if app.saved.as_ref().and_then(|old| old.path.parent()) != version.path.parent() {
             app.image_epoch += 1;
+            app.image_revision += 1;
             app.images.clear();
             if let Some(renderer) = app.renderer.as_mut() {
                 renderer.drop_images();
@@ -853,6 +948,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
 
 fn close() {
     cancel_open();
+    cancel_pdf();
     let pending = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let host = app.window.host;
@@ -869,7 +965,7 @@ fn close() {
                 app.settings_pending = true;
             }
         }
-        let pending = app.settings_pending || app.recent_writes > 0;
+        let pending = app.settings_pending || app.recent_writes > 0 || app.pdf_export.is_some();
         if pending {
             unsafe {
                 SetTimer(Some(host), CLOSE_TIMER, 2000, None);
@@ -878,7 +974,7 @@ fn close() {
         Some(pending)
     });
     if pending == Some(true) {
-        status("正在保存窗口设置和最近记录…");
+        status("正在完成关闭前的后台操作…");
     } else {
         finish_close();
     }
@@ -886,8 +982,12 @@ fn close() {
 
 fn close_when_idle() {
     let closing = APP.with_borrow(|slot| {
-        slot.as_ref()
-            .is_some_and(|app| app.closing && !app.settings_pending && app.recent_writes == 0)
+        slot.as_ref().is_some_and(|app| {
+            app.closing
+                && !app.settings_pending
+                && app.recent_writes == 0
+                && app.pdf_export.is_none()
+        })
     });
     if closing {
         finish_close();
@@ -920,7 +1020,7 @@ pub fn export_log() {
         return;
     };
     let Some(host) = App::host() else { return };
-    match dialog::file(host, true, true) {
+    match dialog::file(host, true, dialog::FileKind::Log) {
         Ok(Some(target)) => {
             APP.with_borrow_mut(|slot| {
                 if let Some(app) = slot.as_mut() {
@@ -932,6 +1032,61 @@ pub fn export_log() {
         }
         Err(code) => dialog_failure(code),
         Ok(None) => (),
+    }
+}
+
+pub fn export_pdf() {
+    let host = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        (!app.closing && app.pdf_export.is_none()).then_some(app.window.host)
+    });
+    let Some(host) = host else { return };
+    let target = match dialog::file(host, true, dialog::FileKind::Pdf) {
+        Ok(Some(target)) => target,
+        Ok(None) => return,
+        Err(code) => {
+            dialog_failure(code);
+            return;
+        }
+    };
+    let started = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return false;
+        };
+        if app.closing || app.pdf_export.is_some() {
+            return false;
+        }
+        let operation = app.operation();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = app.saved.as_ref().map(|file| file.path.clone());
+        let snapshot = editor::snapshot(app.window.editor);
+        app.pdf_export = Some((operation, cancel.clone()));
+        app.worker.export_pdf(
+            operation,
+            crate::pdf::Export {
+                target,
+                source,
+                snapshot,
+            },
+            cancel,
+        );
+        true
+    });
+    if started {
+        status("正在导出 PDF，可从文件菜单取消。");
+    }
+}
+
+pub fn cancel_pdf() {
+    let pending = APP.with_borrow(|slot| {
+        let Some((_, cancel)) = slot.as_ref().and_then(|app| app.pdf_export.as_ref()) else {
+            return false;
+        };
+        cancel.store(true, Ordering::Relaxed);
+        true
+    });
+    if pending {
+        status("正在取消 PDF 导出…");
     }
 }
 
@@ -990,6 +1145,7 @@ fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
         let previously_folded = app.folded.len();
         app.layout.reveal(line, &mut app.folded);
         app.preview_start = app.layout.row_at_line(line);
+        app.layout.reveal_details(app.preview_start, &mut app.details);
         app.update_preview_rows();
         app.diagnostics.log.event(
             stage,
@@ -1091,7 +1247,11 @@ pub fn preview_target(x: f32, y: f32) -> Option<Interaction> {
 }
 
 pub fn preview_click(x: f32, y: f32) {
-    match preview_target(x, y) {
+    apply_preview_action(preview_target(x, y));
+}
+
+fn apply_preview_action(action: Option<Interaction>) {
+    match action {
         Some(Interaction::Task { marker, checked }) => {
             let Some(editor) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor))
             else {
@@ -1120,8 +1280,171 @@ pub fn preview_click(x: f32, y: f32) {
             queue_images();
         }
         Some(Interaction::Link(destination)) => follow_preview_link(&destination),
+        Some(Interaction::Details(row)) => {
+            APP.with_borrow_mut(|slot| {
+                let Some(app) = slot.as_mut() else { return };
+                if !app.details.remove(&row) {
+                    app.details.insert(row);
+                }
+                app.diagnostics
+                    .log
+                    .event("preview_details_toggle", json!({"row": row}));
+                app.update_preview_rows();
+            });
+            invalidate_preview();
+            queue_images();
+        }
         Some(Interaction::CopyCode(row)) => copy_preview_code(row),
+        Some(Interaction::CodeOffset(row, offset)) => {
+            APP.with_borrow_mut(|slot| {
+                if let Some(app) = slot.as_mut() {
+                    app.code_offsets.insert(row, offset);
+                    app.diagnostics
+                        .log
+                        .event("preview_code_scroll", json!({"row": row, "offset": offset}));
+                }
+            });
+            invalidate_preview();
+        }
         None => (),
+    }
+}
+
+pub fn preview_begin_selection(x: f32, y: f32) -> bool {
+    let captured = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return false;
+        };
+        if app.parsed_revision != Some(app.revision) {
+            return false;
+        }
+        app.preview_keyboard = None;
+        app.preview_selection = None;
+        app.preview_drag = app
+            .preview_frame
+            .text_position(x, y)
+            .map(|position| (position, x, y));
+        app.preview_drag.is_some()
+    });
+    invalidate_preview();
+    captured
+}
+
+pub fn preview_move_selection(x: f32, y: f32) {
+    let changed = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return false;
+        };
+        let Some((anchor, down_x, down_y)) = app.preview_drag else {
+            return false;
+        };
+        if (x - down_x).abs().max((y - down_y).abs()) < 3.0 && app.preview_selection.is_none() {
+            return false;
+        }
+        let Some(end) = app.preview_frame.text_position(x, y) else {
+            return false;
+        };
+        if app.preview_selection.is_some_and(|old| old.end == end) {
+            return false;
+        }
+        app.preview_selection = Some(Selection { anchor, end });
+        true
+    });
+    if changed {
+        invalidate_preview();
+    }
+}
+
+pub fn preview_end_selection(x: f32, y: f32) -> bool {
+    preview_move_selection(x, y);
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return false;
+        };
+        app.preview_drag.take().is_some() && app.preview_selection.is_some()
+    })
+}
+
+pub fn clear_preview_capture() {
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut() {
+            app.preview_drag = None;
+        }
+    });
+}
+
+pub fn preview_traverse(backwards: bool) {
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else { return };
+        let count = app.preview_frame.keyboard_count();
+        app.preview_keyboard = if count == 0 {
+            None
+        } else {
+            Some(match app.preview_keyboard.filter(|index| *index < count) {
+                Some(index) if backwards => (index + count - 1) % count,
+                Some(index) => (index + 1) % count,
+                None if backwards => count - 1,
+                None => 0,
+            })
+        };
+    });
+    invalidate_preview();
+}
+
+pub fn preview_activate() {
+    let action = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        if app.parsed_revision != Some(app.revision) {
+            return None;
+        }
+        app.preview_frame.keyboard_target(app.preview_keyboard?)
+    });
+    apply_preview_action(action);
+}
+
+pub fn copy_preview_selection() {
+    let selected = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let selection = app.preview_selection?;
+        Some((
+            app.window.host,
+            preview_selection::preview_text(
+                &app.layout,
+                &app.visible_rows,
+                Some(selection),
+                preview_actions::CODE_COPY_LIMIT,
+            ),
+        ))
+    });
+    let Some((host, text)) = selected else { return };
+    status(match text {
+        Some(text) if text.is_empty() => "请先选择预览文本。",
+        Some(text) if preview_actions::copy_text(host, &text).is_ok() => "预览文本已复制。",
+        Some(_) => "无法写入剪贴板，请重试。",
+        None => "选区超过 4 MiB，请缩小选择范围。",
+    });
+}
+
+pub fn show_reader() {
+    let document = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.parsed_revision != Some(app.revision) {
+            app.pending_reader = true;
+            return None;
+        }
+        Some((
+            app.window.host,
+            preview_selection::preview_text(&app.layout, &app.visible_rows, None, 8 * 1024 * 1024),
+        ))
+    });
+    match document {
+        Some((host, Some(text))) => {
+            if crate::reader::show(host, &text).is_err() {
+                status("无法打开辅助阅读窗口。");
+            }
+        }
+        Some((_, None)) => status("预览文本超过 8 MiB，无法打开辅助阅读窗口。"),
+        None => submit_preview(),
     }
 }
 
@@ -1129,14 +1452,7 @@ fn follow_preview_link(destination: &str) {
     if destination.starts_with('#') {
         let target = APP.with_borrow(|slot| {
             let app = slot.as_ref()?;
-            let line = if destination == "#" {
-                0
-            } else {
-                app.layout
-                    .heading_for_fragment(destination)?
-                    .source
-                    .start_line
-            };
+            let line = app.layout.line_for_fragment(destination)?;
             Some((app.revision, line))
         });
         if let Some((revision, line)) = target {
@@ -1144,6 +1460,26 @@ fn follow_preview_link(destination: &str) {
         } else {
             status("当前文档中找不到此链接的标题。");
         }
+        return;
+    }
+    if let Some((path, fragment)) = APP.with_borrow(|slot| {
+        let saved = slot.as_ref()?.saved.as_ref()?;
+        let base = url::Url::from_file_path(&saved.path).ok()?;
+        if url::Url::parse(destination).is_ok() {
+            return None;
+        }
+        let url = base.join(destination).ok()?;
+        let path = url.to_file_path().ok()?;
+        let ext = path.extension()?.to_str()?;
+        if !ext.eq_ignore_ascii_case("md") && !ext.eq_ignore_ascii_case("markdown") {
+            return None;
+        }
+        let fragment = url
+            .fragment()
+            .map_or_else(|| "#".to_owned(), |value| format!("#{value}"));
+        Some((path, fragment))
+    }) {
+        request(Intent::Link(path, fragment));
         return;
     }
     let Some(uri) = preview_actions::external_uri(destination) else {
@@ -1200,39 +1536,43 @@ fn copy_preview_code(row: usize) {
 fn queue_images() {
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else { return };
-        if app.image_loading || !app.show_preview || app.closing {
+        if app.image_loading
+            || !app.show_preview
+            || app.closing
+            || app.parsed_revision != Some(app.revision)
+        {
             return;
         }
-        let Some(root) = app
+        let root = app
             .saved
             .as_ref()
             .and_then(|saved| saved.path.parent())
-            .map(|root| root.to_owned())
-        else {
-            return;
-        };
+            .map(|root| root.to_owned());
         let mut visible = Vec::new();
         let start = app
             .visible_rows
             .partition_point(|row| *row < app.preview_start);
-        for block in app
+        for graphic in app
             .visible_rows
             .iter()
             .skip(start)
             .take(18)
-            .map(|&row| &app.layout.blocks()[row])
+            .flat_map(|&row| app.layout.blocks()[row].content.graphics())
         {
-            if let BlockContent::Image { destination, .. } = &block.content
-                && !visible.contains(destination)
-            {
-                visible.push(destination.clone());
-                if visible.len() == 6 {
+            if !visible.contains(graphic) {
+                visible.push(graphic.clone());
+                if visible.len() == 12 {
                     break;
                 }
             }
         }
+        let previous = app.images.len();
         app.images.retain(|key, _| visible.contains(key));
+        if previous != app.images.len() {
+            app.image_revision += 1;
+        }
         visible.retain(|key| !app.images.contains_key(key));
+        visible.truncate(4);
         if visible.is_empty() {
             return;
         }

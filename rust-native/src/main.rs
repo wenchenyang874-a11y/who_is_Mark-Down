@@ -5,10 +5,15 @@ mod diagnostics;
 mod dialog;
 mod document;
 mod editor;
+mod engines;
 mod images;
 mod navigation;
+mod pdf;
 mod preview;
 mod preview_actions;
+mod preview_selection;
+mod reader;
+mod remote_image;
 mod settings;
 mod sidebar;
 mod worker;
@@ -55,6 +60,8 @@ const QUIT: usize = 105;
 const NEW_WINDOW: usize = 106;
 const WORKSPACE: usize = 107;
 const RELOAD: usize = 108;
+const EXPORT_PDF: usize = 109;
+const CANCEL_PDF: usize = 110;
 const CYCLE: usize = 120;
 const SPLIT: usize = 121;
 const EDITOR: usize = 122;
@@ -63,6 +70,7 @@ const NARROW_EDITOR: usize = 124;
 const NARROW_PREVIEW: usize = 125;
 const FOCUS_NEXT: usize = 126;
 const FOCUS_PREVIOUS: usize = 127;
+const ACCESSIBLE_PREVIEW: usize = 128;
 const EXPORT_LOG: usize = 140;
 
 #[derive(Clone, Copy)]
@@ -357,6 +365,8 @@ fn make_menu() -> Result<HMENU> {
                     (RELOAD, w!("重新加载\tF5")),
                     (SAVE, w!("保存\tCtrl+S")),
                     (SAVE_AS, w!("另存为…\tCtrl+Shift+S")),
+                    (EXPORT_PDF, w!("导出为 PDF…")),
+                    (CANCEL_PDF, w!("取消 PDF 导出")),
                     (QUIT, w!("退出\tAlt+F4")),
                 ],
             ),
@@ -368,6 +378,7 @@ fn make_menu() -> Result<HMENU> {
                     (EDITOR, w!("仅编辑")),
                     (PREVIEW, w!("仅预览")),
                     (FOCUS_NEXT, w!("切换窗格焦点\tF6")),
+                    (ACCESSIBLE_PREVIEW, w!("辅助阅读预览…")),
                 ],
             ),
             (w!("帮助(&H)"), vec![(EXPORT_LOG, w!("导出本次诊断日志…"))]),
@@ -431,11 +442,14 @@ fn command(id: usize) {
         sidebar::OUTLINE_TAB => app::set_sidebar_mode(SidebarMode::Outline),
         sidebar::SIDEBAR_TOGGLE => app::toggle_sidebar(),
         SAVE | SAVE_AS => app::save(id == SAVE_AS, None),
+        EXPORT_PDF => app::export_pdf(),
+        CANCEL_PDF => app::cancel_pdf(),
         QUIT => app::request(Intent::Close),
         SPLIT => app::set_mode(Mode::Split),
         EDITOR => app::set_mode(Mode::Editor),
         PREVIEW => app::set_mode(Mode::Preview),
         FOCUS_NEXT | FOCUS_PREVIOUS => focus_pane(id == FOCUS_PREVIOUS),
+        ACCESSIBLE_PREVIEW => app::show_reader(),
         CYCLE => {
             let next = APP.with_borrow(|slot| slot.as_ref().map(|app| app.settings.mode.next()));
             if let Some(mode) = next {
@@ -896,11 +910,17 @@ unsafe extern "system" fn preview_proc(
                         }
                         let scene = preview::Scene {
                             layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start,
-                            folded: &app.folded, images: &app.images,
+                            folded: &app.folded, details: &app.details, images: &app.images, image_revision: app.image_revision,
+                            code_offsets: &app.code_offsets,
+                            selection: app.preview_selection, keyboard_index: app.preview_keyboard,
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {
                                 app.drawn_blocks = frame.count;
+                                if app.drawn_graphics != frame.graphics_drawn {
+                                    app.drawn_graphics = frame.graphics_drawn;
+                                    app.diagnostics.log.event("preview_graphics_drawn", json!({"count": frame.graphics_drawn}));
+                                }
                                 if app.drawn_revision != app.parsed_revision {
                                     app.drawn_revision = app.parsed_revision;
                                     app.diagnostics.log.event("preview_first_draw", json!({
@@ -932,6 +952,23 @@ unsafe extern "system" fn preview_proc(
                 let _ = EndPaint(window, &paint);
             }
             WM_MOUSEWHEEL => app::wheel((wparam.0 >> 16) as i16),
+            WM_LBUTTONDOWN => {
+                let _ = SetFocus(Some(window));
+                let (x, y) = preview_point(window, lparam);
+                if app::preview_begin_selection(x, y) {
+                    SetCapture(window);
+                }
+            }
+            WM_MOUSEMOVE if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window => {
+                let (x, y) = preview_point(window, lparam);
+                app::preview_move_selection(x, y);
+            }
+            WM_CAPTURECHANGED => app::clear_preview_capture(),
+            WM_KEYDOWN if wparam.0 == 0x09 => app::preview_traverse(GetKeyState(0x10) < 0),
+            WM_KEYDOWN if matches!(wparam.0, 0x0d | 0x20) => app::preview_activate(),
+            WM_KEYDOWN if wparam.0 == 0x43 && GetKeyState(0x11) < 0 => {
+                app::copy_preview_selection()
+            }
             WM_SETCURSOR if (lparam.0 as u16) == HTCLIENT as u16 => {
                 let mut point = POINT::default();
                 let dpi = GetDpiForWindow(window).max(96) as f32;
@@ -947,13 +984,25 @@ unsafe extern "system" fn preview_proc(
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_LBUTTONUP => {
-                let dpi = GetDpiForWindow(window).max(96) as f32;
-                let x = f32::from(lparam.0 as i16) * 96.0 / dpi;
-                let y = f32::from((lparam.0 >> 16) as i16) * 96.0 / dpi;
-                app::preview_click(x, y);
+                let (x, y) = preview_point(window, lparam);
+                let selected = app::preview_end_selection(x, y);
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window {
+                    let _ = ReleaseCapture();
+                }
+                if !selected {
+                    app::preview_click(x, y);
+                }
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
     }
     LRESULT(0)
+}
+
+fn preview_point(window: HWND, lparam: LPARAM) -> (f32, f32) {
+    let dpi = unsafe { GetDpiForWindow(window).max(96) } as f32;
+    (
+        f32::from(lparam.0 as i16) * 96.0 / dpi,
+        f32::from((lparam.0 >> 16) as i16) * 96.0 / dpi,
+    )
 }

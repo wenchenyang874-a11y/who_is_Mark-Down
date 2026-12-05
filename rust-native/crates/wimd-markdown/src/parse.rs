@@ -17,12 +17,14 @@ pub enum InlineKind {
     Emphasis,
     Strong,
     Strikethrough,
+    Monospace,
     Link(String),
     Image(String),
     Code(String),
     Text(String),
     Break { hard: bool },
     Math { display: bool, source: String },
+    Footnote(String),
     Task(bool),
 }
 
@@ -49,7 +51,12 @@ pub enum NodeKind {
     TableHead,
     TableRow,
     TableCell,
+    HtmlHeaderCell,
+    Details { open: bool },
+    Summary,
+    FootnoteDefinition(String),
     Rule,
+    HtmlBlock,
     RawHtml(String),
     Inline(InlineKind),
     Group,
@@ -90,6 +97,7 @@ pub struct ParseOptions {
     pub task_lists: bool,
     pub strikethrough: bool,
     pub math: bool,
+    pub footnotes: bool,
 }
 
 impl ParseOptions {
@@ -98,6 +106,7 @@ impl ParseOptions {
         task_lists: false,
         strikethrough: false,
         math: false,
+        footnotes: false,
     };
 }
 
@@ -108,6 +117,7 @@ impl Default for ParseOptions {
             task_lists: true,
             strikethrough: true,
             math: true,
+            footnotes: true,
         }
     }
 }
@@ -125,6 +135,7 @@ impl Document {
         options.set(Options::ENABLE_TASKLISTS, profile.task_lists);
         options.set(Options::ENABLE_STRIKETHROUGH, profile.strikethrough);
         options.set(Options::ENABLE_MATH, profile.math);
+        options.set(Options::ENABLE_FOOTNOTES, profile.footnotes);
         let bytes = source.as_bytes();
         let starts: Vec<_> = std::iter::once(0)
             .chain(bytes.iter().enumerate().filter_map(|(index, byte)| {
@@ -183,6 +194,7 @@ fn container(tag: Tag<'_>) -> NodeKind {
     match tag {
         Tag::Heading { level, .. } => NodeKind::Heading(level as u8),
         Tag::Paragraph => NodeKind::Paragraph,
+        Tag::HtmlBlock => NodeKind::HtmlBlock,
         Tag::BlockQuote(_) => NodeKind::Quote,
         Tag::List(start) => NodeKind::List(start),
         Tag::Item => NodeKind::ListItem,
@@ -203,6 +215,7 @@ fn container(tag: Tag<'_>) -> NodeKind {
         Tag::TableHead => NodeKind::TableHead,
         Tag::TableRow => NodeKind::TableRow,
         Tag::TableCell => NodeKind::TableCell,
+        Tag::FootnoteDefinition(label) => NodeKind::FootnoteDefinition(label.into_string()),
         Tag::Emphasis => NodeKind::Inline(InlineKind::Emphasis),
         Tag::Strong => NodeKind::Inline(InlineKind::Strong),
         Tag::Strikethrough => NodeKind::Inline(InlineKind::Strikethrough),
@@ -219,6 +232,7 @@ fn leaf(event: Event<'_>) -> Option<NodeKind> {
         Event::SoftBreak => InlineKind::Break { hard: false },
         Event::HardBreak => InlineKind::Break { hard: true },
         Event::TaskListMarker(done) => InlineKind::Task(done),
+        Event::FootnoteReference(label) => InlineKind::Footnote(label.into_string()),
         Event::InlineMath(value) => InlineKind::Math {
             display: false,
             source: value.into_string(),

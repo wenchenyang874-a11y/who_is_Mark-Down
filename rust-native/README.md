@@ -26,7 +26,11 @@ Markdown 源码 → Document（语义、源码范围、标题）
 
 原生宿主把显示范围转为 DirectWrite 的 UTF-16 位置，使用排版结果命中换行后的链接。自动排版仍按视口需求执行。同一文档修订和窗格宽度下，重绘复用最多 192 条文本布局，另设 192 KiB 文本和范围预算。文档修订、DPI、宽度或绘图设备变化时按关联资源失效。首帧及首次缓存命中记录创建数和复用数，日志使用修订号和耗时定位问题。
 
-公式保留语义和可读源码，原始 HTML 保留为数据。完整公式与 Mermaid 绘制、HTML 子集、跨块文本选择和 PDF 消费者由后续渲染能力逐项接入。
+公式、Mermaid 与图片由模型产生资源请求。Windows 宿主按需调用随包附带的 Typst 与 MiTeX 排版公式，使用 Mermaid Rust 后端生成图表，再以 resvg 绘制 SVG。预览和 PDF 共用资源解析。独立图片与行内图片支持本地路径、HTTP(S) 和图像 data URI，相对本地图片位于当前文档目录内。常见 HTML 表格、折叠详情和基础行内标签转换为 Markdown 使用的同一套逻辑块，脚本与样式不执行。解析失败或资源不可用时保留可读文字。
+
+鼠标可跨段落和表格单元格选择可见预览文本，`Ctrl+C` 复制。预览获得焦点后可用 `Tab`、`Shift+Tab` 与 `Enter` 操作可见链接和控件。视图菜单提供「辅助阅读预览」，以系统只读文本控件呈现当前预览快照。围栏语言标记用于语法着色，超出窗格的代码可用块内箭头横向移动。跨文档 Markdown 链接经过普通打开与未保存确认流程，再跳到目标锚点。
+
+文件菜单「导出为 PDF」使用当前编辑快照独立分页，包含折叠内容。PDF 保留可搜索的正文、链接、重复表格表头及矢量资源。进度显示在所属窗口，失败和取消保留原目标文件。诊断按操作号记录资源、分页及文件替换阶段。
 
 ## 构建和验证
 
@@ -36,9 +40,16 @@ Markdown 源码 → Document（语义、源码范围、标题）
 cargo test --workspace --offline --locked
 cargo test -p wimd-markdown --offline --locked
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
-.\build-portable.ps1 -ScintillaArchive <wscite569.zip 的路径> -OutputDirectory <新的便携目录>
+.\build-portable.ps1 -ScintillaArchive <SciTE-x64.zip> `
+  -TypstArchive <Typst-x64.zip> -MermaidArchive <mmdr-x64.zip> `
+  -MermaidLicense <mmdr-LICENSE> -MiTeXArchive <mitex-0.2.7.tar.gz> `
+  -OutputDirectory <新的便携目录>
 ```
 
-脚本按 SHA-256 检查官方包和 Scintilla DLL。便携产物包含程序、`Scintilla.dll` 及官方许可。Windows 行为测试使用 `qa/round2.py`、`qa/round2_dialogs.py`、`qa/round3.py`、`qa/round3_interactions.py` 和 `qa/round3_shell.py`，向它们传入产物 EXE 与各自的新测试输出目录。脚本使用自建合成文档和独立设置，窗口操作只发送给本次启动的测试进程。
+脚本按 SHA-256 检查官方发布归档和可执行文件。便携目录包含程序、`Scintilla.dll`、官方许可和 `render-tools`。移动时请保留这些同目录文件。后端从同目录按需启动。固定来源为 [Scintilla 5.6.9](https://www.scintilla.org/SciTEDownload.html)、[Typst 0.15.1](https://github.com/typst/typst/releases/tag/v0.15.1)、[Mermaid Rust 0.3.1](https://github.com/1jehuang/mermaid-rs-renderer/releases/tag/v0.3.1)、[MiTeX 0.2.7](https://typst.app/universe/package/mitex/)。
+
+Windows 行为测试使用 `qa/round2.py`、`qa/round2_dialogs.py`、`qa/round3.py`、`qa/round3_interactions.py` 和 `qa/round3_shell.py`，向它们传入产物 EXE 与各自的新测试输出目录。脚本使用自建合成文档和独立设置，窗口操作只发送给本次启动的测试进程。
 
 `qa/round4_render.py <EXE> <输出目录> --baseline <第三轮 EXE>` 验证 emoji 后的折行链接能定位正确同名标题、光标与文档未被改动，并检查重绘的排版复用。交替比较同一篇合成长文档的首次绘制点、解析到逻辑模型耗时和重复重绘往返。往返测量包含 Windows 消息派发与呈现耗时。
+
+`qa/round5_render.py <EXE> <输出目录>` 需要 Pillow、pypdf 与 pypdfium2。它经实际窗口验证公式、图表、图片、预览选择、跨文档链接和辅助阅读，经系统对话框导出 PDF，再检查中文文本提取、字体嵌入、链接及跨页表头。

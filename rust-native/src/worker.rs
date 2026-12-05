@@ -2,6 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
+        atomic::AtomicBool,
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -9,7 +10,7 @@ use std::{
 };
 
 use serde_json::json;
-use wimd_markdown::{Document, Layout};
+use wimd_markdown::{Document, Graphic, Layout};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::PostMessageW,
@@ -33,7 +34,8 @@ pub enum Response {
     SettingsLoaded(Result<(Settings, bool), Failure>),
     SettingsSaved(Result<(), Failure>),
     LogExported(Result<(), Failure>),
-    Images(u64, Vec<(String, Option<crate::images::Pixels>)>),
+    PdfExported(u64, Result<crate::pdf::Summary, Failure>),
+    GraphicReady(u64, Graphic, Option<crate::images::Pixels>, bool),
     WorkspaceRoot(u64, Result<crate::navigation::Listing, Failure>),
     WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
     Recent(bool, Result<Vec<PathBuf>, Failure>),
@@ -242,8 +244,52 @@ impl Worker {
         });
     }
 
-    pub fn load_images(&self, epoch: u64, root: PathBuf, items: Vec<String>) {
-        self.perform(move |_| Response::Images(epoch, crate::images::load_batch(&root, items)));
+    pub fn export_pdf(&self, operation: u64, export: crate::pdf::Export, cancel: Arc<AtomicBool>) {
+        self.perform(move |log| {
+            let start = Instant::now();
+            let result = crate::pdf::export(export, &cancel, |phase| {
+                log.event("pdf_export_stage", json!({"operation": operation, "phase": phase, "ms": start.elapsed().as_secs_f64() * 1000.0}));
+            }, &log, operation);
+            Response::PdfExported(operation, result)
+        });
+    }
+
+    pub fn load_images(&self, epoch: u64, root: Option<PathBuf>, items: Vec<Graphic>) {
+        let completion = self.completion.clone();
+        let log = self.log.clone();
+        thread::spawn(move || {
+            let temp = tempfile::tempdir().map_err(|error| Failure::at("graphic_workspace", error));
+            let loader = temp.as_ref().map_err(|error| error.phase).and_then(|temp| {
+                crate::images::Loader::new(root.as_deref(), temp.path())
+                    .map_err(|error| error.phase)
+            });
+            let count = items.len();
+            for (index, item) in items.into_iter().enumerate() {
+                let started = Instant::now();
+                let resolved = loader
+                    .as_ref()
+                    .map_err(|phase| (*phase, None))
+                    .and_then(|loader| {
+                        loader
+                            .resolve(&item, false)
+                            .map_err(|error| (error.phase, error.error.raw_os_error()))
+                    });
+                let kind = match item {
+                    Graphic::Image(_) => "image",
+                    Graphic::Math { .. } => "math",
+                    Graphic::Mermaid(_) => "mermaid",
+                };
+                log.event("graphic_resolved", json!({"epoch": epoch, "kind": kind, "result": resolved.as_ref().err(), "ms": started.elapsed().as_secs_f64() * 1000.0}));
+                if !completion.send(Response::GraphicReady(
+                    epoch,
+                    item,
+                    resolved.ok().map(|asset| asset.pixels),
+                    index + 1 == count,
+                )) {
+                    return;
+                }
+            }
+        });
     }
 
     fn perform(&self, task: impl FnOnce(Log) -> Response + Send + 'static) {

@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use crate::parse::{InlineKind, Node, NodeKind, SourceSpan, plain};
+use crate::{Graphic, InlineGraphic};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InlineStyle {
@@ -33,6 +34,7 @@ pub struct RichText {
     pub text: String,
     pub runs: Vec<TextRun>,
     pub links: Vec<LinkRun>,
+    pub graphics: Vec<InlineGraphic>,
 }
 
 impl RichText {
@@ -73,6 +75,14 @@ impl RichText {
                         },
                         in_link,
                     ),
+                    InlineKind::Monospace => self.append(
+                        &node.children,
+                        InlineStyle {
+                            monospace: true,
+                            ..style
+                        },
+                        in_link,
+                    ),
                     InlineKind::Link(destination) if !in_link => {
                         let start = self.text.len();
                         self.append(&node.children, style, true);
@@ -84,14 +94,38 @@ impl RichText {
                             });
                         }
                     }
-                    InlineKind::Image(_) => self.push(&plain(&node.children), &node.source, style),
+                    InlineKind::Image(destination) => {
+                        let alt = plain(&node.children);
+                        let fallback = if alt.is_empty() { "图片" } else { &alt };
+                        self.push_graphic(
+                            fallback,
+                            &node.source,
+                            style,
+                            Graphic::Image(destination.as_str().into()),
+                        );
+                    }
                     InlineKind::Math { display, source } => {
                         let delimiter = if *display { "$$" } else { "$" };
-                        self.push(
+                        self.push_graphic(
                             &format!("{delimiter}{source}{delimiter}"),
                             &node.source,
                             style,
+                            Graphic::Math {
+                                source: source.as_str().into(),
+                                display: *display,
+                            },
                         );
+                    }
+                    InlineKind::Footnote(label) => {
+                        let start = self.text.len();
+                        self.push(&format!("[{label}]"), &node.source, style);
+                        if !in_link {
+                            self.links.push(LinkRun {
+                                display: start..self.text.len(),
+                                source: node.source.clone(),
+                                destination: format!("#fn:{label}"),
+                            });
+                        }
                     }
                     InlineKind::Code(value) => self.push(
                         value,
@@ -113,6 +147,21 @@ impl RichText {
                 _ => self.append(&node.children, style, in_link),
             }
         }
+    }
+
+    fn push_graphic(
+        &mut self,
+        fallback: &str,
+        source: &SourceSpan,
+        style: InlineStyle,
+        graphic: Graphic,
+    ) {
+        let start = self.text.len();
+        self.push(fallback, source, style);
+        self.graphics.push(InlineGraphic {
+            display: start..self.text.len(),
+            graphic,
+        });
     }
 
     fn push(&mut self, text: &str, source: &SourceSpan, style: InlineStyle) {
