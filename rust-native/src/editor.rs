@@ -2,8 +2,13 @@ use std::ffi::CString;
 
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::SendMessageW,
+    UI::{
+        Input::Ime::{GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext},
+        WindowsAndMessaging::SendMessageW,
+    },
 };
+
+use crate::editing::{Edit, Selection};
 
 const SCI_SETTEXT: u32 = 2181;
 const SCI_GETTEXT: u32 = 2182;
@@ -35,6 +40,9 @@ const SCI_ENDUNDOACTION: u32 = 2079;
 const SCI_GETCURRENTPOS: u32 = 2008;
 const SCI_GETANCHOR: u32 = 2009;
 const SCI_SETSEL: u32 = 2160;
+const SCI_GETSELECTIONS: u32 = 2570;
+const SCI_SELECTIONISRECTANGLE: u32 = 2372;
+const SCI_REPLACETARGETMINIMAL: u32 = 2779;
 
 #[derive(Clone, Copy)]
 pub struct View {
@@ -97,6 +105,60 @@ pub fn mark_saved(editor: HWND) {
 
 pub fn is_dirty(editor: HWND) -> bool {
     call(editor, SCI_GETMODIFY, 0, 0) != 0
+}
+
+pub fn composing(window: HWND) -> bool {
+    unsafe {
+        let context = ImmGetContext(window);
+        if context.is_invalid() {
+            return false;
+        }
+        let active = ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) > 0;
+        let _ = ImmReleaseContext(window, context);
+        active
+    }
+}
+
+pub fn selection(editor: HWND) -> Selection {
+    Selection {
+        anchor: call(editor, SCI_GETANCHOR, 0, 0).max(0) as usize,
+        caret: call(editor, SCI_GETCURRENTPOS, 0, 0).max(0) as usize,
+    }
+}
+
+pub fn single_selection(editor: HWND) -> bool {
+    call(editor, SCI_GETSELECTIONS, 0, 0) == 1 && call(editor, SCI_SELECTIONISRECTANGLE, 0, 0) == 0
+}
+
+pub fn select(editor: HWND, selection: Selection) {
+    call(
+        editor,
+        SCI_SETSEL,
+        selection.anchor,
+        selection.caret as isize,
+    );
+}
+
+pub fn apply_edit(editor: HWND, edit: &Edit, preserve_scroll: bool) {
+    let first = call(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    call(editor, SCI_BEGINUNDOACTION, 0, 0);
+    call(
+        editor,
+        SCI_SETTARGETRANGE,
+        edit.range.start,
+        edit.range.end as isize,
+    );
+    call(
+        editor,
+        SCI_REPLACETARGETMINIMAL,
+        edit.text.len(),
+        edit.text.as_ptr() as isize,
+    );
+    select(editor, edit.selection);
+    call(editor, SCI_ENDUNDOACTION, 0, 0);
+    if preserve_scroll && first >= 0 {
+        call(editor, SCI_SETFIRSTVISIBLELINE, first as usize, 0);
+    }
 }
 
 pub fn first_source_line(editor: HWND) -> usize {

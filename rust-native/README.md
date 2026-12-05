@@ -11,6 +11,12 @@ Windows x64 原生原型使用 Win32、Scintilla 与 DirectWrite / Direct2D。�
 - 预览的标题左侧按钮可折叠正文。由目录跳入折叠章节时会打开相应祖先。点击任务框更新一个源码标记，可在编辑区一次撤销。
 - 重新激活窗口时检查当前文件是否被外部修改。F5 重新加载并尽量恢复编辑定位，未保存的文档会先确认。
 
+## 查找与格式
+
+编辑菜单的 `Ctrl+F` 和 `Ctrl+H` 在编辑区顶部打开查找或替换。支持整篇字面查找、大小写开关和循环定位。`F3` / `Shift+F3` 向前或向后查找，查找框里的 `Enter` / `Shift+Enter` 也可定位，`Esc` 关闭查找栏并回到编辑区。全部替换合并为一次撤销，保留选区方向和原先的可见行。后台查找结果绑定当前文档修订和请求，日志记录阶段、耗时和匹配数。
+
+编辑菜单提供粗体 `Ctrl+B`、斜体 `Ctrl+I`、删除线 `Ctrl+Shift+X`、行内代码和一级至三级标题。行内命令可对选中内容应用或取消，保留中文及 Unicode 字节位置。输入法组词期间，快捷键优先交给当前输入控件处理。
+
 ## Markdown 模块
 
 `crates/wimd-markdown` 是可独立编译和测试的 Rust crate。`Document::parse` 使用 WIMD 语法配置，`Document::parse_with_options` 可选择 CommonMark 基线，或显式启用表格、任务列表、删除线及公式识别。模块接收 UTF-8 源码，输出语义树、标题索引和逻辑块。Win32、文件与图片 I/O、链接处理及 DirectWrite / Direct2D 由宿主负责。
@@ -53,3 +59,5 @@ Windows 行为测试使用 `qa/round2.py`、`qa/round2_dialogs.py`、`qa/round3.
 `qa/round4_render.py <EXE> <输出目录> --baseline <第三轮 EXE>` 验证 emoji 后的折行链接能定位正确同名标题、光标与文档未被改动，并检查重绘的排版复用。交替比较同一篇合成长文档的首次绘制点、解析到逻辑模型耗时和重复重绘往返。往返测量包含 Windows 消息派发与呈现耗时。
 
 `qa/round5_render.py <EXE> <输出目录>` 需要 Pillow、pypdf 与 pypdfium2。它经实际窗口验证公式、图表、图片、预览选择、跨文档链接和辅助阅读，经系统对话框导出 PDF，再检查中文文本提取、字体嵌入、链接及跨页表头。
+
+`qa/round6_editing.py <EXE> <输出目录>` 验证中文查找、循环定位、单次和全部替换、撤销、查找栏焦点、窄窗排布及跨显示器操作，使用独立测试目录。`qa/scroll_ime_probe.py` 仅在确认测试窗口属于本次启动的进程并取得前台后投递实际输入法按键，结果记录可用键盘布局和组词覆盖情况。

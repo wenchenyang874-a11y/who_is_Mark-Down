@@ -35,6 +35,12 @@ pub enum Response {
     SettingsSaved(Result<(), Failure>),
     LogExported(Result<(), Failure>),
     PdfExported(u64, Result<crate::pdf::Summary, Failure>),
+    Found(
+        u64,
+        u64,
+        crate::search::Action,
+        Result<crate::search::Outcome, &'static str>,
+    ),
     GraphicReady(u64, Graphic, Option<crate::images::Pixels>, bool),
     WorkspaceRoot(u64, Result<crate::navigation::Listing, Failure>),
     WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
@@ -296,6 +302,32 @@ impl Worker {
         let completion = self.completion.clone();
         let log = self.log.clone();
         thread::spawn(move || completion.send(task(log)));
+    }
+
+    pub fn find(
+        &self,
+        generation: u64,
+        revision: u64,
+        request: crate::search::Request,
+        cancel: Arc<AtomicBool>,
+    ) {
+        self.log.event(
+            "editor_search_requested",
+            json!({
+                "generation": generation, "revision": revision, "action": request.action.key(),
+            }),
+        );
+        self.perform(move |log| {
+            let action = request.action;
+            let start = Instant::now();
+            let result = crate::search::run(request, &cancel);
+            log.event("editor_search_finished", json!({
+                "generation": generation, "revision": revision, "action": action.key(),
+                "matches": result.as_ref().ok().map(|outcome| outcome.total),
+                "result": result.as_ref().err(), "duration_ms": start.elapsed().as_secs_f64() * 1000.0,
+            }));
+            Response::Found(generation, revision, action, result)
+        });
     }
 }
 

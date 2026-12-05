@@ -4,8 +4,10 @@ mod app;
 mod diagnostics;
 mod dialog;
 mod document;
+mod editing;
 mod editor;
 mod engines;
+mod find_bar;
 mod images;
 mod navigation;
 mod pdf;
@@ -14,6 +16,7 @@ mod preview_actions;
 mod preview_selection;
 mod reader;
 mod remote_image;
+mod search;
 mod settings;
 mod sidebar;
 mod worker;
@@ -72,6 +75,15 @@ const FOCUS_NEXT: usize = 126;
 const FOCUS_PREVIOUS: usize = 127;
 const ACCESSIBLE_PREVIEW: usize = 128;
 const EXPORT_LOG: usize = 140;
+const FIND: usize = 170;
+const REPLACE_TEXT: usize = 171;
+const BOLD: usize = 172;
+const ITALIC: usize = 173;
+const STRIKE: usize = 174;
+const INLINE_CODE: usize = 175;
+const HEADING_ONE: usize = 176;
+const HEADING_TWO: usize = 177;
+const HEADING_THREE: usize = 178;
 
 #[derive(Clone, Copy)]
 pub struct Window {
@@ -371,6 +383,22 @@ fn make_menu() -> Result<HMENU> {
                 ],
             ),
             (
+                w!("编辑(&E)"),
+                vec![
+                    (FIND, w!("查找…\tCtrl+F")),
+                    (REPLACE_TEXT, w!("替换…\tCtrl+H")),
+                    (find_bar::NEXT, w!("查找下一个\tF3")),
+                    (find_bar::PREVIOUS, w!("查找上一个\tShift+F3")),
+                    (BOLD, w!("粗体\tCtrl+B")),
+                    (ITALIC, w!("斜体\tCtrl+I")),
+                    (STRIKE, w!("删除线\tCtrl+Shift+X")),
+                    (INLINE_CODE, w!("行内代码")),
+                    (HEADING_ONE, w!("一级标题")),
+                    (HEADING_TWO, w!("二级标题")),
+                    (HEADING_THREE, w!("三级标题")),
+                ],
+            ),
+            (
                 w!("视图(&V)"),
                 vec![
                     (CYCLE, w!("循环切换\tF9")),
@@ -390,7 +418,7 @@ fn make_menu() -> Result<HMENU> {
             for (id, label) in commands {
                 AppendMenuW(popup, MF_STRING, id, label)?;
             }
-            if index == 1 {
+            if index == 2 {
                 let panes = CreatePopupMenu()?;
                 for (id, label) in [
                     (sidebar::WORKSPACE_TAB, w!("工作区")),
@@ -409,11 +437,25 @@ fn make_menu() -> Result<HMENU> {
 }
 
 fn shortcut(host: HWND, message: &MSG) -> bool {
-    if message.message != WM_KEYDOWN {
+    if message.message != WM_KEYDOWN
+        || message.hwnd != host && !unsafe { IsChild(host, message.hwnd).as_bool() }
+    {
         return false;
     }
     let control = unsafe { GetKeyState(0x11) } < 0;
     let shift = unsafe { GetKeyState(0x10) } < 0;
+    let from_editor = APP.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|app| message.hwnd == app.window.editor)
+    });
+    if !control
+        && matches!(message.wParam.0, 0x09 | 0x0d)
+        && !editor::composing(message.hwnd)
+        && let Some(id) = find_bar::tab_or_enter(message.hwnd, shift, message.wParam.0 == 0x09)
+    {
+        return id == 0
+            || unsafe { PostMessageW(Some(host), WM_COMMAND, WPARAM(id), LPARAM(0)).is_ok() };
+    }
     let id = match (message.wParam.0, control, shift) {
         (0x78, false, _) => CYCLE,
         (0x74, false, _) => RELOAD,
@@ -425,8 +467,19 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         (0x4f, true, false) => OPEN,
         (0x53, true, false) => SAVE,
         (0x53, true, true) => SAVE_AS,
+        (0x46, true, false) => FIND,
+        (0x48, true, false) => REPLACE_TEXT,
+        (0x72, false, false) => find_bar::NEXT,
+        (0x72, false, true) => find_bar::PREVIOUS,
+        (0x1b, false, _) if find_bar::is_open(host) => find_bar::CLOSE,
+        (0x42, true, false) if from_editor => BOLD,
+        (0x49, true, false) if from_editor => ITALIC,
+        (0x58, true, true) if from_editor => STRIKE,
         _ => return false,
     };
+    if editor::composing(message.hwnd) {
+        return false;
+    }
     unsafe { PostMessageW(Some(host), WM_COMMAND, WPARAM(id), LPARAM(0)).is_ok() }
 }
 
@@ -444,6 +497,32 @@ fn command(id: usize) {
         SAVE | SAVE_AS => app::save(id == SAVE_AS, None),
         EXPORT_PDF => app::export_pdf(),
         CANCEL_PDF => app::cancel_pdf(),
+        FIND => find_bar::open(find_bar::Mode::Find),
+        REPLACE_TEXT => find_bar::open(find_bar::Mode::Replace),
+        find_bar::CLOSE => find_bar::close(),
+        find_bar::CASE => find_bar::request(search::Action::Count, true),
+        find_bar::NEXT | find_bar::PREVIOUS => {
+            if !App::host().is_some_and(find_bar::is_open) {
+                find_bar::open(find_bar::Mode::Find);
+            }
+            find_bar::request(
+                if id == find_bar::NEXT {
+                    search::Action::Next
+                } else {
+                    search::Action::Previous
+                },
+                false,
+            );
+        }
+        find_bar::REPLACE => find_bar::request(search::Action::Replace, false),
+        find_bar::REPLACE_ALL => find_bar::request(search::Action::ReplaceAll, false),
+        BOLD => app::format_editor(editing::Format::Bold),
+        ITALIC => app::format_editor(editing::Format::Italic),
+        STRIKE => app::format_editor(editing::Format::Strike),
+        INLINE_CODE => app::format_editor(editing::Format::Code),
+        HEADING_ONE..=HEADING_THREE => {
+            app::format_editor(editing::Format::Heading(id - HEADING_ONE + 1))
+        }
         QUIT => app::request(Intent::Close),
         SPLIT => app::set_mode(Mode::Split),
         EDITOR => app::set_mode(Mode::Editor),
@@ -542,10 +621,14 @@ fn layout(host: HWND) {
         side_mode,
         side_visible,
         overlay,
+        find_controls,
+        find_mode,
+        editor_reappeared,
     )) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let mode = app.settings.mode;
         let narrow = mode == Mode::Split && area.width < area.scale(660);
+        let hidden_editor = !app.show_editor;
         app.show_editor =
             mode == Mode::Editor || mode == Mode::Split && (!narrow || !app.narrow_preview);
         app.show_preview =
@@ -561,6 +644,9 @@ fn layout(host: HWND) {
             app.settings.sidebar,
             app.settings.sidebar_visible,
             app.sidebar_overlay,
+            app.find.controls,
+            app.find.mode,
+            hidden_editor && app.show_editor,
         ))
     })
     else {
@@ -596,6 +682,15 @@ fn layout(host: HWND) {
         let right_left = dock + left_width + split_width;
         let right_width = (area.width - right_left).max(0);
         let pane_height = (area.height - footer - top).max(0);
+        let find_height = find_controls.map_or(0, |controls| {
+            controls.arrange(
+                &area,
+                dock,
+                top,
+                left_width,
+                find_mode.filter(|_| show_editor),
+            )
+        });
         let position = |control, x, y, width, height, visible| {
             let _ = MoveWindow(control, x, y, width, height, true);
             let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -603,9 +698,9 @@ fn layout(host: HWND) {
         position(
             window.editor,
             dock,
-            top,
+            top + find_height,
             left_width,
-            pane_height,
+            (pane_height - find_height).max(0),
             show_editor,
         );
         position(
@@ -676,7 +771,10 @@ fn layout(host: HWND) {
             MF_BYCOMMAND.0,
         )
         .ok();
-        if old_focus == window.editor && !show_editor {
+        if (old_focus == window.editor
+            || find_controls.is_some_and(|controls| controls.owns(old_focus)))
+            && !show_editor
+        {
             let _ = SetFocus(Some(window.preview));
         }
         if old_focus == window.preview && !show_preview {
@@ -690,6 +788,9 @@ fn layout(host: HWND) {
             app.editor_line = line;
         }
     });
+    if editor_reappeared {
+        find_bar::request(search::Action::Count, true);
+    }
 }
 
 fn normal_dimensions(host: HWND) -> Option<(i32, i32)> {
@@ -760,7 +861,21 @@ unsafe extern "system" fn main_proc(
                 );
                 layout(window);
             }
-            WM_COMMAND if (wparam.0 >> 16) & 0xffff == editor::SCEN_CHANGE => app::edited(),
+            WM_COMMAND if (wparam.0 >> 16) & 0xffff == editor::SCEN_CHANGE && lparam.0 != 0 => {
+                match wparam.0 & 0xffff {
+                    find_bar::QUERY | find_bar::VALUE => {
+                        find_bar::request(search::Action::Count, true)
+                    }
+                    0 if APP.with_borrow(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|app| app.window.editor.0 as isize == lparam.0)
+                    }) =>
+                    {
+                        app::edited()
+                    }
+                    _ => (),
+                }
+            }
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_NOTIFY if lparam.0 != 0 => {
                 let notification = &*(lparam.0 as *const NMHDR);
@@ -776,6 +891,10 @@ unsafe extern "system" fn main_proc(
                 app::submit_preview();
             }
             WM_TIMER if wparam.0 == CLOSE_TIMER => app::finish_close(),
+            WM_TIMER if wparam.0 == find_bar::TIMER => {
+                let _ = KillTimer(Some(window), find_bar::TIMER);
+                find_bar::timer();
+            }
             WM_CLOSE => app::request(Intent::Close),
             WORK_READY => app::receive_work(),
             STARTED => APP.with_borrow(|slot| {

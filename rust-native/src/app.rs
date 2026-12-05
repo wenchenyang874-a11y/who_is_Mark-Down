@@ -24,10 +24,11 @@ use crate::{
     diagnostics::Diagnostics,
     dialog,
     document::{Failure, FileVersion},
-    editor, layout,
+    editing, editor, find_bar, layout,
     preview::{Frame, Interaction, Preview},
     preview_actions,
     preview_selection::{self, Position, Selection},
+    search,
     settings::{Mode, Settings, SidebarMode},
     sidebar, wide,
     worker::{Response, Worker},
@@ -39,6 +40,7 @@ thread_local! {
 
 pub struct App {
     pub window: Window,
+    pub find: find_bar::State,
     pub diagnostics: Diagnostics,
     pub worker: Worker,
     pub renderer: Option<Preview>,
@@ -125,6 +127,7 @@ impl App {
         }
         Self {
             window,
+            find: find_bar::State::default(),
             diagnostics,
             worker,
             renderer: None,
@@ -210,6 +213,55 @@ impl App {
 
     pub fn host() -> Option<HWND> {
         APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.host))
+    }
+
+    pub fn can_search(&self) -> bool {
+        !self.closing && !self.setting_text
+    }
+}
+
+pub fn editing_window() -> Option<Window> {
+    let (window, mode, need_editor) = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if !app.can_search() {
+            return None;
+        }
+        if !app.show_editor {
+            app.narrow_preview = false;
+        }
+        Some((app.window, app.settings.mode, !app.show_editor))
+    })?;
+    if mode == Mode::Preview {
+        set_mode(Mode::Split);
+    } else if need_editor {
+        layout(window.host);
+    }
+    Some(window)
+}
+
+pub fn format_editor(format: editing::Format) {
+    let Some(window) = editing_window() else {
+        return;
+    };
+    if editor::composing(window.editor) || !editor::single_selection(window.editor) {
+        return;
+    }
+    let text = editor::snapshot(window.editor);
+    if let Some(edit) = editing::format(&text, editor::selection(window.editor), format)
+        && text[edit.range.clone()] != edit.text
+    {
+        editor::apply_edit(window.editor, &edit, false);
+        APP.with_borrow(|slot| {
+            if let Some(app) = slot.as_ref() {
+                app.diagnostics.log.event(
+                    "editor_format_applied",
+                    json!({"format": format.key(), "revision": app.revision}),
+                );
+            }
+        });
+    }
+    unsafe {
+        let _ = SetFocus(Some(window.editor));
     }
 }
 
@@ -594,6 +646,7 @@ fn apply_text(
         }
     });
     refresh_title();
+    find_bar::request(search::Action::Count, true);
     if let Some(path) = opened {
         record_recent(path);
     }
@@ -615,6 +668,7 @@ pub fn edited() {
             SetTimer(Some(host), PARSE_TIMER, 85, None);
         }
         refresh_title();
+        find_bar::request(search::Action::Count, true);
     }
 }
 
@@ -655,6 +709,9 @@ pub fn receive_work() {
             return;
         };
         match reply {
+            Response::Found(generation, revision, action, outcome) => {
+                find_bar::complete(generation, revision, action, outcome)
+            }
             Response::Parsed {
                 revision,
                 layout,

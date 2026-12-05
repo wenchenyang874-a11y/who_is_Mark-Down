@@ -27,7 +27,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     log = output / "native.jsonl"
     child = subprocess.Popen(list(map(os.fspath, [
-        args.exe.resolve(), args.fixture.resolve(), "--log", log,
+        args.exe.resolve(), args.fixture.resolve(), "--log", log, "--state-dir", output / "state",
     ])))
     handle = None
     evidence = {}
@@ -64,8 +64,9 @@ def main():
         evidence["keyboard_language"] = f"{(layout or 0) & 0xffff:04x}"
         evidence["ime_composition_committed"] = False
         if foreground and (layout or 0) & 0xffff == 0x0804:
-            first_bytes = next(row["details"]["bytes"] for row in records(log) if row["stage"] == "preview_requested")
             editor = USER32.FindWindowExW(handle, None, "Scintilla", None)
+            from round2 import message
+            first_bytes = message(editor, 2006)
 
             def key(code):
                 if not editor or USER32.GetForegroundWindow() != handle:
@@ -79,10 +80,11 @@ def main():
             evidence["composition_screenshot"] = capture(handle, output / "ime-composition.png")
             key(0x20)
             time.sleep(0.45)
-            updates = [row for row in records(log) if row["stage"] == "preview_requested"]
-            evidence["committed_unicode_bytes"] = updates[-1]["details"]["bytes"] - first_bytes
+            evidence["committed_unicode_bytes"] = message(editor, 2006) - first_bytes
             if evidence["committed_unicode_bytes"] == len("你好".encode()):
                 evidence["ime_composition_committed"] = capture(handle, output / "ime-committed.png")
+                message(editor, 2176)
+                evidence["ime_single_undo"] = message(editor, 2006) == first_bytes and not message(editor, 2159)
         (output / "input-evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
         print(json.dumps(evidence))
     finally:
