@@ -48,6 +48,7 @@ pub enum Response {
     GraphicReady(u64, Graphic, Option<PreviewImage>, bool),
     PictureLoaded(u64, Result<Arc<Picture>, Failure>),
     PictureSaved(u64, Result<(), Failure>),
+    PictureCopied(u64, Result<(Vec<u8>, bool), Failure>),
     WorkspaceRoot(u64, Result<crate::navigation::Listing, Failure>),
     WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
     Recent(bool, Result<Vec<PathBuf>, Failure>),
@@ -360,6 +361,28 @@ impl Worker {
             });
             log.event("picture_save_finished", json!({"operation": operation, "ok": result.is_ok(), "failure": result.as_ref().err().map(|error| (error.phase, error.error.raw_os_error())), "ms": start.elapsed().as_secs_f64() * 1000.0}));
             Response::PictureSaved(operation, result)
+        });
+    }
+
+    pub fn copy_picture(
+        &self,
+        operation: u64,
+        graphic: Graphic,
+        root: Option<PathBuf>,
+        original: Option<Arc<Original>>,
+    ) {
+        self.perform(move |log| {
+            let started = Instant::now();
+            let cache_hit = original.is_some();
+            let result = (|| {
+                let scratch = tempfile::tempdir().map_err(|error| Failure::at("graphic_workspace", error))?;
+                let loader = images::Loader::new(root.as_deref(), scratch.path())?;
+                let (pixels, full_size) = loader.load_clipboard(&graphic, original, |phase| {
+                    log.event("picture_copy_stage", json!({"operation": operation, "phase": phase, "cache_hit": cache_hit, "ms": started.elapsed().as_secs_f64() * 1000.0}));
+                })?;
+                Ok((crate::preview_actions::picture_dib(pixels), full_size))
+            })();
+            Response::PictureCopied(operation, result)
         });
     }
 

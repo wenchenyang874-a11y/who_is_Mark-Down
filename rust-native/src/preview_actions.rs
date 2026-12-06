@@ -3,10 +3,11 @@ use std::{ffi::OsStr, iter, ptr};
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HWND},
+        Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER, LCS_GM_IMAGES},
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::CF_UNICODETEXT,
+            Ole::{CF_DIBV5, CF_UNICODETEXT},
         },
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     },
@@ -21,20 +22,64 @@ pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
         .map(|unit| if unit == 0 { 0xfffd } else { unit })
         .chain(iter::once(0))
         .collect();
+    let bytes =
+        unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data.as_slice())) };
+    put_clipboard(owner, u32::from(CF_UNICODETEXT.0), bytes)
+}
+
+pub fn picture_dib(mut pixels: crate::images::Pixels) -> Vec<u8> {
+    let header = BITMAPV5HEADER {
+        bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: pixels.width as i32,
+        bV5Height: -(pixels.height as i32),
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: pixels.values.len() as u32,
+        bV5RedMask: 0x00ff_0000,
+        bV5GreenMask: 0x0000_ff00,
+        bV5BlueMask: 0x0000_00ff,
+        bV5AlphaMask: 0xff00_0000,
+        bV5CSType: u32::from_be_bytes(*b"sRGB"),
+        bV5Intent: LCS_GM_IMAGES as u32,
+        ..Default::default()
+    };
+    let mut dib = Vec::with_capacity(size_of::<BITMAPV5HEADER>() + pixels.values.len());
+    // BITMAPV5HEADER has a packed 124-byte representation and no padding.
+    const _: () = assert!(size_of::<BITMAPV5HEADER>() == 124);
+    let header_bytes =
+        unsafe { std::slice::from_raw_parts((&raw const header).cast(), size_of_val(&header)) };
+    dib.extend_from_slice(header_bytes);
+    for pixel in pixels.values.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    dib.append(&mut pixels.values);
+    dib
+}
+
+pub fn copy_picture(owner: HWND, dib: &[u8]) -> Result<()> {
+    put_clipboard(owner, u32::from(CF_DIBV5.0), dib)
+}
+
+fn put_clipboard(owner: HWND, format: u32, bytes: &[u8]) -> Result<()> {
     unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(data.as_slice()))?;
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
         let result = (|| {
-            let buffer = GlobalLock(memory).cast::<u16>();
+            let buffer = GlobalLock(memory).cast::<u8>();
             if buffer.is_null() {
                 return Err(Error::from_thread());
             }
-            ptr::copy_nonoverlapping(data.as_ptr(), buffer, data.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
             // Unlocking the last lock may return FALSE when it succeeds.
             let _ = GlobalUnlock(memory);
             OpenClipboard(Some(owner))?;
-            let transfer = EmptyClipboard().and_then(|()| {
-                SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)))
-            });
+            let transfer =
+                EmptyClipboard().and_then(|()| SetClipboardData(format, Some(HANDLE(memory.0))));
             let _ = CloseClipboard();
             transfer.map(|_| ())
         })();
@@ -76,4 +121,26 @@ pub fn launch_link(owner: HWND, uri: &str) -> std::result::Result<(), isize> {
     }
     .0 as isize;
     if result > 32 { Ok(()) } else { Err(result) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_bitmap_keeps_full_dimensions_top_row_and_straight_alpha() {
+        let dib = picture_dib(crate::images::Pixels {
+            width: 1,
+            height: 2,
+            natural_width: 1.0,
+            natural_height: 2.0,
+            values: vec![0, 32, 128, 128, 44, 55, 66, 255],
+        });
+        let read = |offset| u32::from_le_bytes(dib[offset..offset + 4].try_into().unwrap());
+        assert_eq!(read(0), 124);
+        assert_eq!(read(4), 1);
+        assert_eq!(read(8) as i32, -2);
+        assert_eq!(read(52), 0xff00_0000);
+        assert_eq!(&dib[124..], &[0, 64, 255, 128, 44, 55, 66, 255]);
+    }
 }

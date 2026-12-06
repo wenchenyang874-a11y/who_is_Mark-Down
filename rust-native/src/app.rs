@@ -70,6 +70,7 @@ pub struct App {
     pub wheel_remainder: i32,
     pub images: HashMap<Graphic, Option<crate::images::Pixels>>,
     originals: images::Originals,
+    picture_copy: Option<(u64, u64)>,
     pub image_revision: u64,
     pub code_offsets: HashMap<usize, f32>,
     pub preview_selection: Option<Selection>,
@@ -163,6 +164,7 @@ impl App {
             wheel_remainder: 0,
             images: HashMap::new(),
             originals: images::Originals::default(),
+            picture_copy: None,
             image_revision: 0,
             code_offsets: HashMap::new(),
             preview_selection: None,
@@ -941,6 +943,7 @@ pub fn receive_work() {
                 }
             }
             Response::PictureLoaded(operation, result) => viewer::loaded(operation, result),
+            Response::PictureCopied(operation, result) => complete_picture_copy(operation, result),
             Response::PictureSaved(operation, result) => {
                 viewer::saved(operation, result);
                 close_when_idle();
@@ -1514,6 +1517,7 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
     let command = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("查看图片"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("复制图片"));
         if hit.link.is_some() {
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开链接"));
         }
@@ -1537,6 +1541,7 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
     }
     match command {
         1 => open_picture(hit.graphic),
+        3 => copy_picture(hit.graphic),
         2 => {
             if let Some(link) = hit.link {
                 follow_preview_link(&link);
@@ -1544,6 +1549,73 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
         }
         _ => (),
     }
+}
+
+fn copy_picture(graphic: Graphic) {
+    let started = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot
+            .as_mut()
+            .filter(|app| !app.closing && app.picture_copy.is_none())
+        else {
+            return false;
+        };
+        let root = app
+            .saved
+            .as_ref()
+            .and_then(|file| file.path.parent())
+            .map(PathBuf::from);
+        let original = app.originals.get(&graphic);
+        let operation = app.operation();
+        app.picture_copy = Some((operation, app.image_epoch));
+        app.diagnostics
+            .log
+            .event("picture_copy_requested", json!({"operation": operation}));
+        app.worker.copy_picture(operation, graphic, root, original);
+        true
+    });
+    if started {
+        status("正在准备复制图片…");
+    }
+}
+
+fn complete_picture_copy(operation: u64, result: Result<(Vec<u8>, bool), Failure>) {
+    let target = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let (_, epoch) = app.picture_copy.take()?;
+        Some((app.window.host, !app.closing && app.image_epoch == epoch))
+    });
+    let Some((owner, current)) = target else {
+        return;
+    };
+    if !current {
+        log_event(
+            "picture_copy_finished",
+            json!({"operation": operation, "result": "stale"}),
+        );
+        return;
+    }
+    let (bytes, full_size) = match result {
+        Ok(data) => data,
+        Err(error) => {
+            log_event(
+                "picture_copy_finished",
+                json!({"operation": operation, "result": error.phase, "os_error": error.error.raw_os_error()}),
+            );
+            status("无法准备图片，请查看诊断日志。");
+            return;
+        }
+    };
+    let start = std::time::Instant::now();
+    let result = preview_actions::copy_picture(owner, &bytes);
+    log_event(
+        "picture_copy_finished",
+        json!({"operation": operation, "result": if result.is_ok() { "ok" } else { "clipboard" }, "hresult": result.as_ref().err().map(|err| err.code().0), "bytes": bytes.len(), "full_size": full_size, "clipboard_ms": start.elapsed().as_secs_f64() * 1000.0}),
+    );
+    status(match (result.is_ok(), full_size) {
+        (true, true) => "图片已复制。",
+        (true, false) => "图片已复制（预览分辨率）。",
+        (false, _) => "无法写入剪贴板，请重试。",
+    });
 }
 
 fn open_picture(graphic: Graphic) {

@@ -211,6 +211,27 @@ impl Loader<'_> {
             extension,
         })
     }
+
+    pub fn load_clipboard(
+        &self,
+        graphic: &Graphic,
+        cached: Option<Arc<Original>>,
+        stage: impl Fn(&'static str),
+    ) -> Result<(Pixels, bool), Failure> {
+        stage("read");
+        let original = match cached {
+            Some(data) => data,
+            None => Arc::new(self.read(graphic)?),
+        };
+        stage("decode");
+        if let Ok((image, _)) = self.decode(graphic, &original, Decode::Viewer) {
+            return Ok((image.pixels, true));
+        }
+        // The preview can still display a downscaled copy of a raster larger than the viewer limit.
+        stage("decode_preview");
+        self.decode(graphic, &original, Decode::Preview)
+            .map(|(image, _)| (image.pixels, false))
+    }
 }
 
 /// Decodes on a worker thread. Resources are scoped to the current document,
