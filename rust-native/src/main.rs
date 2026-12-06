@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod appearance;
+mod appearance_window;
 mod diagnostics;
 mod dialog;
 mod document;
@@ -75,6 +77,7 @@ const NARROW_PREVIEW: usize = 125;
 const FOCUS_NEXT: usize = 126;
 const FOCUS_PREVIOUS: usize = 127;
 const ACCESSIBLE_PREVIEW: usize = 128;
+const APPEARANCE: usize = 129;
 const EXPORT_LOG: usize = 140;
 const FIND: usize = 170;
 const REPLACE_TEXT: usize = 171;
@@ -248,8 +251,8 @@ unsafe fn run(
         let right_label = child(w!("STATIC"), w!("实时预览"), WINDOW_STYLE::default(), 0)?;
         let status = child(w!("STATIC"), w!("就绪"), WS_VISIBLE, 0)?;
         let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP, 0)?;
-        let editor_tab = child(w!("BUTTON"), w!("编辑"), WS_TABSTOP, NARROW_EDITOR)?;
-        let preview_tab = child(w!("BUTTON"), w!("预览"), WS_TABSTOP, NARROW_PREVIEW)?;
+        let editor_tab = child(w!("BUTTON"), w!("编辑"), appearance::BUTTON, NARROW_EDITOR)?;
+        let preview_tab = child(w!("BUTTON"), w!("预览"), appearance::BUTTON, NARROW_PREVIEW)?;
         let tab_flags = WS_TABSTOP | WINDOW_STYLE((BS_PUSHLIKE | BS_AUTORADIOBUTTON) as u32);
         let tree_flags = WS_TABSTOP
             | WS_BORDER
@@ -266,7 +269,7 @@ unsafe fn run(
             toggle: child(
                 w!("BUTTON"),
                 w!("侧栏"),
-                WS_TABSTOP,
+                appearance::BUTTON,
                 sidebar::SIDEBAR_TOGGLE,
             )?,
             workspace: child(
@@ -327,6 +330,8 @@ unsafe fn run(
             sidebar: side,
         };
         APP.with_borrow_mut(|slot| *slot = Some(App::new(window, diagnostics, root)));
+        appearance::activate(appearance::resolve(appearance::Theme::System));
+        apply_window_palette(window);
         layout(host);
         let _ = ShowWindow(host, SW_SHOWNORMAL);
         APP.with_borrow(|slot| {
@@ -408,6 +413,7 @@ fn make_menu() -> Result<HMENU> {
                     (PREVIEW, w!("仅预览")),
                     (FOCUS_NEXT, w!("切换窗格焦点\tF6")),
                     (ACCESSIBLE_PREVIEW, w!("辅助阅读预览…")),
+                    (APPEARANCE, w!("外观设置…")),
                 ],
             ),
             (w!("帮助(&H)"), vec![(EXPORT_LOG, w!("导出本次诊断日志…"))]),
@@ -438,6 +444,9 @@ fn make_menu() -> Result<HMENU> {
 }
 
 fn shortcut(host: HWND, message: &MSG) -> bool {
+    if appearance_window::message(message) {
+        return true;
+    }
     if viewer::shortcut(message) {
         return true;
     }
@@ -533,6 +542,7 @@ fn command(id: usize) {
         PREVIEW => app::set_mode(Mode::Preview),
         FOCUS_NEXT | FOCUS_PREVIOUS => focus_pane(id == FOCUS_PREVIOUS),
         ACCESSIBLE_PREVIEW => app::show_reader(),
+        APPEARANCE => app::show_appearance(),
         CYCLE => {
             let next = APP.with_borrow(|slot| slot.as_ref().map(|app| app.settings.mode.next()));
             if let Some(mode) = next {
@@ -847,6 +857,24 @@ unsafe extern "system" fn main_proc(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_DRAWITEM => return appearance::paint_button(lparam),
+            WM_ERASEBKGND => {
+                let mut area = RECT::default();
+                if GetClientRect(window, &mut area).is_ok() {
+                    FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
+                }
+                return LRESULT(1);
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                return appearance::control_color(
+                    HDC(wparam.0 as *mut _),
+                    message != WM_CTLCOLORSTATIC,
+                );
+            }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+                app::system_appearance_changed();
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_SIZE => {
                 layout(window);
                 app::publish_outline();
@@ -918,6 +946,34 @@ unsafe extern "system" fn main_proc(
     LRESULT(0)
 }
 
+fn apply_window_palette(window: Window) {
+    use windows::Win32::UI::Controls::{TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR};
+    let palette = appearance::current();
+    appearance::window_frame(window.host);
+    editor::set_palette(window.editor, palette);
+    unsafe {
+        for tree in [
+            window.sidebar.workspace,
+            window.sidebar.recent,
+            window.sidebar.outline,
+        ] {
+            for (message, color) in [
+                (TVM_SETBKCOLOR, palette.editor),
+                (TVM_SETTEXTCOLOR, palette.ink),
+                (TVM_SETLINECOLOR, palette.muted),
+            ] {
+                SendMessageW(tree, message, None, Some(LPARAM(color.rgb().0 as isize)));
+            }
+        }
+        let _ = RedrawWindow(
+            Some(window.host),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
+}
+
 unsafe extern "system" fn splitter_proc(
     window: HWND,
     message: u32,
@@ -971,7 +1027,7 @@ unsafe extern "system" fn splitter_proc(
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut paint);
-                FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_3DFACE));
+                FillRect(dc, &paint.rcPaint, appearance::splitter());
                 let _ = EndPaint(window, &paint);
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
@@ -1020,7 +1076,7 @@ unsafe extern "system" fn preview_proc(
                         if !app.show_preview { return false; }
                         let start = Instant::now();
                         if app.renderer.is_none() {
-                            match Preview::new() {
+                            match Preview::new(&app.appearance.preview) {
                                 Ok(renderer) => {
                                     app.diagnostics.log.event("preview_backend_ready", json!({}));
                                     app.renderer = Some(renderer);
@@ -1039,6 +1095,12 @@ unsafe extern "system" fn preview_proc(
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {
+                                if let Some((reason, operation, applied)) = app.appearance_paint.take() {
+                                    app.diagnostics.log.event("appearance_preview_drawn", json!({"reason": reason, "operation": operation,
+                                        "layouts_built": frame.layouts_built, "layout_hits": frame.layout_hits,
+                                        "since_apply_ms": applied.elapsed().as_secs_f64() * 1000.0,
+                                        "draw_ms": start.elapsed().as_secs_f64() * 1000.0}));
+                                }
                                 app.drawn_blocks = frame.count;
                                 if app.drawn_graphics != frame.graphics_drawn {
                                     app.drawn_graphics = frame.graphics_drawn;
@@ -1069,7 +1131,7 @@ unsafe extern "system" fn preview_proc(
                         }
                     });
                     if !painted {
-                        FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
+                        FillRect(dc, &paint.rcPaint, appearance::brush(true));
                     }
                 }
                 let _ = EndPaint(window, &paint);

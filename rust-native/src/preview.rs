@@ -13,8 +13,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_PIXEL_FORMAT,
+                    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
                 },
                 *,
             },
@@ -27,6 +26,7 @@ use windows::{
 use windows_numerics::Vector2;
 
 use crate::{
+    appearance::{self, Font, Palette},
     images::Pixels,
     preview_selection::{Position, Selection},
 };
@@ -34,6 +34,12 @@ use crate::{
 pub struct Preview {
     graphics: ID2D1Factory,
     text_factory: IDWriteFactory,
+    typography: Typography,
+    surface: Option<Surface>,
+    layouts: RefCell<TextCache>,
+}
+
+struct Typography {
     body: IDWriteTextFormat,
     bold: IDWriteTextFormat,
     code: IDWriteTextFormat,
@@ -41,14 +47,13 @@ pub struct Preview {
     fold_markers: [IDWriteTextLayout; 2],
     copy_label: IDWriteTextLayout,
     code_arrows: [IDWriteTextLayout; 2],
-    surface: Option<Surface>,
-    layouts: RefCell<TextCache>,
 }
 
 struct Surface {
     target: ID2D1HwndRenderTarget,
     size: D2D_SIZE_U,
     dpi: f32,
+    palette: Palette,
     ink: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
@@ -399,16 +404,39 @@ impl TextCache {
 }
 
 impl Preview {
-    pub fn new() -> Result<Self> {
+    pub fn new(font: &Font) -> Result<Self> {
         unsafe {
             let graphics = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let text_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text_factory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let typography = Typography::new(&text_factory, font)?;
+            Ok(Self {
+                graphics,
+                text_factory,
+                typography,
+                surface: None,
+                layouts: RefCell::new(TextCache::default()),
+            })
+        }
+    }
+
+    pub fn set_font(&mut self, font: &Font) -> Result<()> {
+        self.typography = Typography::new(&self.text_factory, font)?;
+        *self.layouts.get_mut() = TextCache::default();
+        Ok(())
+    }
+}
+
+impl Typography {
+    fn new(text_factory: &IDWriteFactory, font: &Font) -> Result<Self> {
+        let family = crate::wide(std::ffi::OsStr::new(&font.family));
+        let scale = font.dips() / 16.0;
+        unsafe {
             let format = |size, bold, code| {
                 text_factory.CreateTextFormat(
                     if code {
                         w!("Consolas")
                     } else {
-                        w!("Microsoft YaHei UI")
+                        windows::core::PCWSTR(family.as_ptr())
                     },
                     None,
                     if bold {
@@ -418,7 +446,7 @@ impl Preview {
                     },
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    size,
+                    size * scale,
                     w!("zh-CN"),
                 )
             };
@@ -430,16 +458,27 @@ impl Preview {
                 format(24.0, true, false)?,
                 format(19.0, true, false)?,
             ];
+            let controls = if font.family == "Microsoft YaHei UI" && font.points == 12 {
+                body.clone()
+            } else {
+                text_factory.CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    16.0,
+                    w!("zh-CN"),
+                )?
+            };
             let label = |text: &str, width| {
                 let text: Vec<_> = text.encode_utf16().collect();
-                text_factory.CreateTextLayout(&text, &body, width, 32.0)
+                text_factory.CreateTextLayout(&text, &controls, width, 32.0)
             };
             let fold_markers = [label("▾", 20.0)?, label("▸", 20.0)?];
             let copy_label = label("复制", 44.0)?;
             let code_arrows = [label("‹", 14.0)?, label("›", 14.0)?];
             Ok(Self {
-                graphics,
-                text_factory,
                 body,
                 bold,
                 code,
@@ -447,12 +486,12 @@ impl Preview {
                 fold_markers,
                 copy_label,
                 code_arrows,
-                surface: None,
-                layouts: RefCell::new(TextCache::default()),
             })
         }
     }
+}
 
+impl Preview {
     fn reset_surface(&mut self) {
         self.surface = None;
         *self.layouts.get_mut() = TextCache::default();
@@ -475,7 +514,9 @@ impl Preview {
             return Ok(Frame::default());
         }
         unsafe {
+            let palette = appearance::current();
             if let Some(surface) = self.surface.as_mut() {
+                surface.recolor(palette);
                 if surface.dpi != dpi {
                     surface.target.SetDpi(dpi, dpi);
                     surface.dpi = dpi;
@@ -508,55 +549,16 @@ impl Preview {
                 let target = self
                     .graphics
                     .CreateHwndRenderTarget(&properties, &window_properties)?;
-                let ink = target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.09,
-                        g: 0.13,
-                        b: 0.2,
-                        a: 1.0,
-                    },
-                    None,
-                )?;
-                let border = target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.78,
-                        g: 0.81,
-                        b: 0.85,
-                        a: 1.0,
-                    },
-                    None,
-                )?;
-                let link = target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.10,
-                        g: 0.32,
-                        b: 0.65,
-                        a: 1.0,
-                    },
-                    None,
-                )?;
-                let code_background = target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 233.0 / 255.0,
-                        g: 238.0 / 255.0,
-                        b: 246.0 / 255.0,
-                        a: 1.0,
-                    },
-                    None,
-                )?;
-                let selection = target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.56,
-                        g: 0.72,
-                        b: 0.98,
-                        a: 0.58,
-                    },
-                    None,
-                )?;
+                let ink = target.CreateSolidColorBrush(&palette.ink.d2d(1.0), None)?;
+                let border = target.CreateSolidColorBrush(&palette.border.d2d(1.0), None)?;
+                let link = target.CreateSolidColorBrush(&palette.link.d2d(1.0), None)?;
+                let code_background = target.CreateSolidColorBrush(&palette.code.d2d(1.0), None)?;
+                let selection = target.CreateSolidColorBrush(&palette.selection.d2d(0.62), None)?;
                 self.surface = Some(Surface {
                     target,
                     size,
                     dpi,
+                    palette,
                     ink,
                     border,
                     link,
@@ -568,12 +570,7 @@ impl Preview {
             }
             let surface = self.surface.as_ref().expect("surface initialized");
             surface.target.BeginDraw();
-            surface.target.Clear(Some(&D2D1_COLOR_F {
-                r: 0.98,
-                g: 0.985,
-                b: 0.994,
-                a: 1.0,
-            }));
+            surface.target.Clear(Some(&palette.preview.d2d(1.0)));
             surface
                 .bitmaps
                 .borrow_mut()
@@ -603,17 +600,18 @@ impl Preview {
             ..Frame::default()
         };
         let start = scene.visible_rows.partition_point(|row| *row < scene.start);
+        let typography = &self.typography;
         for &row in &scene.visible_rows[start..] {
             let block = &scene.layout.blocks()[row];
             let Some((x, y, width)) = flow.position(block.indent) else {
                 break;
             };
             let format = match block.style {
-                BlockStyle::Heading(1) => &self.headings[0],
-                BlockStyle::Heading(2) => &self.headings[1],
-                BlockStyle::Heading(_) => &self.headings[2],
-                BlockStyle::Code => &self.code,
-                BlockStyle::Body | BlockStyle::Quote => &self.body,
+                BlockStyle::Heading(1) => &typography.headings[0],
+                BlockStyle::Heading(2) => &typography.headings[1],
+                BlockStyle::Heading(_) => &typography.headings[2],
+                BlockStyle::Code => &typography.code,
+                BlockStyle::Body | BlockStyle::Quote => &typography.body,
             };
             if let BlockContent::Graphic { graphic, .. } = &block.content
                 && let Some(Some(pixels)) = scene.images.get(graphic)
@@ -641,7 +639,7 @@ impl Preview {
                             X: x - 18.0,
                             Y: y + 4.0,
                         },
-                        &self.fold_markers[usize::from(folded)],
+                        &typography.fold_markers[usize::from(folded)],
                         &surface.ink,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
@@ -672,7 +670,7 @@ impl Preview {
                                 alignment: align.get(index).copied(),
                                 ..TextSpec::rich(
                                     cell,
-                                    if *header { &self.bold } else { format },
+                                    if *header { &typography.bold } else { format },
                                     (cell_width - 12.0).max(1.0),
                                 )
                             },
@@ -832,7 +830,7 @@ impl Preview {
                                 X: bounds.left + 7.0,
                                 Y: bounds.top + 2.0,
                             },
-                            &self.copy_label,
+                            &typography.copy_label,
                             &surface.link,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
@@ -875,7 +873,7 @@ impl Preview {
                                         X: left + 7.0,
                                         Y: rect.top + 2.0,
                                     },
-                                    &self.code_arrows[index],
+                                    &typography.code_arrows[index],
                                     &surface.link,
                                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                                 );
@@ -914,7 +912,7 @@ impl Preview {
                     let text_width = (width - 24.0).max(1.0);
                     let measured = self.measure(
                         (row, 0),
-                        TextSpec::rich(summary, &self.bold, text_width),
+                        TextSpec::rich(summary, &typography.bold, text_width),
                         surface,
                         &mut frame,
                         scene.images,
@@ -932,7 +930,7 @@ impl Preview {
                             .FillRectangle(&bounds, &surface.code_background);
                         surface.target.DrawTextLayout(
                             Vector2 { X: x + 3.0, Y: y },
-                            &self.fold_markers[usize::from(collapsed)],
+                            &typography.fold_markers[usize::from(collapsed)],
                             &surface.ink,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
@@ -1218,6 +1216,23 @@ fn inline_code_bounds(
 }
 
 impl Surface {
+    fn recolor(&mut self, palette: Palette) {
+        if self.palette == palette {
+            return;
+        }
+        self.palette = palette;
+        // Layouts retain these effect objects, so repaint them in place.
+        unsafe {
+            self.ink.SetColor(&palette.ink.d2d(1.0));
+            self.border.SetColor(&palette.border.d2d(1.0));
+            self.link.SetColor(&palette.link.d2d(1.0));
+            self.code_background.SetColor(&palette.code.d2d(1.0));
+            self.selection.SetColor(&palette.selection.d2d(0.62));
+            for (rgb, brush) in self.code_colors.get_mut() {
+                brush.SetColor(&palette.syntax(*rgb).d2d(1.0));
+            }
+        }
+    }
     fn draw_text(&self, frame: &mut Frame, text: &Rc<MeasuredText>, x: f32, y: f32, width: f32) {
         unsafe {
             for background in &text.code_backgrounds {
@@ -1302,10 +1317,9 @@ impl Surface {
         if let Some(color) = colors.get(&rgb) {
             return Ok(color.clone());
         }
-        let [r, g, b] = rgb.map(|value| f32::from(value) / 255.0);
         let brush = unsafe {
             self.target
-                .CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a: 1.0 }, None)?
+                .CreateSolidColorBrush(&self.palette.syntax(rgb).d2d(1.0), None)?
         };
         colors.insert(rgb, brush.clone());
         Ok(brush)

@@ -14,7 +14,7 @@ use windows::{
         Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct2D::{
-                Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F},
+                Common::{D2D_RECT_F, D2D_SIZE_U},
                 *,
             },
             Gdi::*,
@@ -27,6 +27,7 @@ use windows::{
 
 use crate::{
     app,
+    appearance::{self, Palette},
     dialog::{self, FileKind},
     document::Failure,
     images::{Original, Picture, SaveFormat},
@@ -90,6 +91,7 @@ struct Surface {
     size: D2D_SIZE_U,
     bitmap: Option<ID2D1Bitmap>,
     matte: ID2D1SolidColorBrush,
+    palette: Palette,
 }
 
 #[derive(Default)]
@@ -182,7 +184,7 @@ pub fn show(owner: HWND, request: Request) -> Result<()> {
             surface.bitmap = None;
         }
     });
-    app::picture_log("picture_view_requested", json!({"operation": operation}));
+    app::log_event("picture_view_requested", json!({"operation": operation}));
     LOAD.with_borrow_mut(|queue| queue.pending = Some(request));
     dispatch();
     refresh();
@@ -251,6 +253,21 @@ pub fn saving() -> bool {
     SAVE.get().is_some()
 }
 
+pub fn recolor() {
+    let window = VIEWER.with_borrow(|state| state.as_ref().map(|viewer| viewer.window));
+    if let Some(window) = window {
+        appearance::window_frame(window);
+        unsafe {
+            let _ = RedrawWindow(
+                Some(window),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
+
 fn save(format: SaveFormat) {
     if saving() {
         return;
@@ -275,7 +292,7 @@ fn save(format: SaveFormat) {
                     SaveFormat::Original => "original",
                     SaveFormat::Png => "png",
                 };
-                app::picture_log(
+                app::log_event(
                     "picture_save_requested",
                     json!({"operation": operation, "view_operation": displayed, "format": format}),
                 );
@@ -283,7 +300,7 @@ fn save(format: SaveFormat) {
             }
         }
         Err(code) => {
-            app::picture_log(
+            app::log_event(
                 "picture_save_dialog_failed",
                 json!({"operation": displayed, "code": code}),
             );
@@ -445,7 +462,7 @@ fn create(owner: HWND) -> Result<(HWND, HWND)> {
         };
         let controls = (|| {
             for (id, name, _) in CONTROLS {
-                create_control(w!("BUTTON"), name, id, WS_TABSTOP)?;
+                create_control(w!("BUTTON"), name, id, appearance::BUTTON)?;
             }
             create_control(w!("STATIC"), PCWSTR::null(), STATUS, WINDOW_STYLE(0))?;
             create_control(CANVAS_CLASS, w!("图片画布"), CANVAS, WS_TABSTOP)
@@ -474,6 +491,7 @@ fn create(owner: HWND) -> Result<(HWND, HWND)> {
         });
         update_font(window);
         layout(window);
+        appearance::window_frame(window);
         Ok((window, canvas))
     }
 }
@@ -692,6 +710,13 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_DRAWITEM => return appearance::paint_button(lparam),
+            WM_ERASEBKGND => {
+                let area = client(window);
+                FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
+                return LRESULT(1);
+            }
+            WM_CTLCOLORSTATIC => return appearance::control_color(HDC(wparam.0 as *mut _), false),
             WM_SIZE => layout(window),
             WM_DPICHANGED => {
                 let area = &*(lparam.0 as *const RECT);
@@ -728,7 +753,7 @@ unsafe extern "system" fn window_proc(
                     if !viewer.font.is_invalid() {
                         let _ = DeleteObject(viewer.font.into());
                     }
-                    app::picture_log(
+                    app::log_event(
                         "picture_view_closed",
                         json!({"operation": viewer.operation}),
                     );
@@ -838,12 +863,12 @@ fn paint(window: HWND) {
     });
     unsafe {
         if !painted {
-            FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
+            FillRect(dc, &paint.rcPaint, appearance::brush(true));
         }
         let _ = EndPaint(window, &paint);
     }
     if let Some((name, data)) = event {
-        app::picture_log(name, data);
+        app::log_event(name, data);
     }
     if status_changed {
         refresh();
@@ -857,6 +882,11 @@ impl Viewer {
         }
         let surface = self.surface.as_mut().expect("render target initialized");
         unsafe {
+            let palette = appearance::current();
+            if palette != surface.palette {
+                surface.matte.SetColor(&palette.matte.d2d(1.0));
+                surface.palette = palette;
+            }
             if surface.size.width != size.width || surface.size.height != size.height {
                 surface.target.Resize(&size)?;
                 surface.size = size;
@@ -867,12 +897,7 @@ impl Viewer {
                 surface.bitmap = Some(create_bitmap(&surface.target, &picture.pixels)?);
             }
             surface.target.BeginDraw();
-            surface.target.Clear(Some(&D2D1_COLOR_F {
-                r: 0.13,
-                g: 0.16,
-                b: 0.21,
-                a: 1.0,
-            }));
+            surface.target.Clear(Some(&palette.canvas.d2d(1.0)));
             if let Some((picture, bitmap)) = self.picture.as_ref().zip(surface.bitmap.as_ref()) {
                 let bounds = self.viewport.bounds(dimensions(picture));
                 surface.target.FillRectangle(&bounds, &surface.matte);
@@ -907,20 +932,14 @@ impl Surface {
                 ..Default::default()
             };
             let target = factory.CreateHwndRenderTarget(&properties, &hint)?;
-            let matte = target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.87,
-                    g: 0.89,
-                    b: 0.92,
-                    a: 1.0,
-                },
-                None,
-            )?;
+            let palette = appearance::current();
+            let matte = target.CreateSolidColorBrush(&palette.matte.d2d(1.0), None)?;
             Ok(Self {
                 target,
                 size,
                 bitmap: None,
                 matte,
+                palette,
             })
         }
     }

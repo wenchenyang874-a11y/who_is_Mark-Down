@@ -21,6 +21,8 @@ use windows::{
 
 use crate::{
     CLOSE_TIMER, PARSE_TIMER, Window,
+    appearance::{self, Appearance},
+    appearance_window,
     diagnostics::Diagnostics,
     dialog,
     document::{Failure, FileVersion},
@@ -55,6 +57,8 @@ pub struct App {
     pub layout_reuse_revision: Option<u64>,
     pub parsed_revision: Option<u64>,
     pub settings: Settings,
+    pub appearance: Appearance,
+    pub appearance_paint: Option<(&'static str, Option<u64>, std::time::Instant)>,
     pub narrow_preview: bool,
     pub sidebar_overlay: bool,
     pub drawn_blocks: usize,
@@ -94,6 +98,8 @@ pub struct App {
     external_reported: bool,
     recent_writes: usize,
     settings_pending: bool,
+    appearance_ready: bool,
+    appearance_pending: Option<(u64, bool)>,
 }
 
 pub enum Intent {
@@ -121,6 +127,7 @@ struct SaveRequest {
 
 impl App {
     pub fn new(window: Window, diagnostics: Diagnostics, root: Option<PathBuf>) -> Self {
+        let appearance_ready = root.is_none();
         let worker = Worker::new(window.host, diagnostics.log.clone());
         if let Some(root) = &root {
             worker.load_settings(root.clone());
@@ -143,6 +150,8 @@ impl App {
             layout_reuse_revision: None,
             parsed_revision: None,
             settings: Settings::default(),
+            appearance: Appearance::default(),
+            appearance_paint: None,
             narrow_preview: false,
             sidebar_overlay: false,
             drawn_blocks: 0,
@@ -182,6 +191,8 @@ impl App {
             external_reported: false,
             recent_writes: 0,
             settings_pending: false,
+            appearance_ready,
+            appearance_pending: None,
         }
     }
 
@@ -824,6 +835,50 @@ pub fn receive_work() {
                 }
                 close_when_idle();
             }
+            Response::AppearanceLoaded(result) => {
+                APP.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut() {
+                        app.appearance_ready = true;
+                    }
+                });
+                match result {
+                    Ok((value, fallback)) => {
+                        log_event("appearance_loaded", json!({"fallback": fallback}));
+                        apply_appearance(value, None, "startup");
+                    }
+                    Err(error) => report("无法读取外观设置", 0, &error),
+                }
+            }
+            Response::AppearanceSaved(operation, result) => {
+                let active = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    let close = app
+                        .appearance_pending
+                        .take()
+                        .filter(|(id, _)| *id == operation)?
+                        .1;
+                    Some((close, app.closing))
+                });
+                if let Some((close, closing)) = active {
+                    match result {
+                        Ok(value) => {
+                            log_event("appearance_saved", json!({"operation": operation}));
+                            if !closing {
+                                apply_appearance(value.clone(), Some(operation), "settings");
+                                appearance_window::completed(Some(value), close);
+                            }
+                        }
+                        Err(error) => {
+                            log_event(
+                                "appearance_save_failed",
+                                json!({"operation": operation, "phase": error.phase, "os_error": error.error.raw_os_error(), "cleanup_error": error.cleanup_error}),
+                            );
+                            appearance_window::completed(None, false);
+                        }
+                    }
+                }
+                close_when_idle();
+            }
             Response::LogExported(result) => {
                 APP.with_borrow_mut(|slot| {
                     if let Some(app) = slot.as_mut() {
@@ -1038,6 +1093,7 @@ fn close() {
             }
         }
         let pending = app.settings_pending
+            || app.appearance_pending.is_some()
             || app.recent_writes > 0
             || app.pdf_export.is_some()
             || viewer::saving();
@@ -1060,6 +1116,7 @@ fn close_when_idle() {
         slot.as_ref().is_some_and(|app| {
             app.closing
                 && !app.settings_pending
+                && app.appearance_pending.is_none()
                 && app.recent_writes == 0
                 && app.pdf_export.is_none()
                 && !viewer::saving()
@@ -1071,7 +1128,12 @@ fn close_when_idle() {
 }
 
 pub fn finish_close() {
-    if viewer::saving() {
+    if viewer::saving()
+        || APP.with_borrow(|slot| {
+            slot.as_ref()
+                .is_some_and(|app| app.appearance_pending.is_some())
+        })
+    {
         return;
     }
     if let Some(host) = App::host() {
@@ -1083,6 +1145,113 @@ pub fn finish_close() {
         unsafe {
             let _ = DestroyWindow(host);
         }
+    }
+}
+
+pub fn show_appearance() {
+    let state = APP.with_borrow(|slot| {
+        let app = slot.as_ref().filter(|app| !app.closing)?;
+        Some((
+            app.window.host,
+            app.appearance_ready,
+            app.appearance.clone(),
+        ))
+    });
+    let Some((owner, ready, draft)) = state else {
+        return;
+    };
+    if ready {
+        if let Err(error) = appearance_window::show(owner, draft) {
+            log_event(
+                "appearance_window_failed",
+                json!({"hresult": error.code().0}),
+            );
+            status("无法打开外观设置。");
+        }
+    } else {
+        status("正在读取外观设置，请稍候。");
+    }
+}
+
+pub fn request_appearance(draft: Appearance, close: bool) -> bool {
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot
+            .as_mut()
+            .filter(|app| !app.closing && app.appearance_pending.is_none())
+        else {
+            return false;
+        };
+        let Some(root) = app.root.clone() else {
+            return false;
+        };
+        let operation = app.operation();
+        app.appearance_pending = Some((operation, close));
+        app.diagnostics.log.event(
+            "appearance_requested",
+            json!({"operation": operation, "theme": draft.theme.key(), "close": close}),
+        );
+        app.worker
+            .save_appearance(operation, root, app.appearance.clone(), draft);
+        true
+    })
+}
+
+pub fn system_appearance_changed() {
+    if let Some(value) = APP.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|app| !app.closing)
+            .map(|app| app.appearance.clone())
+    }) {
+        apply_appearance(value, None, "system");
+    }
+}
+
+fn apply_appearance(value: Appearance, operation: Option<u64>, cause: &'static str) {
+    let started = std::time::Instant::now();
+    let palette = appearance::resolve(value.theme);
+    let recolor = palette != appearance::current();
+    let work = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut().filter(|app| !app.closing)?;
+        let editor_changed = app.appearance.editor != value.editor;
+        let preview_changed = app.appearance.preview != value.preview;
+        app.appearance = value;
+        if preview_changed {
+            if let Some(renderer) = app.renderer.as_mut()
+                && let Err(error) = renderer.set_font(&app.appearance.preview) {
+                app.renderer = None;
+                app.diagnostics.log.event("appearance_preview_font_failed", json!({"operation": operation, "hresult": error.code().0}));
+            }
+            app.preview_frame = Frame::default();
+        }
+        if recolor || preview_changed {
+            app.appearance_paint = Some((if preview_changed { "font" } else { "palette" }, operation, started));
+        }
+        let editor_font = editor_changed.then(|| app.appearance.editor.clone());
+        if editor_changed { app.suppress_scroll = true; }
+        app.diagnostics.log.event("appearance_applied", json!({"operation": operation, "cause": cause, "palette": palette.key(), "palette_changed": recolor, "editor_font_changed": editor_changed, "preview_font_changed": preview_changed, "ms": started.elapsed().as_secs_f64() * 1000.0}));
+        Some((app.window, editor_font, preview_changed))
+    });
+    let Some((window, font, preview_changed)) = work else {
+        return;
+    };
+    if let Some(font) = font {
+        editor::set_font(window.editor, &font);
+        let line = editor::first_source_line(window.editor);
+        APP.with_borrow_mut(|slot| {
+            if let Some(app) = slot.as_mut() {
+                app.suppress_scroll = false;
+                app.editor_line = line;
+            }
+        });
+    }
+    if recolor {
+        appearance::activate(palette);
+        crate::apply_window_palette(window);
+        viewer::recolor();
+        appearance_window::recolor();
+    }
+    if recolor || preview_changed {
+        invalidate_preview();
     }
 }
 
@@ -1403,7 +1572,7 @@ fn open_picture(graphic: Graphic) {
     if let Some((owner, request)) = request
         && let Err(error) = viewer::show(owner, request)
     {
-        picture_log("picture_window_failed", json!({"hresult": error.code().0}));
+        log_event("picture_window_failed", json!({"hresult": error.code().0}));
         status("无法打开图片查看器。");
     }
 }
@@ -1436,7 +1605,7 @@ pub fn start_picture_save(
     })
 }
 
-pub fn picture_log(event: &'static str, data: serde_json::Value) {
+pub fn log_event(event: &'static str, data: serde_json::Value) {
     APP.with_borrow(|slot| {
         if let Some(app) = slot.as_ref() {
             app.diagnostics.log.event(event, data);

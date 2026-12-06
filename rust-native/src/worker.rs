@@ -18,6 +18,7 @@ use windows::Win32::{
 
 use crate::{
     WORK_READY,
+    appearance::{self, Appearance},
     diagnostics::Log,
     document::{self, Failure, FileVersion, Loaded},
     images::{self, Original, Picture, PreviewImage, SaveFormat},
@@ -34,6 +35,8 @@ pub enum Response {
     },
     SettingsLoaded(Result<(Settings, bool), Failure>),
     SettingsSaved(Result<(), Failure>),
+    AppearanceLoaded(Result<(Appearance, bool), Failure>),
+    AppearanceSaved(u64, Result<Appearance, Failure>),
     LogExported(Result<(), Failure>),
     PdfExported(u64, Result<crate::pdf::Summary, Failure>),
     Found(
@@ -219,11 +222,31 @@ impl Worker {
     }
 
     pub fn load_settings(&self, root: PathBuf) {
-        self.perform(move |_| Response::SettingsLoaded(settings::load(&root)));
+        let completion = self.completion.clone();
+        self.perform(move |_| {
+            completion.send(Response::SettingsLoaded(settings::load(&root)));
+            Response::AppearanceLoaded(appearance::load(&root))
+        });
     }
 
     pub fn save_settings(&self, root: PathBuf, previous: Settings, value: Settings) {
         self.perform(move |_| Response::SettingsSaved(settings::save(&root, previous, value)));
+    }
+
+    pub fn save_appearance(
+        &self,
+        operation: u64,
+        root: PathBuf,
+        previous: Appearance,
+        draft: Appearance,
+    ) {
+        self.perform(move |log| {
+            let start = Instant::now();
+            let result = appearance::save(&root, previous, draft, |phase| {
+                log.event("appearance_save_stage", json!({"operation": operation, "phase": phase, "ms": start.elapsed().as_secs_f64() * 1000.0}));
+            });
+            Response::AppearanceSaved(operation, result)
+        });
     }
 
     pub fn export_log(&self, source: PathBuf, target: PathBuf) {

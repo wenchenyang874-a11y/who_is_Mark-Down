@@ -8,7 +8,10 @@ use windows::Win32::{
     },
 };
 
-use crate::editing::{Edit, Selection};
+use crate::{
+    appearance::{Font, Palette},
+    editing::{Edit, Selection},
+};
 
 const SCI_SETTEXT: u32 = 2181;
 const SCI_GETTEXT: u32 = 2182;
@@ -17,9 +20,14 @@ const SCI_SETCODEPAGE: u32 = 2037;
 const SCI_SETMARGINTYPEN: u32 = 2240;
 const SCI_SETMARGINWIDTHN: u32 = 2242;
 const SCI_STYLESETFORE: u32 = 2051;
+const SCI_STYLESETBACK: u32 = 2052;
 const SCI_STYLESETSIZE: u32 = 2055;
 const SCI_STYLESETFONT: u32 = 2056;
 const SCI_STYLECLEARALL: u32 = 2050;
+const SCI_SETSELFORE: u32 = 2067;
+const SCI_SETSELBACK: u32 = 2068;
+const SCI_SETCARETFORE: u32 = 2069;
+const SCI_TEXTWIDTH: u32 = 2276;
 const SCI_SETWRAPMODE: u32 = 2268;
 const SCI_SETTECHNOLOGY: u32 = 2630;
 const SCI_SETIMEINTERACTION: u32 = 2678;
@@ -60,13 +68,55 @@ pub fn configure(editor: HWND) {
     call(editor, SCI_SETIMEINTERACTION, 1, 0);
     call(editor, SCI_STYLESETFONT, 32, c"Consolas".as_ptr() as isize);
     call(editor, SCI_STYLESETSIZE, 32, 12);
-    call(editor, SCI_STYLESETFORE, 32, 0x382819);
     call(editor, SCI_STYLECLEARALL, 0, 0);
-    call(editor, SCI_STYLESETFORE, 33, 0x817565);
     call(editor, SCI_SETMARGINS, 1, 0);
     call(editor, SCI_SETMARGINTYPEN, 0, 1);
     call(editor, SCI_SETMARGINWIDTHN, 0, 45);
     call(editor, SCI_SETWRAPMODE, 1, 0);
+}
+
+pub fn set_font(editor: HWND, font: &Font) {
+    let Ok(family) = CString::new(font.family.as_str()) else {
+        return;
+    };
+    let first = first_source_line(editor);
+    for style in [0, 32, 33] {
+        call(editor, SCI_STYLESETFONT, style, family.as_ptr() as isize);
+        call(editor, SCI_STYLESETSIZE, style, font.points as isize);
+    }
+    let width = call(editor, SCI_TEXTWIDTH, 33, c"99999 ".as_ptr() as isize);
+    call(editor, SCI_SETMARGINWIDTHN, 0, (width + 5).max(45));
+    scroll_to_source(editor, first);
+}
+
+pub fn set_palette(editor: HWND, palette: Palette) {
+    for style in [0, 32, 33] {
+        let ink = if style == 33 {
+            palette.muted
+        } else {
+            palette.ink
+        };
+        let background = if style == 33 {
+            palette.chrome
+        } else {
+            palette.editor
+        };
+        call(editor, SCI_STYLESETFORE, style, ink.rgb().0 as isize);
+        call(editor, SCI_STYLESETBACK, style, background.rgb().0 as isize);
+    }
+    call(
+        editor,
+        SCI_SETSELFORE,
+        1,
+        palette.selected_ink.rgb().0 as isize,
+    );
+    call(
+        editor,
+        SCI_SETSELBACK,
+        1,
+        palette.selection.rgb().0 as isize,
+    );
+    call(editor, SCI_SETCARETFORE, palette.ink.rgb().0 as usize, 0);
 }
 
 pub fn set_text(editor: HWND, text: &str) {
