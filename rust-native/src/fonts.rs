@@ -28,7 +28,7 @@ pub struct Bundled {
     relative: &'static str,
 }
 
-pub const BUNDLED: [Bundled; 2] = [
+pub const BUNDLED: [Bundled; 5] = [
     Bundled {
         id: "wimd:lxgw-wenkai",
         label: "霞鹜文楷",
@@ -36,10 +36,28 @@ pub const BUNDLED: [Bundled; 2] = [
         relative: "lxgw-wenkai/LXGWWenKai-Regular.ttf",
     },
     Bundled {
+        id: "wimd:lxgw-wenkai-mono",
+        label: "霞鹜文楷等宽",
+        family: "LXGW WenKai Mono",
+        relative: "lxgw-wenkai-mono/LXGWWenKaiMono-Regular.ttf",
+    },
+    Bundled {
+        id: "wimd:lxgw-marker-gothic",
+        label: "霞鹜漫黑",
+        family: "LXGW Marker Gothic",
+        relative: "lxgw-marker-gothic/LXGWMarkerGothic-Regular.ttf",
+    },
+    Bundled {
         id: "wimd:jetbrains-mono",
         label: "JetBrains Mono",
         family: "JetBrains Mono",
         relative: "jetbrains-mono/JetBrainsMono-Regular.ttf",
+    },
+    Bundled {
+        id: "wimd:fira-code",
+        label: "Fira Code",
+        family: "Fira Code",
+        relative: "fira-code/FiraCode-Regular.ttf",
     },
 ];
 

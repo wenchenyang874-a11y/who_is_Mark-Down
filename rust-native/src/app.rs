@@ -22,7 +22,7 @@ use windows::{
 use crate::{
     CLOSE_TIMER, PARSE_TIMER, Window,
     appearance::{self, Appearance},
-    appearance_window,
+    appearance_window, background,
     diagnostics::Diagnostics,
     dialog,
     document::{Failure, FileVersion},
@@ -58,6 +58,8 @@ pub struct App {
     pub parsed_revision: Option<u64>,
     pub settings: Settings,
     pub appearance: Appearance,
+    pub background_image: Option<images::Pixels>,
+    pub background_revision: u64,
     pub appearance_paint: Option<(&'static str, Option<u64>, std::time::Instant)>,
     pub narrow_preview: bool,
     pub sidebar_overlay: bool,
@@ -152,6 +154,8 @@ impl App {
             parsed_revision: None,
             settings: Settings::default(),
             appearance: Appearance::default(),
+            background_image: None,
+            background_revision: 0,
             appearance_paint: None,
             narrow_preview: false,
             sidebar_overlay: false,
@@ -844,9 +848,9 @@ pub fn receive_work() {
                     }
                 });
                 match result {
-                    Ok((value, fallback)) => {
-                        log_event("appearance_loaded", json!({"fallback": fallback}));
-                        apply_appearance(value, None, "startup");
+                    Ok(active) => {
+                        log_event("appearance_loaded", json!({"fallback": active.fallback}));
+                        apply_appearance(active.value, active.background, None, "startup");
                     }
                     Err(error) => report("无法读取外观设置", 0, &error),
                 }
@@ -863,11 +867,16 @@ pub fn receive_work() {
                 });
                 if let Some((close, closing)) = active {
                     match result {
-                        Ok(value) => {
+                        Ok(active) => {
                             log_event("appearance_saved", json!({"operation": operation}));
                             if !closing {
-                                apply_appearance(value.clone(), Some(operation), "settings");
-                                appearance_window::completed(Some(value), close);
+                                apply_appearance(
+                                    active.value.clone(),
+                                    active.background,
+                                    Some(operation),
+                                    "settings",
+                                );
+                                appearance_window::completed(Ok(active.value), close);
                             }
                         }
                         Err(error) => {
@@ -875,7 +884,7 @@ pub fn receive_work() {
                                 "appearance_save_failed",
                                 json!({"operation": operation, "phase": error.phase, "os_error": error.error.raw_os_error(), "cleanup_error": error.cleanup_error}),
                             );
-                            appearance_window::completed(None, false);
+                            appearance_window::completed(Err(&error), false);
                         }
                     }
                 }
@@ -1176,7 +1185,11 @@ pub fn show_appearance() {
     }
 }
 
-pub fn request_appearance(draft: Appearance, close: bool) -> bool {
+pub fn request_appearance(
+    draft: Appearance,
+    background_edit: background::Edit,
+    close: bool,
+) -> bool {
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot
             .as_mut()
@@ -1193,8 +1206,13 @@ pub fn request_appearance(draft: Appearance, close: bool) -> bool {
             "appearance_requested",
             json!({"operation": operation, "theme": draft.theme.key(), "close": close}),
         );
-        app.worker
-            .save_appearance(operation, root, app.appearance.clone(), draft);
+        app.worker.save_appearance(
+            operation,
+            root,
+            app.appearance.clone(),
+            draft,
+            background_edit,
+        );
         true
     })
 }
@@ -1205,11 +1223,16 @@ pub fn system_appearance_changed() {
             .filter(|app| !app.closing)
             .map(|app| app.appearance.clone())
     }) {
-        apply_appearance(value, None, "system");
+        apply_appearance(value, background::Update::Keep, None, "system");
     }
 }
 
-fn apply_appearance(value: Appearance, operation: Option<u64>, cause: &'static str) {
+fn apply_appearance(
+    value: Appearance,
+    background: background::Update,
+    operation: Option<u64>,
+    cause: &'static str,
+) {
     let started = std::time::Instant::now();
     let palette = appearance::resolve(value.theme);
     let recolor = palette != appearance::current();
@@ -1217,6 +1240,12 @@ fn apply_appearance(value: Appearance, operation: Option<u64>, cause: &'static s
         let app = slot.as_mut().filter(|app| !app.closing)?;
         let editor_changed = app.appearance.editor != value.editor;
         let preview_changed = app.appearance.preview != value.preview;
+        let mut background_changed = app.appearance.background != value.background;
+        if let background::Update::Replace(image) = background {
+            app.background_image = image;
+            app.background_revision += 1;
+            background_changed = true;
+        }
         app.appearance = value;
         if preview_changed {
             if let Some(renderer) = app.renderer.as_mut()
@@ -1225,13 +1254,13 @@ fn apply_appearance(value: Appearance, operation: Option<u64>, cause: &'static s
             }
             app.preview_frame = Frame::default();
         }
-        if recolor || preview_changed {
-            app.appearance_paint = Some((if preview_changed { "font" } else { "palette" }, operation, started));
+        if recolor || preview_changed || background_changed {
+            app.appearance_paint = Some((if preview_changed { "font" } else if background_changed { "background" } else { "palette" }, operation, started));
         }
         let editor_font = editor_changed.then(|| app.appearance.editor.clone());
         if editor_changed { app.suppress_scroll = true; }
-        app.diagnostics.log.event("appearance_applied", json!({"operation": operation, "cause": cause, "palette": palette.key(), "palette_changed": recolor, "editor_font_changed": editor_changed, "preview_font_changed": preview_changed, "ms": started.elapsed().as_secs_f64() * 1000.0}));
-        Some((app.window, editor_font, preview_changed))
+        app.diagnostics.log.event("appearance_applied", json!({"operation": operation, "cause": cause, "palette": palette.key(), "palette_changed": recolor, "editor_font_changed": editor_changed, "preview_font_changed": preview_changed, "background_changed": background_changed, "ms": started.elapsed().as_secs_f64() * 1000.0}));
+        Some((app.window, editor_font, preview_changed || background_changed))
     });
     let Some((window, font, preview_changed)) = work else {
         return;

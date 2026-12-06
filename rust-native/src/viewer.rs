@@ -462,7 +462,16 @@ fn create(owner: HWND) -> Result<(HWND, HWND)> {
         };
         let controls = (|| {
             for (id, name, _) in CONTROLS {
-                create_control(w!("BUTTON"), name, id, appearance::BUTTON)?;
+                let control = create_control(w!("BUTTON"), name, id, appearance::BUTTON)?;
+                appearance::watch_button(control);
+                appearance::set_button_role(
+                    control,
+                    if id == FIT {
+                        appearance::ButtonRole::Primary
+                    } else {
+                        appearance::ButtonRole::Quiet
+                    },
+                );
             }
             create_control(w!("STATIC"), PCWSTR::null(), STATUS, WINDOW_STYLE(0))?;
             create_control(CANVAS_CLASS, w!("图片画布"), CANVAS, WS_TABSTOP)
@@ -545,20 +554,20 @@ fn layout(window: HWND) {
     let area = client(window);
     let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
     let px = |units| units * dpi / 96;
-    let mut x = px(10);
+    let mut x = px(14);
     unsafe {
         for (id, _, width) in CONTROLS {
             if let Ok(control) = GetDlgItem(Some(window), id as i32) {
-                let _ = MoveWindow(control, x, px(8), px(width), px(30), true);
+                let _ = MoveWindow(control, x, px(10), px(width), px(32), true);
             }
             x += px(width + 6);
         }
         if let Ok(status) = GetDlgItem(Some(window), STATUS as i32) {
             let _ = MoveWindow(
                 status,
-                px(10),
-                (area.bottom - px(24)).max(px(46)),
-                (area.right - px(20)).max(0),
+                px(14),
+                (area.bottom - px(24)).max(px(51)),
+                (area.right - px(28)).max(0),
                 px(21),
                 true,
             );
@@ -566,10 +575,10 @@ fn layout(window: HWND) {
         if let Ok(canvas) = GetDlgItem(Some(window), CANVAS as i32) {
             let _ = MoveWindow(
                 canvas,
-                0,
-                px(46),
-                area.right,
-                (area.bottom - px(74)).max(0),
+                px(10),
+                px(51),
+                (area.right - px(20)).max(0),
+                (area.bottom - px(81)).max(0),
                 true,
             );
         }

@@ -24,6 +24,7 @@ use windows::{
 };
 
 use crate::{
+    background::{self, Background},
     document::{self, Failure},
     settings,
 };
@@ -158,6 +159,7 @@ pub struct Appearance {
     pub theme: Theme,
     pub editor: Font,
     pub preview: Font,
+    pub background: Background,
 }
 
 impl Default for Appearance {
@@ -166,6 +168,7 @@ impl Default for Appearance {
             theme: Theme::System,
             editor: Font::new("Consolas", 12),
             preview: Font::new("Microsoft YaHei UI", 12),
+            background: Background::default(),
         }
     }
 }
@@ -180,6 +183,17 @@ fn decode(bytes: &[u8]) -> Option<Appearance> {
             .unwrap_or_default(),
         ..Default::default()
     };
+    let backdrop = &value["background"];
+    appearance.background.asset = backdrop["asset"]
+        .as_str()
+        .filter(|name| background::valid_asset(name))
+        .map(str::to_owned);
+    if let Some(opacity) = backdrop["opacity"]
+        .as_u64()
+        .filter(|opacity| *opacity <= 100)
+    {
+        appearance.background.opacity = opacity as u8;
+    }
     for (name, font) in [
         ("editor", &mut appearance.editor),
         ("preview", &mut appearance.preview),
@@ -219,10 +233,29 @@ mod tests {
         large.preview.points = 18;
         assert_eq!(load(&profile).unwrap(), (old.clone(), false));
         assert_eq!(
-            save(&profile, old.clone(), dark, |_| {}).unwrap().theme,
+            save(
+                &profile,
+                old.clone(),
+                dark,
+                background::Edit::Keep,
+                |_| {},
+                |_| {}
+            )
+            .unwrap()
+            .value
+            .theme,
             Theme::Dark
         );
-        let merged = save(&profile, old.clone(), large, |_| {}).unwrap();
+        let merged = save(
+            &profile,
+            old.clone(),
+            large,
+            background::Edit::Keep,
+            |_| {},
+            |_| {},
+        )
+        .unwrap()
+        .value;
         assert_eq!(merged.theme, Theme::Dark);
         assert_eq!(merged.preview.points, 18);
         assert_eq!(merged.editor, old.editor);
@@ -244,12 +277,52 @@ pub fn load(root: &Path) -> Result<(Appearance, bool), Failure> {
     })
 }
 
+pub struct Active {
+    pub value: Appearance,
+    pub background: background::Update,
+    pub fallback: bool,
+}
+
+pub fn load_active(root: &Path, fault: impl Fn(&Failure)) -> Result<Active, Failure> {
+    let (value, fallback) = load(root)?;
+    let active = Active {
+        value,
+        background: background::Update::Keep,
+        fallback,
+    };
+    if active.value.background.asset.is_none() {
+        return Ok(active);
+    }
+    // Hold the same lock as the writer while choosing and decoding the current asset.
+    let result = (|| {
+        let root = settings::guard(root).map_err(|err| Failure::at("appearance_root", err))?;
+        let _lock = settings::lock_entry(&root.join("appearance.lock"))?;
+        let (value, fallback) = load(&root)?;
+        let pixels = value.background.asset.as_deref().and_then(|asset| {
+            background::read(&root, asset)
+                .map_err(|err| fault(&err))
+                .ok()
+        });
+        Ok(Active {
+            value,
+            background: background::Update::Replace(pixels),
+            fallback,
+        })
+    })();
+    Ok(result.unwrap_or_else(|error| {
+        fault(&error);
+        active
+    }))
+}
+
 pub fn save(
     root: &Path,
     previous: Appearance,
     draft: Appearance,
+    background_edit: background::Edit,
     mark: impl Fn(&'static str),
-) -> Result<Appearance, Failure> {
+    fault: impl Fn(&Failure),
+) -> Result<Active, Failure> {
     mark("lock");
     let root = settings::guard(root).map_err(|error| Failure::at("appearance_root", error))?;
     let _lock = settings::lock_entry(&root.join("appearance.lock"))?;
@@ -257,6 +330,7 @@ pub fn save(
     settings::safe_entry(&file).map_err(|error| Failure::at("appearance_path", error))?;
     let bytes = document::read_existing(&file)?;
     let mut result = bytes.as_deref().and_then(decode).unwrap_or_default();
+    let old_asset = result.background.asset.clone();
     if draft.theme != previous.theme {
         result.theme = draft.theme;
     }
@@ -271,14 +345,53 @@ pub fn save(
             stored.points = next.points;
         }
     }
+    if draft.background.opacity != previous.background.opacity {
+        result.background.opacity = draft.background.opacity;
+    }
+    let prepared = match background_edit {
+        background::Edit::Import(source) => {
+            let (stage, pixels) = background::stage(&root, &source, &mark)?;
+            result.background.asset = Some(stage.name().into());
+            Some((stage, pixels))
+        }
+        background::Edit::Clear => {
+            result.background.asset = None;
+            None
+        }
+        background::Edit::Keep => None,
+    };
     let encoded = json!({"theme": result.theme.key(),
         "editor": {"family": result.editor.family, "points": result.editor.points},
-        "preview": {"family": result.preview.family, "points": result.preview.points}})
+        "preview": {"family": result.preview.family, "points": result.preview.points},
+        "background": {"asset": result.background.asset, "opacity": result.background.opacity}})
     .to_string();
     if bytes.as_deref() != Some(encoded.as_bytes()) {
-        document::replace(&file, encoded.as_bytes(), bytes.as_deref(), mark)?;
+        document::replace(&file, encoded.as_bytes(), bytes.as_deref(), &mark)?;
     }
-    Ok(result)
+    let background = if let Some((stage, pixels)) = prepared {
+        stage.commit();
+        background::Update::Replace(Some(pixels))
+    } else if result.background.asset != previous.background.asset {
+        let pixels = result.background.asset.as_deref().and_then(|asset| {
+            background::read(&root, asset)
+                .map_err(|err| fault(&err))
+                .ok()
+        });
+        background::Update::Replace(pixels)
+    } else {
+        background::Update::Keep
+    };
+    if old_asset != result.background.asset
+        && let Some(asset) = old_asset
+        && let Err(error) = background::remove(&root, &asset)
+    {
+        fault(&error);
+    }
+    Ok(Active {
+        value: result,
+        background,
+        fallback: false,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,13 +591,12 @@ struct Brushes {
     palette: Palette,
     chrome: HBRUSH,
     paper: HBRUSH,
-    border: HBRUSH,
 }
 
 impl Drop for Brushes {
     fn drop(&mut self) {
         unsafe {
-            for brush in [self.chrome, self.paper, self.border] {
+            for brush in [self.chrome, self.paper] {
                 let _ = DeleteObject(brush.into());
             }
         }
@@ -504,7 +616,6 @@ pub fn activate(palette: Palette) {
                     palette,
                     chrome: CreateSolidBrush(palette.chrome.rgb()),
                     paper: CreateSolidBrush(palette.editor.rgb()),
-                    border: CreateSolidBrush(palette.border.rgb()),
                 }
             });
         }
@@ -525,15 +636,6 @@ pub fn brush(paper: bool) -> HBRUSH {
             }
         }
         None => unsafe { GetSysColorBrush(COLOR_WINDOW) },
-    })
-}
-
-pub fn splitter() -> HBRUSH {
-    BRUSHES.with_borrow(|slot| {
-        slot.as_ref().map_or_else(
-            || unsafe { GetSysColorBrush(COLOR_3DFACE) },
-            |brushes| brushes.border,
-        )
     })
 }
 
@@ -651,6 +753,89 @@ fn hovered(window: HWND) -> bool {
     unsafe { GetCursorPos(&mut point).is_ok() && WindowFromPoint(point) == window }
 }
 
+#[repr(isize)]
+pub enum ButtonRole {
+    Quiet = 3,
+    Primary = 4,
+}
+
+pub fn set_button_role(window: HWND, role: ButtonRole) {
+    unsafe {
+        SetWindowLongPtrW(window, GWLP_USERDATA, role as isize);
+    }
+}
+
+/// All app-drawn controls use the same rounded outline and theme colors.
+pub fn round(dc: HDC, bounds: &RECT, diameter: i32, fill: Color, outline: Option<Color>) {
+    unsafe {
+        let saved = SaveDC(dc);
+        let brush = CreateSolidBrush(fill.rgb());
+        let pen = outline.map(|color| CreatePen(PS_SOLID, 1, color.rgb()));
+        SelectObject(dc, brush.into());
+        SelectObject(dc, pen.map_or_else(|| GetStockObject(NULL_PEN), Into::into));
+        let _ = RoundRect(
+            dc,
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            diameter,
+            diameter,
+        );
+        let _ = RestoreDC(dc, saved);
+        let _ = DeleteObject(brush.into());
+        if let Some(pen) = pen {
+            let _ = DeleteObject(pen.into());
+        }
+    }
+}
+
+fn toolbar_icon(dc: HDC, id: usize, origin: POINT, dpi: i32, color: Color) {
+    use crate::{APPEARANCE, COMMAND_MENU, FIND, OPEN, SAVE};
+    let point = |x: i32, y: i32| POINT {
+        x: origin.x + x * dpi / 96,
+        y: origin.y + y * dpi / 96,
+    };
+    let stroke = |points: &[(i32, i32)]| {
+        let line: Vec<_> = points.iter().map(|&(x, y)| point(x, y)).collect();
+        let _ = unsafe { Polyline(dc, &line) };
+    };
+    unsafe {
+        let saved = SaveDC(dc);
+        let pen = CreatePen(PS_SOLID, (dpi / 96).max(1), color.rgb());
+        SelectObject(dc, pen.into());
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        match id {
+            COMMAND_MENU => {
+                for y in [4, 8, 12] {
+                    stroke(&[(2, y), (14, y)]);
+                }
+            }
+            OPEN => stroke(&[(1, 13), (1, 4), (6, 4), (8, 6), (15, 6), (13, 13), (1, 13)]),
+            SAVE => {
+                stroke(&[(2, 2), (12, 2), (14, 4), (14, 14), (2, 14), (2, 2)]);
+                stroke(&[(5, 2), (5, 6), (11, 6), (11, 2)]);
+                stroke(&[(5, 14), (5, 9), (11, 9), (11, 14)]);
+            }
+            FIND => {
+                let a = point(2, 2);
+                let b = point(11, 11);
+                let _ = Ellipse(dc, a.x, a.y, b.x, b.y);
+                stroke(&[(9, 9), (14, 14)]);
+            }
+            APPEARANCE => {
+                for (y, x) in [(4, 5), (8, 10), (12, 7)] {
+                    stroke(&[(2, y), (14, y)]);
+                    stroke(&[(x, y - 1), (x, y + 1)]);
+                }
+            }
+            _ => (),
+        }
+        let _ = RestoreDC(dc, saved);
+        let _ = DeleteObject(pen.into());
+    }
+}
+
 pub fn paint_button(parameter: LPARAM) -> LRESULT {
     if parameter.0 == 0 {
         return LRESULT(0);
@@ -663,65 +848,95 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
     let focused = item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0;
     let palette = current();
-    let mut label = [0_u16; 160];
-    let count = unsafe { GetWindowTextW(item.hwndItem, &mut label) }.max(0) as usize;
-    let font = unsafe { SendMessageW(item.hwndItem, WM_GETFONT, None, None) };
-    let tab = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
-    let selected = tab == 2;
+    let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
+    let selected = style == 2;
+    let primary = style == ButtonRole::Primary as isize && !disabled;
     let hover = !disabled && hovered(item.hwndItem);
-    let fill_color = if pressed || selected {
+    let tinted = pressed || selected || primary;
+    let fill_color = if primary && !palette.high_contrast() {
+        if pressed || hover {
+            palette.accent.mix(palette.chrome, 12)
+        } else {
+            palette.accent
+        }
+    } else if selected && !palette.high_contrast() {
+        palette
+            .editor
+            .mix(palette.accent, if pressed || hover { 26 } else { 18 })
+    } else if tinted {
         palette.selection
     } else if hover {
         palette.code
-    } else if tab != 0 {
-        palette.chrome
-    } else {
+    } else if style == 0 {
         palette.editor
+    } else {
+        palette.chrome
     };
+    let color = if disabled {
+        palette.muted
+    } else if primary && !palette.high_contrast() {
+        if palette.dark {
+            palette.chrome
+        } else {
+            Color::hex(0xffffff)
+        }
+    } else if tinted {
+        palette.selected_ink
+    } else {
+        palette.ink
+    };
+    let outline = if focused && primary && !palette.high_contrast() {
+        Some(palette.ink)
+    } else if focused || palette.high_contrast() && selected {
+        Some(palette.accent)
+    } else if style == 0 {
+        Some(palette.border)
+    } else {
+        None
+    };
+    let mut label = [0_u16; 160];
+    let count = unsafe { GetWindowTextW(item.hwndItem, &mut label) }.max(0) as usize;
+    let font = unsafe { SendMessageW(item.hwndItem, WM_GETFONT, None, None) };
+    let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
+    let id = item.CtlID as usize;
+    let icon = matches!(
+        id,
+        crate::COMMAND_MENU | crate::OPEN | crate::SAVE | crate::FIND | crate::APPEARANCE
+    ) && style >= 3;
+    let bounds = item.rcItem;
+    fill(item.hDC, &bounds, palette.chrome);
+    round(item.hDC, &bounds, 13 * dpi / 96, fill_color, outline);
     unsafe {
         let saved = SaveDC(item.hDC);
-        fill(item.hDC, &item.rcItem, fill_color);
-        if focused || (tab == 0 && hover) {
-            frame(item.hDC, &item.rcItem, palette.accent);
-        } else if tab == 0 {
-            frame(item.hDC, &item.rcItem, palette.border);
-        }
-        if selected {
-            let dpi = GetDpiForWindow(item.hwndItem).max(96) as i32;
-            let area = RECT {
-                left: item.rcItem.left + 8 * dpi / 96,
-                right: item.rcItem.right - 8 * dpi / 96,
-                top: item.rcItem.bottom - 2 * dpi / 96,
-                bottom: item.rcItem.bottom,
-            };
-            fill(item.hDC, &area, palette.accent);
-        }
-        let color = if disabled {
-            palette.muted
-        } else if pressed || selected {
-            palette.selected_ink
-        } else {
-            palette.ink
-        };
         SetTextColor(item.hDC, color.rgb());
         SetBkMode(item.hDC, TRANSPARENT);
         if font.0 != 0 {
             SelectObject(item.hDC, HGDIOBJ(font.0 as *mut _));
         }
-        let mut bounds = item.rcItem;
-        bounds.left += 4;
-        bounds.right -= 4;
+        let mut text_bounds = bounds;
+        text_bounds.left += 5 * dpi / 96;
+        text_bounds.right -= 5 * dpi / 96;
+        let mut align = DT_CENTER;
+        if icon {
+            toolbar_icon(
+                item.hDC,
+                id,
+                POINT {
+                    x: bounds.left + 12 * dpi / 96,
+                    y: (bounds.top + bounds.bottom) / 2 - 8 * dpi / 96,
+                },
+                dpi,
+                color,
+            );
+            text_bounds.left = bounds.left + 34 * dpi / 96;
+            align = DT_LEFT;
+        }
         DrawTextW(
             item.hDC,
             &mut label[..count],
-            &mut bounds,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            &mut text_bounds,
+            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
-        if focused {
-            bounds.top += 3;
-            bounds.bottom -= 3;
-            let _ = DrawFocusRect(item.hDC, &bounds);
-        }
         let _ = RestoreDC(item.hDC, saved);
     }
     LRESULT(1)
@@ -749,33 +964,30 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
         right: rc.left + px(52),
         bottom: rc.bottom - px(11),
     };
-    fill(
+    fill(item.hDC, &rc, palette.chrome);
+    round(
         item.hDC,
         &rc,
+        px(16),
         if selected {
             palette.code
         } else {
             palette.editor
         },
-    );
-    frame(
-        item.hDC,
-        &rc,
-        if emphasized {
+        Some(if emphasized {
             palette.accent
         } else {
             palette.border
-        },
+        }),
     );
     if selected {
-        fill(
-            item.hDC,
-            &RECT {
-                right: rc.left + px(3),
-                ..rc
-            },
-            palette.accent,
-        );
+        let dot = RECT {
+            left: rc.right - px(18),
+            right: rc.right - px(10),
+            top: rc.top + px(10),
+            bottom: rc.top + px(18),
+        };
+        round(item.hDC, &dot, px(8), palette.accent, None);
     }
     fill(item.hDC, &chip, swatch.preview);
     frame(item.hDC, &chip, swatch.border);

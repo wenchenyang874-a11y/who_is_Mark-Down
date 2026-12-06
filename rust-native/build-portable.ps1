@@ -85,7 +85,10 @@ try {
     New-Item -ItemType Directory -Path $fontTarget | Out-Null
     $fontFiles = @{
         'lxgw-wenkai/LXGWWenKai-Regular.ttf' = '2D73EEA94AD808999D90C0000C239A84A33B09D4BC6AB6C5B8BBF1EDA8A7FC8B'
+        'lxgw-wenkai-mono/LXGWWenKaiMono-Regular.ttf' = '895CE1D2FA00D5CA3BEC0329D38E3190454F4B5FA7B4733F491C419FAF9753A1'
+        'lxgw-marker-gothic/LXGWMarkerGothic-Regular.ttf' = 'CFC0FACBC1084735596425F91650C0FFEF2130F0853556476BDD9F59E164D382'
         'jetbrains-mono/JetBrainsMono-Regular.ttf' = 'A0BF60EF0F83C5ED4D7A75D45838548B1F6873372DFAC88F71804491898D138F'
+        'fira-code/FiraCode-Regular.ttf' = '5992AB9640E2DF491B2F609467B1DE60E8BC39B2C28DB184342A0592D98F6117'
     }
     foreach ($relative in $fontFiles.Keys) {
         $verified = Resolve-VerifiedFile (Join-Path $fontSource $relative) $fontFiles[$relative]
@@ -95,6 +98,7 @@ try {
         Copy-Item -LiteralPath $verified -Destination $target
         Copy-Item -LiteralPath (Join-Path $fontSource "$parent/OFL.txt") -Destination $target
     }
+    Copy-Item -LiteralPath (Join-Path $fontSource 'lxgw-marker-gothic/AUTHORS.txt') -Destination (Join-Path $fontTarget 'lxgw-marker-gothic')
     Copy-Item -LiteralPath (Join-Path $fontSource 'README.md') -Destination $fontTarget
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../assets/app.ico') -Destination $destination
     Copy-Item -LiteralPath '.\target\release\wimd-native-probe.exe' -Destination $destination

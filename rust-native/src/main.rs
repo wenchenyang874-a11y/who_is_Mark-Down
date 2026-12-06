@@ -3,6 +3,7 @@
 mod app;
 mod appearance;
 mod appearance_window;
+mod background;
 mod chrome;
 mod diagnostics;
 mod dialog;
@@ -90,6 +91,8 @@ const INLINE_CODE: usize = 175;
 const HEADING_ONE: usize = 176;
 const HEADING_TWO: usize = 177;
 const HEADING_THREE: usize = 178;
+const COMMAND_MENU: usize = 190;
+const TOOLBAR_HEIGHT: i32 = 56;
 
 #[derive(Clone, Copy)]
 pub struct Window {
@@ -100,6 +103,12 @@ pub struct Window {
     right_label: HWND,
     editor_tab: HWND,
     preview_tab: HWND,
+    split_tab: HWND,
+    menu: HMENU,
+    menu_button: HWND,
+    open_button: HWND,
+    save_button: HWND,
+    find_button: HWND,
     appearance_button: HWND,
     splitter: HWND,
     status: HWND,
@@ -215,7 +224,6 @@ unsafe fn run(
             }
         }
         let menu = make_menu()?;
-        chrome::prepare_menu(menu);
         let host = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             classes[0].0,
@@ -226,7 +234,7 @@ unsafe fn run(
             1100,
             730,
             None,
-            Some(menu),
+            None,
             Some(module.into()),
             None,
         )?;
@@ -246,12 +254,7 @@ unsafe fn run(
                 None,
             )
         };
-        let editor = child(
-            w!("Scintilla"),
-            w!("Markdown 源文"),
-            WS_TABSTOP | WS_VSCROLL,
-            0,
-        )?;
+        let editor = child(w!("Scintilla"), w!("源文"), WS_TABSTOP | WS_VSCROLL, 0)?;
         let preview = child(classes[1].0, w!("实时预览"), WS_TABSTOP, 0)?;
         let left_label = child(
             w!("STATIC"),
@@ -259,11 +262,16 @@ unsafe fn run(
             WINDOW_STYLE::default(),
             0,
         )?;
-        let right_label = child(w!("STATIC"), w!("实时预览"), WINDOW_STYLE::default(), 0)?;
+        let right_label = child(w!("STATIC"), w!("预览"), WINDOW_STYLE::default(), 0)?;
         let status = child(w!("STATIC"), w!("就绪"), WS_VISIBLE, 0)?;
         let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP, 0)?;
         let editor_tab = child(w!("BUTTON"), w!("编辑"), appearance::BUTTON, NARROW_EDITOR)?;
         let preview_tab = child(w!("BUTTON"), w!("预览"), appearance::BUTTON, NARROW_PREVIEW)?;
+        let split_tab = child(w!("BUTTON"), w!("分栏"), appearance::BUTTON, SPLIT)?;
+        let menu_button = child(w!("BUTTON"), w!("菜单"), appearance::BUTTON, COMMAND_MENU)?;
+        let open_button = child(w!("BUTTON"), w!("打开"), appearance::BUTTON, OPEN)?;
+        let save_button = child(w!("BUTTON"), w!("保存"), appearance::BUTTON, SAVE)?;
+        let find_button = child(w!("BUTTON"), w!("查找"), appearance::BUTTON, FIND)?;
         let appearance_button = child(w!("BUTTON"), w!("外观"), appearance::BUTTON, APPEARANCE)?;
         let tab_flags = appearance::BUTTON;
         let tree_flags = WS_TABSTOP
@@ -306,6 +314,11 @@ unsafe fn run(
         for item in [
             editor_tab,
             preview_tab,
+            split_tab,
+            menu_button,
+            open_button,
+            save_button,
+            find_button,
             appearance_button,
             side.workspace_tab,
             side.recent_tab,
@@ -313,6 +326,16 @@ unsafe fn run(
             side.toggle,
         ] {
             appearance::watch_button(item);
+        }
+        appearance::set_button_role(open_button, appearance::ButtonRole::Primary);
+        for item in [
+            menu_button,
+            save_button,
+            find_button,
+            appearance_button,
+            side.toggle,
+        ] {
+            appearance::set_button_role(item, appearance::ButtonRole::Quiet);
         }
         editor::configure(editor);
         diagnostics.log.event("editor_configured", json!({}));
@@ -325,6 +348,12 @@ unsafe fn run(
             right_label,
             editor_tab,
             preview_tab,
+            split_tab,
+            menu,
+            menu_button,
+            open_button,
+            save_button,
+            find_button,
             appearance_button,
             splitter,
             status,
@@ -367,13 +396,14 @@ unsafe fn run(
         APP.with_borrow_mut(|slot| {
             slot.take();
         });
+        let _ = DestroyMenu(menu);
         Ok(())
     }
 }
 
 fn make_menu() -> Result<HMENU> {
     unsafe {
-        let menu = CreateMenu()?;
+        let menu = CreatePopupMenu()?;
         for (index, (name, commands)) in [
             (
                 w!("文件(&F)"),
@@ -452,9 +482,23 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
     if viewer::shortcut(message) {
         return true;
     }
-    if message.message != WM_KEYDOWN
-        || message.hwnd != host && !unsafe { IsChild(host, message.hwnd).as_bool() }
-    {
+    if message.hwnd != host && !unsafe { IsChild(host, message.hwnd).as_bool() } {
+        return false;
+    }
+    if message.message == WM_SYSKEYDOWN && message.lParam.0 & (1 << 29) != 0 {
+        let menu = match message.wParam.0 {
+            0x46 => Some(0),
+            0x45 => Some(1),
+            0x56 => Some(2),
+            0x48 => Some(3),
+            _ => None,
+        };
+        if let Some(menu) = menu.filter(|_| !editor::composing(message.hwnd)) {
+            open_menu(Some(menu));
+            return true;
+        }
+    }
+    if message.message != WM_KEYDOWN {
         return false;
     }
     let control = unsafe { GetKeyState(0x11) } < 0;
@@ -473,6 +517,7 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
     }
     let id = match (message.wParam.0, control, shift) {
         (0x78, false, _) => CYCLE,
+        (0x79, false, _) => COMMAND_MENU,
         (0x74, false, _) => RELOAD,
         (0x75, false, false) => FOCUS_NEXT,
         (0x75, false, true) => FOCUS_PREVIOUS,
@@ -500,6 +545,7 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
 
 fn command(id: usize) {
     match id {
+        COMMAND_MENU => open_menu(None),
         NEW => app::request(Intent::New),
         OPEN => app::command_open(),
         WORKSPACE => app::command_workspace(),
@@ -553,6 +599,20 @@ fn command(id: usize) {
         }
         NARROW_EDITOR | NARROW_PREVIEW => {
             if let Some(host) = App::host() {
+                let split_narrow = Geometry::of(host)
+                    .is_some_and(|area| area.width < area.scale(660))
+                    && APP.with_borrow(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|app| app.settings.mode == Mode::Split)
+                    });
+                if !split_narrow {
+                    app::set_mode(if id == NARROW_EDITOR {
+                        Mode::Editor
+                    } else {
+                        Mode::Preview
+                    });
+                    return;
+                }
                 APP.with_borrow_mut(|slot| {
                     if let Some(app) = slot.as_mut() {
                         app.narrow_preview = id == NARROW_PREVIEW;
@@ -565,6 +625,16 @@ fn command(id: usize) {
         }
         EXPORT_LOG => app::export_log(),
         _ => (),
+    }
+}
+
+fn open_menu(section: Option<i32>) {
+    let window = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window));
+    if let Some(window) = window
+        && let Some(selected) =
+            chrome::show_menu(window.host, window.menu, window.menu_button, section)
+    {
+        command(selected);
     }
 }
 
@@ -631,7 +701,6 @@ fn layout(host: HWND) {
         window,
         mode,
         ratio,
-        narrow,
         show_editor,
         show_preview,
         side_mode,
@@ -654,7 +723,6 @@ fn layout(host: HWND) {
             app.window,
             mode,
             app.settings.ratio,
-            narrow,
             app.show_editor,
             app.show_preview,
             app.settings.sidebar,
@@ -672,9 +740,11 @@ fn layout(host: HWND) {
         let old_focus = GetFocus();
         let both = show_editor && show_preview;
         let footer = area.scale(30);
+        let toolbar = area.scale(TOOLBAR_HEIGHT);
         let dock = sidebar::arrange(
             window.sidebar,
             &area,
+            toolbar,
             footer,
             side_mode,
             side_visible,
@@ -685,7 +755,7 @@ fn layout(host: HWND) {
         } else {
             dock
         };
-        let top = area.scale(42);
+        let top = toolbar + area.scale(40);
         let inset = area.scale(10);
         let split_width = if both { area.scale(8) } else { 0 };
         let usable = (area.width - dock - split_width - inset * 2).max(0);
@@ -731,18 +801,18 @@ fn layout(host: HWND) {
         position(
             window.left_label,
             header_start + inset,
-            area.scale(12),
-            (dock + left_width - header_start - area.scale(73)).max(0),
-            top - area.scale(12),
-            show_editor && !narrow,
+            toolbar + area.scale(13),
+            (dock + left_width - header_start - inset).max(0),
+            area.scale(24),
+            show_editor,
         );
         position(
             window.right_label,
             right_left.max(header_start) + area.scale(3),
-            area.scale(12),
-            (area.width - right_left.max(header_start) - area.scale(88)).max(0),
-            top - area.scale(12),
-            show_preview && !narrow,
+            toolbar + area.scale(13),
+            (area.width - right_left.max(header_start) - inset).max(0),
+            area.scale(24),
+            show_preview,
         );
         position(
             window.splitter,
@@ -752,30 +822,51 @@ fn layout(host: HWND) {
             pane_height,
             both,
         );
-        position(
-            window.editor_tab,
-            header_start + area.scale(8),
-            area.scale(6),
-            area.scale(72),
-            area.scale(28),
-            narrow,
-        );
-        position(
-            window.preview_tab,
-            header_start + area.scale(84),
-            area.scale(6),
-            area.scale(72),
-            area.scale(28),
-            narrow,
-        );
-        appearance::set_tab(window.editor_tab, narrow && show_editor);
-        appearance::set_tab(window.preview_tab, narrow && show_preview);
+        let controls_compact = area.width < area.scale(745);
+        for (button, x, width, visible) in [
+            (window.menu_button, 10, 72, true),
+            (window.open_button, 89, 78, true),
+            (window.save_button, 173, 76, !controls_compact),
+            (window.find_button, 254, 76, !controls_compact),
+        ] {
+            position(
+                button,
+                area.scale(x),
+                area.scale(10),
+                area.scale(width),
+                area.scale(34),
+                visible,
+            );
+        }
+        let modes = if area.width >= area.scale(900) {
+            area.width / 2 - area.scale(96)
+        } else {
+            (area.width - area.scale(300)).max(area.scale(176))
+        };
+        for (index, (button, active)) in [
+            (window.editor_tab, show_editor && !show_preview),
+            (window.split_tab, show_editor && show_preview),
+            (window.preview_tab, show_preview && !show_editor),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            position(
+                button,
+                modes + area.scale(index as i32 * 61),
+                area.scale(10),
+                area.scale(57),
+                area.scale(34),
+                true,
+            );
+            appearance::set_tab(button, active);
+        }
         position(
             window.appearance_button,
-            (area.width - area.scale(72)).max(0),
-            area.scale(7),
-            area.scale(62),
-            area.scale(27),
+            (area.width - area.scale(90)).max(0),
+            area.scale(10),
+            area.scale(79),
+            area.scale(34),
             true,
         );
         position(
@@ -787,7 +878,7 @@ fn layout(host: HWND) {
             true,
         );
         CheckMenuRadioItem(
-            GetMenu(host),
+            GetSubMenu(window.menu, 2),
             SPLIT as u32,
             PREVIEW as u32,
             match mode {
@@ -870,23 +961,32 @@ unsafe extern "system" fn main_proc(
 ) -> LRESULT {
     unsafe {
         match message {
-            WM_DRAWITEM => {
-                return if chrome::draw(window, lparam) {
-                    LRESULT(1)
-                } else {
-                    appearance::paint_button(lparam)
+            WM_DRAWITEM => return appearance::paint_button(lparam),
+            WM_SYSCOMMAND if (wparam.0 & 0xfff0) == SC_KEYMENU as usize => {
+                let section = match (lparam.0 as u8).to_ascii_lowercase() {
+                    b'f' => Some(0),
+                    b'e' => Some(1),
+                    b'v' => Some(2),
+                    b'h' => Some(3),
+                    _ => None,
                 };
-            }
-            WM_MEASUREITEM if chrome::measure(window, lparam) => return LRESULT(1),
-            WM_MENUCHAR => {
-                return chrome::mnemonic(wparam, lparam)
-                    .unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam));
+                open_menu(section);
             }
             WM_ERASEBKGND => {
                 let mut area = RECT::default();
                 if GetClientRect(window, &mut area).is_ok() {
                     FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
                     let dpi = GetDpiForWindow(window).max(96) as i32;
+                    let y = TOOLBAR_HEIGHT * dpi / 96;
+                    appearance::fill(
+                        HDC(wparam.0 as *mut _),
+                        &RECT {
+                            top: y,
+                            bottom: y + 1,
+                            ..area
+                        },
+                        appearance::current().border,
+                    );
                     chrome::footer_line(
                         HDC(wparam.0 as *mut _),
                         area,
@@ -909,6 +1009,12 @@ unsafe extern "system" fn main_proc(
             WM_SIZE => {
                 layout(window);
                 app::publish_outline();
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = GetDpiForWindow(window).max(96) as i32;
+                info.ptMinTrackSize.x = 500 * dpi / 96;
+                info.ptMinTrackSize.y = 360 * dpi / 96;
             }
             WM_EXITSIZEMOVE => app::mark_layout_changed(),
             WM_DPICHANGED => {
@@ -983,9 +1089,13 @@ unsafe extern "system" fn main_proc(
 fn apply_window_palette(window: Window) {
     use windows::Win32::UI::Controls::{TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR};
     let palette = appearance::current();
-    chrome::recolor_menu(window.host);
     appearance::window_frame(window.host);
     editor::set_palette(window.editor, palette);
+    let navigation = if palette.high_contrast() {
+        palette.editor
+    } else {
+        palette.chrome.mix(palette.editor, 57)
+    };
     unsafe {
         for tree in [
             window.sidebar.workspace,
@@ -993,9 +1103,9 @@ fn apply_window_palette(window: Window) {
             window.sidebar.outline,
         ] {
             for (message, color) in [
-                (TVM_SETBKCOLOR, palette.editor),
+                (TVM_SETBKCOLOR, navigation),
                 (TVM_SETTEXTCOLOR, palette.ink),
-                (TVM_SETLINECOLOR, palette.muted),
+                (TVM_SETLINECOLOR, navigation),
             ] {
                 SendMessageW(tree, message, None, Some(LPARAM(color.rgb().0 as isize)));
             }
@@ -1018,6 +1128,11 @@ fn apply_chrome_fonts(window: Window) {
         (window.status, normal),
         (window.editor_tab, normal),
         (window.preview_tab, normal),
+        (window.split_tab, normal),
+        (window.menu_button, normal),
+        (window.open_button, normal),
+        (window.save_button, normal),
+        (window.find_button, normal),
         (window.appearance_button, normal),
         (window.sidebar.workspace_tab, normal),
         (window.sidebar.recent_tab, normal),
@@ -1062,6 +1177,7 @@ unsafe extern "system" fn splitter_proc(
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
+                let _ = InvalidateRect(Some(window), None, false);
             }
             WM_MOUSEMOVE if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window => {
                 let Some(host) = App::host() else {
@@ -1113,7 +1229,32 @@ unsafe extern "system" fn splitter_proc(
                         right: middle + 1 + i32::from(active),
                         ..area
                     };
-                    FillRect(dc, &line, appearance::splitter());
+                    let palette = appearance::current();
+                    let color = if active {
+                        palette.accent
+                    } else {
+                        palette.border.mix(palette.chrome, 48)
+                    };
+                    appearance::fill(dc, &line, color);
+                    let center = area.bottom / 2;
+                    let dpi = GetDpiForWindow(window).max(96) as i32;
+                    let grip = RECT {
+                        left: middle - dpi / 96,
+                        right: middle + 3 * dpi / 96,
+                        top: center - 14 * dpi / 96,
+                        bottom: center + 14 * dpi / 96,
+                    };
+                    appearance::round(
+                        dc,
+                        &grip,
+                        4 * dpi / 96,
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        },
+                        None,
+                    );
                 }
                 let _ = EndPaint(window, &paint);
             }
@@ -1184,6 +1325,7 @@ unsafe extern "system" fn preview_proc(
                             }
                         }
                         let scene = preview::Scene {
+                            background: app.background_image.as_ref().map(|image| (app.background_revision, image, app.appearance.background.opacity)),
                             layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start,
                             folded: &app.folded, details: &app.details, images: &app.images, image_revision: app.image_revision,
                             code_offsets: &app.code_offsets,
@@ -1192,10 +1334,13 @@ unsafe extern "system" fn preview_proc(
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {
                                 if let Some((reason, operation, applied)) = app.appearance_paint.take() {
-                                    app.diagnostics.log.event("appearance_preview_drawn", json!({"reason": reason, "operation": operation,
+                                    app.diagnostics.log.event("appearance_preview_drawn", json!({"reason": reason, "operation": operation, "background_drawn": frame.background_drawn,
                                         "layouts_built": frame.layouts_built, "layout_hits": frame.layout_hits,
                                         "since_apply_ms": applied.elapsed().as_secs_f64() * 1000.0,
                                         "draw_ms": start.elapsed().as_secs_f64() * 1000.0}));
+                                }
+                                if let Some(error) = frame.background_error {
+                                    app.diagnostics.log.event("appearance_background_upload_failed", json!({"hresult": error}));
                                 }
                                 app.drawn_blocks = frame.count;
                                 if app.drawn_graphics != frame.graphics_drawn {

@@ -61,10 +61,12 @@ struct Surface {
     code_background: ID2D1SolidColorBrush,
     selection: ID2D1SolidColorBrush,
     bitmaps: RefCell<HashMap<Graphic, ID2D1Bitmap>>,
+    backdrop: RefCell<Option<(u64, Option<ID2D1Bitmap>)>>,
     code_colors: RefCell<HashMap<[u8; 3], ID2D1SolidColorBrush>>,
 }
 
 pub struct Scene<'a> {
+    pub background: Option<(u64, &'a Pixels, u8)>,
     pub layout: &'a Layout,
     pub revision: Option<u64>,
     pub visible_rows: &'a [usize],
@@ -109,6 +111,8 @@ pub struct PictureHit {
 
 #[derive(Default)]
 pub struct Frame {
+    pub background_drawn: bool,
+    pub background_error: Option<i32>,
     pub count: usize,
     pub layouts_built: usize,
     pub layout_hits: usize,
@@ -577,17 +581,25 @@ impl Preview {
                     code_background,
                     selection,
                     bitmaps: RefCell::new(HashMap::new()),
+                    backdrop: RefCell::new(None),
                     code_colors: RefCell::new(HashMap::new()),
                 });
             }
             let surface = self.surface.as_ref().expect("surface initialized");
             surface.target.BeginDraw();
             surface.target.Clear(Some(&palette.preview.d2d(1.0)));
+            let backdrop = surface.draw_backdrop(scene.background);
             surface
                 .bitmaps
                 .borrow_mut()
                 .retain(|key, _| scene.images.contains_key(key));
-            let content = self.draw_blocks(surface, size, dpi, scene);
+            let content = self
+                .draw_blocks(surface, size, dpi, scene)
+                .map(|mut frame| {
+                    frame.background_drawn = backdrop == Ok(true);
+                    frame.background_error = backdrop.err();
+                    frame
+                });
             let end = surface.target.EndDraw(None, None);
             if end.is_err() {
                 self.reset_surface();
@@ -703,7 +715,9 @@ impl Preview {
                         };
                         unsafe {
                             if *header {
-                                surface.target.FillRectangle(&bounds, &surface.border);
+                                surface
+                                    .target
+                                    .FillRectangle(&bounds, &surface.code_background);
                             }
                             surface
                                 .target
@@ -834,9 +848,16 @@ impl Preview {
                         surface
                             .target
                             .FillRoundedRectangle(&panel, &surface.code_background);
-                        surface
-                            .target
-                            .DrawRectangle(&bounds, &surface.border, 1.0, None);
+                        surface.target.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: bounds,
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &surface.border,
+                            1.0,
+                            None,
+                        );
                         surface.target.DrawTextLayout(
                             Vector2 {
                                 X: bounds.left + 7.0,
@@ -1231,6 +1252,53 @@ fn inline_code_bounds(
 }
 
 impl Surface {
+    fn draw_backdrop(&self, image: Option<(u64, &Pixels, u8)>) -> std::result::Result<bool, i32> {
+        let mut cache = self.backdrop.borrow_mut();
+        let Some((stamp, pixels, opacity)) = image else {
+            *cache = None;
+            return Ok(false);
+        };
+        if opacity == 0 || self.palette.high_contrast() {
+            return Ok(false);
+        }
+        if cache
+            .as_ref()
+            .is_none_or(|(revision, _)| *revision != stamp)
+        {
+            match create_bitmap(&self.target, pixels) {
+                Ok(bitmap) => *cache = Some((stamp, Some(bitmap))),
+                Err(error) => {
+                    *cache = Some((stamp, None));
+                    return Err(error.code().0);
+                }
+            }
+        }
+        let Some((_, Some(bitmap))) = cache.as_ref() else {
+            return Ok(false);
+        };
+        unsafe {
+            let area = self.target.GetSize();
+            let scale = (area.width / pixels.width as f32).max(area.height / pixels.height as f32);
+            let horizontal = (area.width - pixels.width as f32 * scale) / 2.0;
+            let vertical = (area.height - pixels.height as f32 * scale) / 2.0;
+            let rect = D2D_RECT_F {
+                left: horizontal,
+                top: vertical,
+                right: area.width - horizontal,
+                bottom: area.height - vertical,
+            };
+            // Blend toward the theme's paper even at the strongest setting to keep text readable.
+            self.target.DrawBitmap(
+                bitmap,
+                Some(&rect),
+                f32::from(opacity) * 0.0036,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Ok(true)
+    }
+
     fn recolor(&mut self, palette: Palette) {
         if self.palette == palette {
             return;

@@ -28,7 +28,7 @@ use windows::{
 use crate::{
     app,
     appearance::{self, Appearance, Font, Theme},
-    chrome, fonts, wide,
+    background, chrome, dialog, fonts, wide,
 };
 
 const CLASS: PCWSTR = w!("WimdAppearance");
@@ -40,15 +40,21 @@ const STATUS: usize = 406;
 const APPLY: usize = 407;
 const SAVE: usize = 1;
 const CANCEL: usize = 2;
-const THEME_TITLE: usize = 410;
-const FONT_TITLE: usize = 411;
 const EDITOR_LABEL: usize = 412;
 const PREVIEW_LABEL: usize = 413;
 const EDITOR_UNIT: usize = 414;
 const PREVIEW_UNIT: usize = 415;
 const LICENSE: usize = 416;
+const BG_CHOOSE: usize = 417;
+const BG_CLEAR: usize = 418;
+const BG_OPACITY: usize = 419;
+const BG_NAME: usize = 420;
+const BG_AMOUNT: usize = 421;
+const BG_UNIT: usize = 422;
+const FIRST_PAGE: usize = 430;
+const PAGES: [PCWSTR; 3] = [w!("主题"), w!("字体"), w!("预览背景")];
 const FIRST_CARD: usize = 450;
-const FIELDS: [usize; 8] = [
+const FIELDS: [usize; 11] = [
     EDITOR_FONT,
     PREVIEW_FONT,
     EDITOR_SIZE,
@@ -57,6 +63,9 @@ const FIELDS: [usize; 8] = [
     SAVE,
     CANCEL,
     LICENSE,
+    BG_CHOOSE,
+    BG_CLEAR,
+    BG_OPACITY,
 ];
 
 #[derive(Clone)]
@@ -82,7 +91,9 @@ struct State {
     theme: Theme,
     fonts: Vec<FontChoice>,
     pending: bool,
-    scroll: i32,
+    page: usize,
+    scroll: [i32; 3],
+    background: background::Edit,
     syncing: bool,
 }
 
@@ -131,8 +142,8 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
         let mut anchor = RECT::default();
         let _ = GetWindowRect(owner, &mut anchor);
         let centered = GetMonitorInfoW(monitor, &mut info).as_bool();
-        let mut width = px(744, dpi);
-        let mut height = px(526, dpi);
+        let mut width = px(728, dpi);
+        let mut height = px(442, dpi);
         let (x, y) = if centered {
             let work = info.rcWork;
             width = width.min(work.right - work.left);
@@ -185,15 +196,20 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
         };
         let controls = (|| {
             for (id, title) in [
-                (THEME_TITLE, w!("主题")),
-                (FONT_TITLE, w!("字体")),
                 (EDITOR_LABEL, w!("编辑区")),
                 (PREVIEW_LABEL, w!("预览区")),
                 (EDITOR_UNIT, w!("pt")),
                 (PREVIEW_UNIT, w!("pt")),
                 (STATUS, PCWSTR::null()),
+                (BG_NAME, PCWSTR::null()),
+                (BG_AMOUNT, w!("背景强度")),
+                (BG_UNIT, w!("% · 0 为隐藏")),
             ] {
                 child(w!("STATIC"), title, id, WINDOW_STYLE(0))?;
+            }
+            for (index, title) in PAGES.into_iter().enumerate() {
+                let tab = child(w!("BUTTON"), title, FIRST_PAGE + index, appearance::BUTTON)?;
+                appearance::watch_button(tab);
             }
             for (index, theme) in Theme::ALL.into_iter().enumerate() {
                 let label = wide(OsStr::new(theme.label()));
@@ -223,13 +239,30 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
             }
             for (id, title) in [
                 (LICENSE, w!("字体许可")),
+                (BG_CHOOSE, w!("选择图片…")),
+                (BG_CLEAR, w!("移除")),
                 (APPLY, w!("应用")),
                 (SAVE, w!("保存")),
                 (CANCEL, w!("取消")),
             ] {
                 let button = child(w!("BUTTON"), title, id, appearance::BUTTON)?;
                 appearance::watch_button(button);
+                appearance::set_button_role(
+                    button,
+                    if id == SAVE {
+                        appearance::ButtonRole::Primary
+                    } else {
+                        appearance::ButtonRole::Quiet
+                    },
+                );
             }
+            let opacity = child(
+                w!("EDIT"),
+                PCWSTR::null(),
+                BG_OPACITY,
+                WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_NUMBER | ES_RIGHT) as u32),
+            )?;
+            SendMessageW(opacity, EM_SETLIMITTEXT, Some(WPARAM(3)), None);
             Ok::<(), Error>(())
         })();
         if let Err(error) = controls {
@@ -242,7 +275,9 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 theme: draft.theme,
                 fonts: choices,
                 pending: false,
-                scroll: 0,
+                page: 0,
+                scroll: [0; 3],
+                background: background::Edit::Keep,
                 syncing: false,
             })
         });
@@ -316,22 +351,20 @@ fn apply_fonts(window: HWND) {
     for id in FIELDS
         .into_iter()
         .chain([
-            THEME_TITLE,
-            FONT_TITLE,
             EDITOR_LABEL,
             PREVIEW_LABEL,
             EDITOR_UNIT,
             PREVIEW_UNIT,
             STATUS,
+            BG_NAME,
+            BG_AMOUNT,
+            BG_UNIT,
         ])
+        .chain(FIRST_PAGE..FIRST_PAGE + PAGES.len())
         .chain(FIRST_CARD..FIRST_CARD + Theme::ALL.len())
     {
         if let Some(control) = item(window, id) {
-            let font = if matches!(id, THEME_TITLE | FONT_TITLE) || card(id).is_some() {
-                strong
-            } else {
-                normal
-            };
+            let font = if card(id).is_some() { strong } else { normal };
             unsafe {
                 SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
             }
@@ -353,27 +386,27 @@ fn layout(window: HWND) {
     let dpi = dpi(window);
     let area = client(window);
     let width = area.right * 96 / dpi;
-    let margin = 24;
-    let gap = 10;
+    let margin = 22;
+    let gap = 11;
     let columns = columns(area.right, dpi) as i32;
     let card_width = ((width - 2 * margin - (columns - 1) * gap) / columns).max(100);
     let rows = (Theme::ALL.len() as i32 + columns - 1) / columns;
-    let font_y = 54 + rows * 61 + 19;
-    let footer = font_y + 157;
-    let height = px(footer + 60, dpi);
-    let offset = STATE.with_borrow_mut(|slot| {
+    let Some((page, offset, footer, height)) = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
-        state.scroll = state.scroll.clamp(0, (height - area.bottom).max(0));
-        Some(state.scroll)
-    });
-    let Some(offset) = offset else {
+        let minimum = if state.page == 0 { 84 + rows * 66 } else { 221 };
+        let footer = (area.bottom * 96 / dpi - 48).max(minimum + 28);
+        let height = px(footer + 48, dpi);
+        let scroll = &mut state.scroll[state.page];
+        *scroll = (*scroll).clamp(0, (height - area.bottom).max(0));
+        Some((state.page, *scroll, footer, height))
+    }) else {
         return;
     };
     let scroll = SCROLLINFO {
         cbSize: size_of::<SCROLLINFO>() as u32,
         fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
         nMin: 0,
-        nMax: height - 1,
+        nMax: (height - 1).max(0),
         nPage: area.bottom.max(0) as u32,
         nPos: offset,
         nTrackPos: 0,
@@ -381,69 +414,165 @@ fn layout(window: HWND) {
     unsafe {
         SetScrollInfo(window, SB_VERT, &scroll, true);
     }
-    let put = |id, x, y, width, height| {
+    let put = |id, x, y, width, height, visible| {
         if let Some(control) = item(window, id) {
             unsafe {
-                let _ = MoveWindow(
-                    control,
-                    px(x, dpi),
-                    px(y, dpi) - offset,
-                    px(width, dpi),
-                    px(height, dpi),
-                    true,
-                );
+                if visible {
+                    let _ = MoveWindow(
+                        control,
+                        px(x, dpi),
+                        px(y, dpi) - offset,
+                        px(width, dpi),
+                        px(height, dpi),
+                        true,
+                    );
+                }
+                let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
         }
     };
-    put(THEME_TITLE, margin, 21, 92, 22);
+    let mut x = margin;
+    for (pos, w) in [72, 72, 102].into_iter().enumerate() {
+        put(FIRST_PAGE + pos, x, 15, w, 33, true);
+        if let Some(button) = item(window, FIRST_PAGE + pos) {
+            appearance::set_tab(button, pos == page);
+        }
+        x += w + 6;
+    }
     for index in 0..Theme::ALL.len() as i32 {
         put(
             FIRST_CARD + index as usize,
             margin + (index % columns) * (card_width + gap),
-            54 + (index / columns) * 61,
+            64 + (index / columns) * 66,
             card_width,
-            51,
+            56,
+            page == 0,
         );
     }
-    put(FONT_TITLE, margin, font_y, 99, 24);
-    put(LICENSE, width - margin - 84, font_y - 2, 84, 27);
-    let size_x = width - margin - 72;
+    let size_x = width - margin - 61;
     for (row, label, combo, size, unit) in [
         (0, EDITOR_LABEL, EDITOR_FONT, EDITOR_SIZE, EDITOR_UNIT),
         (1, PREVIEW_LABEL, PREVIEW_FONT, PREVIEW_SIZE, PREVIEW_UNIT),
     ] {
-        let y = font_y + 34 + row * 39;
-        put(label, margin, y + 4, 61, 20);
-        put(combo, margin + 64, y, (size_x - margin - 77).max(90), 218);
-        if let Some(combo) = item(window, combo) {
+        let y = 76 + row * 50;
+        put(label, margin, y + 5, 62, 24, page == 1);
+        put(
+            combo,
+            margin + 67,
+            y,
+            (size_x - margin - 81).max(90),
+            218,
+            page == 1,
+        );
+        if page == 1
+            && let Some(combo) = item(window, combo)
+        {
             unsafe {
                 SendMessageW(
                     combo,
                     CB_SETDROPPEDWIDTH,
-                    Some(WPARAM(px((size_x - margin - 77).max(180), dpi) as usize)),
+                    Some(WPARAM(px((size_x - margin - 81).max(180), dpi) as usize)),
                     None,
                 );
             }
         }
-        put(size, size_x, y, 43, 24);
-        put(unit, size_x + 51, y + 4, 20, 20);
+        put(size, size_x, y, 42, 28, page == 1);
+        put(unit, size_x + 48, y + 5, 20, 23, page == 1);
     }
+    put(LICENSE, margin + 67, 178, 92, 32, page == 1);
+    put(
+        BG_NAME,
+        margin,
+        73,
+        (width - 2 * margin - 187).max(70),
+        26,
+        page == 2,
+    );
+    put(BG_CHOOSE, width - margin - 174, 66, 108, 34, page == 2);
+    put(BG_CLEAR, width - margin - 59, 66, 59, 34, page == 2);
+    put(BG_AMOUNT, margin, 126, 77, 24, page == 2);
+    put(BG_OPACITY, margin + 85, 120, 48, 30, page == 2);
+    put(BG_UNIT, margin + 141, 125, 145, 24, page == 2);
     put(
         STATUS,
         margin,
-        footer - 34,
+        footer - 35,
         (width - 2 * margin).max(80),
         27,
+        true,
     );
     for (n, id) in [CANCEL, SAVE, APPLY].into_iter().enumerate() {
-        put(id, width - margin - 82 - n as i32 * 91, footer, 82, 33);
+        put(
+            id,
+            width - margin - 82 - n as i32 * 91,
+            footer,
+            82,
+            33,
+            true,
+        );
+    }
+}
+
+fn select_page(window: HWND, page: usize) {
+    let changed = STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if state.page == page || state.pending {
+            return false;
+        }
+        state.page = page;
+        true
+    });
+    if changed {
+        layout(window);
+        unsafe {
+            let _ = RedrawWindow(
+                Some(window),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
+            );
+        }
+    }
+}
+
+fn choose_background(window: HWND) {
+    match dialog::file(window, false, dialog::FileKind::Background) {
+        Ok(Some(path)) => {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            let message = format!("待导入 · {name}");
+            set_background(window, background::Edit::Import(path), &message);
+        }
+        Err(code) => {
+            app::log_event(
+                "appearance_background_picker_failed",
+                serde_json::json!({"code": code}),
+            );
+            status(window, "无法打开图片选择窗口。");
+        }
+        Ok(None) => (),
+    }
+}
+
+fn set_background(window: HWND, edit: background::Edit, label: &str) {
+    STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut().filter(|state| !state.pending) {
+            state.background = edit;
+        }
+    });
+    if let Some(control) = item(window, BG_NAME) {
+        text(control, label);
     }
 }
 
 fn scroll_by(window: HWND, delta: i32) {
     STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
-            state.scroll = state.scroll.saturating_add(delta);
+            state.scroll[state.page] = state.scroll[state.page].saturating_add(delta);
         }
     });
     layout(window);
@@ -451,6 +580,24 @@ fn scroll_by(window: HWND, delta: i32) {
 
 fn sync(window: HWND, draft: &Appearance) {
     set_theme(window, draft.theme);
+    STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            state.background = background::Edit::Keep;
+        }
+    });
+    if let Some(label) = item(window, BG_NAME) {
+        text(
+            label,
+            if draft.background.asset.is_some() {
+                "已导入图片"
+            } else {
+                "未选择背景图片"
+            },
+        );
+    }
+    if let Some(control) = item(window, BG_OPACITY) {
+        text(control, &draft.background.opacity.to_string());
+    }
     for (id, value) in [
         (EDITOR_SIZE, draft.editor.points),
         (PREVIEW_SIZE, draft.preview.points),
@@ -643,6 +790,7 @@ fn submit(window: HWND, close: bool) {
         (&mut draft.preview, PREVIEW_FONT, PREVIEW_SIZE),
     ] {
         let Some(family) = selected_font(window, faces) else {
+            select_page(window, 1);
             status(window, "请从匹配列表选择字体。");
             if let Some(combo) = item(window, faces) {
                 let _ = unsafe { SetFocus(Some(combo)) };
@@ -657,13 +805,31 @@ fn submit(window: HWND, close: bool) {
             .ok()
             .filter(|pt| (8..=48).contains(pt));
         let Some(points) = points else {
+            select_page(window, 1);
             status(window, "请输入 8 到 48 之间的整数字号。");
             let _ = unsafe { SetFocus(Some(control)) };
             return;
         };
         *font = Font { family, points };
     }
-    if app::request_appearance(draft, close) {
+    let Some(control) = item(window, BG_OPACITY) else {
+        return;
+    };
+    let Some(opacity) = read_text(control)
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value <= 100)
+    else {
+        select_page(window, 2);
+        status(window, "请输入 0 到 100 之间的背景强度。");
+        let _ = unsafe { SetFocus(Some(control)) };
+        return;
+    };
+    draft.background.opacity = opacity;
+    let background = STATE
+        .with_borrow(|slot| slot.as_ref().map(|state| state.background.clone()))
+        .unwrap_or_default();
+    if app::request_appearance(draft, background, close) {
         STATE.with_borrow_mut(|slot| {
             if let Some(state) = slot.as_mut() {
                 state.pending = true;
@@ -679,6 +845,7 @@ fn submit(window: HWND, close: bool) {
 fn enabled(window: HWND, enabled: bool) {
     for id in FIELDS
         .into_iter()
+        .chain(FIRST_PAGE..FIRST_PAGE + PAGES.len())
         .chain(FIRST_CARD..FIRST_CARD + Theme::ALL.len())
     {
         if let Some(control) = item(window, id) {
@@ -687,11 +854,11 @@ fn enabled(window: HWND, enabled: bool) {
     }
 }
 
-pub fn completed(value: Option<Appearance>, close: bool) {
+pub fn completed(value: std::result::Result<Appearance, &crate::document::Failure>, close: bool) {
     let Some(window) = window() else {
         return;
     };
-    if value.is_some() && close {
+    if value.is_ok() && close {
         let _ = unsafe { DestroyWindow(window) };
         return;
     }
@@ -700,11 +867,16 @@ pub fn completed(value: Option<Appearance>, close: bool) {
             state.pending = false;
         }
     });
-    if let Some(value) = value {
-        sync(window, &value);
-        status(window, "外观已应用。");
-    } else {
-        status(window, "无法保存外观，请查看诊断日志后重试。");
+    match value {
+        Ok(value) => {
+            sync(window, &value);
+            status(window, "外观已应用。");
+        }
+        Err(error) if error.phase.starts_with("background_") => {
+            select_page(window, 2);
+            status(window, "无法导入背景。请检查图片格式、文件大小和读取权限。");
+        }
+        Err(_) => status(window, "无法保存外观，请查看诊断日志后重试。"),
     }
     enabled(window, true);
     if let Some(button) = item(window, if close { SAVE } else { APPLY }) {
@@ -905,6 +1077,9 @@ unsafe extern "system" fn procedure(
                     set_theme(window, theme);
                 } else {
                     match id {
+                        FIRST_PAGE..=432 => select_page(window, id - FIRST_PAGE),
+                        BG_CHOOSE => choose_background(window),
+                        BG_CLEAR => set_background(window, background::Edit::Clear, "待移除背景"),
                         APPLY => submit(window, false),
                         SAVE => submit(window, true),
                         LICENSE => license(window),

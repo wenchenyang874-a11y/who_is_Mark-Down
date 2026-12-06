@@ -35,8 +35,8 @@ pub enum Response {
     },
     SettingsLoaded(Result<(Settings, bool), Failure>),
     SettingsSaved(Result<(), Failure>),
-    AppearanceLoaded(Result<(Appearance, bool), Failure>),
-    AppearanceSaved(u64, Result<Appearance, Failure>),
+    AppearanceLoaded(Result<appearance::Active, Failure>),
+    AppearanceSaved(u64, Result<appearance::Active, Failure>),
     LogExported(Result<(), Failure>),
     PdfExported(u64, Result<crate::pdf::Summary, Failure>),
     Found(
@@ -224,9 +224,14 @@ impl Worker {
 
     pub fn load_settings(&self, root: PathBuf) {
         let completion = self.completion.clone();
-        self.perform(move |_| {
+        self.perform(move |log| {
             completion.send(Response::SettingsLoaded(settings::load(&root)));
-            Response::AppearanceLoaded(appearance::load(&root))
+            Response::AppearanceLoaded(appearance::load_active(&root, |error| {
+                log.event(
+                    "appearance_background_failed",
+                    json!({"phase": error.phase, "os_error": error.error.raw_os_error()}),
+                );
+            }))
         });
     }
 
@@ -240,11 +245,14 @@ impl Worker {
         root: PathBuf,
         previous: Appearance,
         draft: Appearance,
+        background_edit: crate::background::Edit,
     ) {
         self.perform(move |log| {
             let start = Instant::now();
-            let result = appearance::save(&root, previous, draft, |phase| {
+            let result = appearance::save(&root, previous, draft, background_edit, |phase| {
                 log.event("appearance_save_stage", json!({"operation": operation, "phase": phase, "ms": start.elapsed().as_secs_f64() * 1000.0}));
+            }, |error| {
+                log.event("appearance_background_failed", json!({"operation": operation, "phase": error.phase, "os_error": error.error.raw_os_error()}));
             });
             Response::AppearanceSaved(operation, result)
         });

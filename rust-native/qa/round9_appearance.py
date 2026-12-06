@@ -104,6 +104,8 @@ def palette_screens(exe, output):
         message(editor,2160,8,3)
         selection = (message(editor,2009),message(editor,2008),message(editor,2152))
         for index,(name,_,paper,code) in enumerate(THEMES):
+            if USER32.GetDlgItem(settings,430):
+                message(settings,0x0111,430)
             command(settings,450+index)
             applied = apply(child,settings,log)
             stored = json.loads((output/"state"/"appearance.json").read_text(encoding="utf-8"))
@@ -131,6 +133,8 @@ def palette_screens(exe, output):
              "wimd:lxgw-wenkai","霞鹜","霞鹜文楷（内置）"),
         ]
         pixels = []
+        if USER32.GetDlgItem(settings,431):
+            message(settings,0x0111,431)
         for index,(editor_id,editor_query,editor_label,preview_id,preview_query,preview_label) in enumerate(pairs):
             filter_font(settings,402,editor_query,editor_label)
             filter_font(settings,403,preview_query,preview_label)

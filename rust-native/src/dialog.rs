@@ -10,6 +10,7 @@ pub enum FileKind {
     Markdown,
     Log,
     Pdf,
+    Background,
     Picture(&'static str),
 }
 
@@ -31,6 +32,9 @@ pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, 
             FileKind::Log => w!("诊断日志 (*.jsonl)\0*.jsonl\0\0"),
             FileKind::Pdf => w!("PDF 文件 (*.pdf)\0*.pdf\0\0"),
             FileKind::Picture(_) => PCWSTR(picture_filter.as_ptr()),
+            FileKind::Background => w!(
+                "图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0\0"
+            ),
             FileKind::Markdown => {
                 w!("Markdown 文件 (*.md;*.markdown)\0*.md;*.markdown\0所有文件 (*.*)\0*.*\0\0")
             }
@@ -42,11 +46,13 @@ pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, 
             FileKind::Log => w!("jsonl"),
             FileKind::Pdf => w!("pdf"),
             FileKind::Picture(_) => PCWSTR(picture_extension.as_ptr()),
+            FileKind::Background => PCWSTR::null(),
         },
         lpstrTitle: match kind {
             FileKind::Log => w!("导出本次诊断日志"),
             FileKind::Pdf => w!("导出为 PDF"),
             FileKind::Picture(_) => w!("另存图片"),
+            FileKind::Background => w!("选择预览背景"),
             FileKind::Markdown => PCWSTR::null(),
         },
         Flags: OFN_NOCHANGEDIR

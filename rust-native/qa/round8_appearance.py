@@ -54,6 +54,8 @@ def select_theme(window, index):
     if combo:
         message(combo, 0x014E, index)
     else:
+        if USER32.GetDlgItem(window, 430):
+            message(window, 0x0111, 430)
         message(window, 0x0111, 450 + index)
 
 
@@ -81,6 +83,8 @@ def colors(picture):
 
 
 def choose_editor_font(settings):
+    if USER32.GetDlgItem(settings, 431):
+        message(settings, 0x0111, 431)
     faces = item(settings, 402)
     name = ct.create_unicode_buffer("Lucida Console")
     found = message(faces, 0x014D, (1 << (8 * ct.sizeof(ct.c_size_t))) - 1, ct.addressof(name))

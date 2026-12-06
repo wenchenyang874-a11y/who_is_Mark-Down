@@ -176,6 +176,19 @@ enum Decode {
     Preview,
     Export,
     Viewer,
+    Background,
+}
+
+pub fn background(path: &Path) -> Result<(Vec<u8>, Pixels), Failure> {
+    let bytes = bounded_file(path).map_err(|error| Failure::at("background_read", error))?;
+    let loader = Loader::new(None, Path::new("."))?;
+    let pixels = loader
+        .factory
+        .as_ref()
+        .and_then(|factory| decode_raster(factory, &bytes, Decode::Background))
+        .map(|(pixels, _)| pixels)
+        .ok_or_else(|| Failure::at("background_decode", io::ErrorKind::InvalidData.into()))?;
+    Ok((bytes, pixels))
 }
 
 fn decode_error() -> Failure {
@@ -474,7 +487,12 @@ fn decode_raster(
             }
             1.0
         } else {
-            (1280.0 / f64::from(width.max(height))).min(1.0)
+            let limit = if mode == Decode::Background {
+                1920.0
+            } else {
+                1280.0
+            };
+            (limit / f64::from(width.max(height))).min(1.0)
         };
         let (source, width, height): (IWICBitmapSource, _, _) = if ratio < 1.0 {
             let width = (f64::from(width) * ratio).max(1.0) as u32;

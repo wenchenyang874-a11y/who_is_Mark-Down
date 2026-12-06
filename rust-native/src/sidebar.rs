@@ -100,6 +100,7 @@ pub fn initialize(controls: Controls) {
 pub fn arrange(
     controls: Controls,
     area: &Geometry,
+    toolbar: i32,
     footer: i32,
     mode: SidebarMode,
     visible: bool,
@@ -143,7 +144,7 @@ pub fn arrange(
         put(
             button,
             index as i32 * button_width + padding,
-            area.scale(6),
+            toolbar + area.scale(5),
             (button_width - area.scale(3)).max(0),
             area.scale(29),
             drawn,
@@ -158,16 +159,16 @@ pub fn arrange(
         put(
             tree,
             padding,
-            bar,
+            toolbar + bar,
             (width - 2 * padding).max(0),
-            (area.height - footer - bar - area.scale(7)).max(0),
+            (area.height - toolbar - footer - bar - area.scale(7)).max(0),
             drawn && selected,
         );
     }
     put(
         controls.toggle,
         padding,
-        area.scale(6),
+        toolbar + area.scale(5),
         toggle_width - padding,
         area.scale(29),
         !drawn,
