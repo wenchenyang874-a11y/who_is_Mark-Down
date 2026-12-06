@@ -303,7 +303,7 @@ impl Writer<'_> {
     ) -> Result<String, Failure> {
         cancelled(self.cancel)?;
         if !self.assets.contains_key(graphic) {
-            let result = self.loader.resolve(graphic, true);
+            let result = self.loader.resolve_for_export(graphic);
             if let Err(error) = &result {
                 self.log.event(
                     "pdf_graphic_fallback",

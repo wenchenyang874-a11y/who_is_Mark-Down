@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -146,6 +146,28 @@ fn conflict() -> Failure {
     )
 }
 
+fn destination_matches(path: &Path, expected: Option<&[u8]>) -> io::Result<bool> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(expected.is_none()),
+        Err(error) => return Err(error),
+    };
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+    let mut buffer = [0; 32 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        let actual = &mut buffer[..chunk.len()];
+        match file.read_exact(actual) {
+            Ok(()) if actual == chunk => continue,
+            Ok(()) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 /// Prepare and sync a fresh sibling before touching the destination. Check its
 /// contents again at the last possible point. Windows's path replacement is
 /// atomic, but this check cannot act as a cross-process compare-and-swap.
@@ -191,7 +213,7 @@ pub(crate) fn replace(
     drop(output);
     let committed = written.and_then(|()| {
         mark("recheck");
-        if read_existing(target)?.as_deref() != expected {
+        if !destination_matches(target, expected).map_err(|error| Failure::at("recheck", error))? {
             return Err(conflict());
         }
         let mut flags = MOVEFILE_WRITE_THROUGH;

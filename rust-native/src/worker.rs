@@ -20,6 +20,7 @@ use crate::{
     WORK_READY,
     diagnostics::Log,
     document::{self, Failure, FileVersion, Loaded},
+    images::{self, Original, Picture, PreviewImage, SaveFormat},
     settings::{self, Settings},
 };
 
@@ -41,7 +42,9 @@ pub enum Response {
         crate::search::Action,
         Result<crate::search::Outcome, &'static str>,
     ),
-    GraphicReady(u64, Graphic, Option<crate::images::Pixels>, bool),
+    GraphicReady(u64, Graphic, Option<PreviewImage>, bool),
+    PictureLoaded(u64, Result<Arc<Picture>, Failure>),
+    PictureSaved(u64, Result<(), Failure>),
     WorkspaceRoot(u64, Result<crate::navigation::Listing, Failure>),
     WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
     Recent(bool, Result<Vec<PathBuf>, Failure>),
@@ -277,7 +280,7 @@ impl Worker {
                     .map_err(|phase| (*phase, None))
                     .and_then(|loader| {
                         loader
-                            .resolve(&item, false)
+                            .load_preview(&item)
                             .map_err(|error| (error.phase, error.error.raw_os_error()))
                     });
                 let kind = match item {
@@ -289,12 +292,51 @@ impl Worker {
                 if !completion.send(Response::GraphicReady(
                     epoch,
                     item,
-                    resolved.ok().map(|asset| asset.pixels),
+                    resolved.ok(),
                     index + 1 == count,
                 )) {
                     return;
                 }
             }
+        });
+    }
+
+    pub fn load_picture(
+        &self,
+        operation: u64,
+        graphic: Graphic,
+        root: Option<PathBuf>,
+        cached: Option<Arc<Original>>,
+    ) {
+        self.perform(move |log| {
+            let start = Instant::now();
+            let cache_hit = cached.is_some();
+            let result = (|| {
+                let scratch = tempfile::tempdir().map_err(|error| Failure::at("graphic_workspace", error))?;
+                let loader = images::Loader::new(root.as_deref(), scratch.path())?;
+                loader.load_picture(&graphic, cached, |phase| {
+                    log.event("picture_load_stage", json!({"operation": operation, "phase": phase, "cache_hit": cache_hit, "ms": start.elapsed().as_secs_f64() * 1000.0}));
+                }).map(Arc::new)
+            })();
+            log.event("picture_load_finished", json!({"operation": operation, "ok": result.is_ok(), "failure": result.as_ref().err().map(|error| (error.phase, error.error.raw_os_error())), "ms": start.elapsed().as_secs_f64() * 1000.0}));
+            Response::PictureLoaded(operation, result)
+        });
+    }
+
+    pub fn save_picture(
+        &self,
+        operation: u64,
+        picture: Arc<Picture>,
+        format: SaveFormat,
+        target: PathBuf,
+    ) {
+        self.perform(move |log| {
+            let start = Instant::now();
+            let result = images::save_picture(&picture, format, &target, |phase| {
+                log.event("picture_save_stage", json!({"operation": operation, "phase": phase, "ms": start.elapsed().as_secs_f64() * 1000.0}));
+            });
+            log.event("picture_save_finished", json!({"operation": operation, "ok": result.is_ok(), "failure": result.as_ref().err().map(|error| (error.phase, error.error.raw_os_error())), "ms": start.elapsed().as_secs_f64() * 1000.0}));
+            Response::PictureSaved(operation, result)
         });
     }
 

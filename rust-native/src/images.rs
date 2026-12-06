@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    collections::VecDeque,
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -21,6 +23,7 @@ use crate::{document::Failure, engines::Engines};
 
 const MAX_INPUT: usize = 16 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Pixels {
     pub width: u32,
     pub height: u32,
@@ -39,18 +42,174 @@ impl ResolvedGraphic {
         if let Some(svg) = self.svg {
             return Some(("svg", svg));
         }
-        let Pixels {
-            width,
-            height,
-            mut values,
-            ..
-        } = self.pixels;
-        for pixel in values.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
+        encode_png(self.pixels).map(|bytes| ("png", bytes))
+    }
+}
+
+fn encode_png(pixels: Pixels) -> Option<Vec<u8>> {
+    let Pixels {
+        width,
+        height,
+        mut values,
+        ..
+    } = pixels;
+    for pixel in values.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = tiny_skia::Pixmap::from_vec(values, tiny_skia::IntSize::from_wh(width, height)?)?;
+    image.encode_png().ok()
+}
+
+pub fn viewable(graphic: &Graphic) -> bool {
+    matches!(graphic, Graphic::Image(_) | Graphic::Mermaid(_))
+}
+
+pub struct Original {
+    bytes: Vec<u8>,
+    path: Option<PathBuf>,
+}
+
+impl Original {
+    fn memory(bytes: Vec<u8>) -> Self {
+        Self { bytes, path: None }
+    }
+}
+
+/// Compressed inputs are shared across preview and viewer. Keep one small,
+/// document-scoped cache, separate from the pixel cache and its GPU copies.
+#[derive(Default)]
+pub struct Originals(VecDeque<(Graphic, Arc<Original>)>);
+
+impl Originals {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn get(&self, key: &Graphic) -> Option<Arc<Original>> {
+        self.0
+            .iter()
+            .find(|(graphic, _)| graphic == key)
+            .map(|(_, data)| data.clone())
+    }
+
+    pub fn insert(&mut self, key: Graphic, data: Arc<Original>) {
+        const LIMIT: usize = 24 * 1024 * 1024;
+        self.0.retain(|(existing, _)| *existing != key);
+        self.0.push_back((key, data));
+        while self.0.len() > 8
+            || self
+                .0
+                .iter()
+                .map(|(_, data)| data.bytes.len())
+                .sum::<usize>()
+                > LIMIT
+        {
+            self.0.pop_front();
         }
-        let image =
-            tiny_skia::Pixmap::from_vec(values, tiny_skia::IntSize::from_wh(width, height)?)?;
-        Some(("png", image.encode_png().ok()?))
+    }
+}
+
+pub struct Picture {
+    pub pixels: Pixels,
+    original: Arc<Original>,
+    pub extension: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+pub enum SaveFormat {
+    Original,
+    Png,
+}
+
+pub fn save_picture(
+    picture: &Picture,
+    format: SaveFormat,
+    target: &Path,
+    stage: impl Fn(&'static str),
+) -> Result<(), Failure> {
+    let expected = match format {
+        SaveFormat::Original => picture.extension,
+        SaveFormat::Png => Some("png"),
+    };
+    let extension = target.extension().and_then(|value| value.to_str());
+    let correct_extension = expected.zip(extension).is_some_and(|(expected, actual)| {
+        actual.eq_ignore_ascii_case(expected)
+            || expected == "jpg" && actual.eq_ignore_ascii_case("jpeg")
+            || expected == "tif" && actual.eq_ignore_ascii_case("tiff")
+    });
+    if !correct_extension
+        || picture
+            .original
+            .path
+            .as_ref()
+            .is_some_and(|source| target.canonicalize().is_ok_and(|path| path == *source))
+    {
+        return Err(Failure::at(
+            "picture_target",
+            io::ErrorKind::InvalidInput.into(),
+        ));
+    }
+    stage("snapshot");
+    let existing = match bounded_file_with_limit(target, 160 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(Failure::at("picture_snapshot", error)),
+    };
+    stage("encode");
+    let bytes = match format {
+        SaveFormat::Original => Cow::Borrowed(picture.original.bytes.as_slice()),
+        SaveFormat::Png => Cow::Owned(
+            encode_png(picture.pixels.clone())
+                .ok_or_else(|| Failure::at("picture_encode", io::ErrorKind::InvalidData.into()))?,
+        ),
+    };
+    crate::document::replace(target, &bytes, existing.as_deref(), stage)
+}
+
+pub struct PreviewImage {
+    pub pixels: Pixels,
+    pub original: Option<Arc<Original>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Decode {
+    Preview,
+    Export,
+    Viewer,
+}
+
+fn decode_error() -> Failure {
+    Failure::at("graphic_decode", io::ErrorKind::InvalidData.into())
+}
+
+impl Loader<'_> {
+    pub fn load_preview(&self, graphic: &Graphic) -> Result<PreviewImage, Failure> {
+        let source = self.read(graphic)?;
+        let (image, _) = self.decode(graphic, &source, Decode::Preview)?;
+        Ok(PreviewImage {
+            pixels: image.pixels,
+            original: viewable(graphic).then(|| Arc::new(source)),
+        })
+    }
+
+    pub fn load_picture(
+        &self,
+        graphic: &Graphic,
+        cached: Option<Arc<Original>>,
+        stage: impl Fn(&'static str),
+    ) -> Result<Picture, Failure> {
+        stage("read");
+        let original = match cached {
+            Some(data) => data,
+            None => Arc::new(self.read(graphic)?),
+        };
+        stage("decode");
+        let (image, extension) = self.decode(graphic, &original, Decode::Viewer)?;
+        Ok(Picture {
+            pixels: image.pixels,
+            original,
+            extension,
+        })
     }
 }
 
@@ -82,29 +241,43 @@ impl<'a> Loader<'a> {
         })
     }
 
-    pub fn resolve(
-        &self,
-        graphic: &Graphic,
-        include_svg: bool,
-    ) -> Result<ResolvedGraphic, Failure> {
-        let bytes = match graphic {
+    pub fn resolve_for_export(&self, graphic: &Graphic) -> Result<ResolvedGraphic, Failure> {
+        self.decode(graphic, &self.read(graphic)?, Decode::Export)
+            .map(|(image, _)| image)
+    }
+
+    fn read(&self, graphic: &Graphic) -> Result<Original, Failure> {
+        match graphic {
             Graphic::Image(destination) => read_image(self.root, destination),
             Graphic::Math { source, display } => {
                 bounded_file(&self.engines.math(self.scratch, source, *display)?)
+                    .map(Original::memory)
             }
-            Graphic::Mermaid(source) => bounded_file(&self.engines.mermaid(self.scratch, source)?),
+            Graphic::Mermaid(source) => {
+                bounded_file(&self.engines.mermaid(self.scratch, source)?).map(Original::memory)
+            }
         }
-        .map_err(|error| Failure::at("graphic_read", error))?;
-        let xml = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        .map_err(|error| Failure::at("graphic_read", error))
+    }
+
+    fn decode(
+        &self,
+        graphic: &Graphic,
+        source: &Original,
+        mode: Decode,
+    ) -> Result<(ResolvedGraphic, Option<&'static str>), Failure> {
+        let bytes = source.bytes.as_slice();
+        let xml = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         let result = if xml.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'<') {
-            svg(xml, include_svg, !matches!(graphic, Graphic::Math { .. }))
+            svg(xml, mode, !matches!(graphic, Graphic::Math { .. }))
+                .map(|image| (image, Some("svg")))
         } else {
             self.factory
                 .as_ref()
-                .and_then(|factory| decode_raster(factory, &bytes))
-                .map(|pixels| ResolvedGraphic { pixels, svg: None })
+                .and_then(|factory| decode_raster(factory, bytes, mode))
+                .map(|(pixels, extension)| (ResolvedGraphic { pixels, svg: None }, extension))
         };
-        result.ok_or_else(|| Failure::at("graphic_decode", io::ErrorKind::InvalidData.into()))
+        result.ok_or_else(decode_error)
     }
 }
 
@@ -119,7 +292,7 @@ impl Drop for Loader<'_> {
     }
 }
 
-fn read_image(root: Option<&Path>, destination: &str) -> io::Result<Vec<u8>> {
+fn read_image(root: Option<&Path>, destination: &str) -> io::Result<Original> {
     if let Some(data) = destination.strip_prefix("data:") {
         let (meta, body) = data.split_once(',').ok_or(io::ErrorKind::InvalidData)?;
         if !meta.starts_with("image/") || body.len() > MAX_INPUT * 4 {
@@ -134,13 +307,13 @@ fn read_image(root: Option<&Path>, destination: &str) -> io::Result<Vec<u8>> {
             bytes
         };
         return if bytes.len() <= MAX_INPUT {
-            Ok(bytes)
+            Ok(Original::memory(bytes))
         } else {
             Err(io::ErrorKind::FileTooLarge.into())
         };
     }
     if let Ok(url) = Url::parse(destination) {
-        return crate::remote_image::get(&url, MAX_INPUT);
+        return crate::remote_image::get(&url, MAX_INPUT).map(Original::memory);
     }
     let root = root.ok_or(io::ErrorKind::NotFound)?;
     let local = resolve_relative(root, destination).ok_or(io::ErrorKind::InvalidInput)?;
@@ -149,7 +322,10 @@ fn read_image(root: Option<&Path>, destination: &str) -> io::Result<Vec<u8>> {
     if !local.starts_with(root) || !local.is_file() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    bounded_file(&local)
+    Ok(Original {
+        bytes: bounded_file(&local)?,
+        path: Some(local),
+    })
 }
 
 pub fn resolve_relative(root: &Path, destination: &str) -> Option<PathBuf> {
@@ -158,20 +334,24 @@ pub fn resolve_relative(root: &Path, destination: &str) -> Option<PathBuf> {
 }
 
 fn bounded_file(path: &Path) -> io::Result<Vec<u8>> {
+    bounded_file_with_limit(path, MAX_INPUT)
+}
+
+fn bounded_file_with_limit(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let input = File::open(path)?;
-    if input.metadata()?.len() > MAX_INPUT as u64 {
+    if input.metadata()?.len() > limit as u64 {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     let mut bytes = Vec::new();
-    input.take(MAX_INPUT as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_INPUT {
+    input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         Err(io::ErrorKind::FileTooLarge.into())
     } else {
         Ok(bytes)
     }
 }
 
-fn svg(bytes: &[u8], include_svg: bool, resolve_system_fonts: bool) -> Option<ResolvedGraphic> {
+fn svg(bytes: &[u8], mode: Decode, resolve_system_fonts: bool) -> Option<ResolvedGraphic> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     let fonts = if resolve_system_fonts {
         FONTS
@@ -198,7 +378,12 @@ fn svg(bytes: &[u8], include_svg: bool, resolve_system_fonts: bool) -> Option<Re
     let size = tree.size();
     let width = size.width();
     let height = size.height();
-    let scale = (1600.0 / width.max(height)).min(2.0);
+    let dimension = if mode == Decode::Viewer {
+        4096.0
+    } else {
+        1600.0
+    };
+    let scale = (dimension / width.max(height)).min(2.0);
     let mut pixmap = tiny_skia::Pixmap::new(
         (width * scale).ceil().max(1.0) as u32,
         (height * scale).ceil().max(1.0) as u32,
@@ -221,17 +406,38 @@ fn svg(bytes: &[u8], include_svg: bool, resolve_system_fonts: bool) -> Option<Re
             natural_width: width,
             natural_height: height,
         },
-        svg: include_svg.then(|| tree.to_string(&usvg::WriteOptions::default()).into_bytes()),
+        svg: (mode == Decode::Export)
+            .then(|| tree.to_string(&usvg::WriteOptions::default()).into_bytes()),
     })
 }
 
-fn decode_raster(factory: &IWICImagingFactory, bytes: &[u8]) -> Option<Pixels> {
+fn decode_raster(
+    factory: &IWICImagingFactory,
+    bytes: &[u8],
+    mode: Decode,
+) -> Option<(Pixels, Option<&'static str>)> {
     unsafe {
         let stream = factory.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
         let decoder = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
+        let extension = if mode == Decode::Viewer {
+            let container = decoder.GetContainerFormat().ok()?;
+            [
+                (GUID_ContainerFormatPng, "png"),
+                (GUID_ContainerFormatJpeg, "jpg"),
+                (GUID_ContainerFormatGif, "gif"),
+                (GUID_ContainerFormatBmp, "bmp"),
+                (GUID_ContainerFormatTiff, "tif"),
+                (GUID_ContainerFormatIco, "ico"),
+                (GUID_ContainerFormatWebp, "webp"),
+            ]
+            .into_iter()
+            .find_map(|(format, extension)| (format == container).then_some(extension))
+        } else {
+            None
+        };
         let frame = decoder.GetFrame(0).ok()?;
         let mut width = 0;
         let mut height = 0;
@@ -241,17 +447,29 @@ fn decode_raster(factory: &IWICImagingFactory, bytes: &[u8]) -> Option<Pixels> {
         if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
             return None;
         }
-        let ratio = (1280.0 / f64::from(width.max(height))).min(1.0);
-        let width = (f64::from(width) * ratio).max(1.0) as u32;
-        let height = (f64::from(height) * ratio).max(1.0) as u32;
-        let scaler = factory.CreateBitmapScaler().ok()?;
-        scaler
-            .Initialize(&frame, width, height, WICBitmapInterpolationModeFant)
-            .ok()?;
+        let ratio = if mode == Decode::Viewer {
+            if width.max(height) > 8192 || u64::from(width) * u64::from(height) > 32 * 1024 * 1024 {
+                return None;
+            }
+            1.0
+        } else {
+            (1280.0 / f64::from(width.max(height))).min(1.0)
+        };
+        let (source, width, height): (IWICBitmapSource, _, _) = if ratio < 1.0 {
+            let width = (f64::from(width) * ratio).max(1.0) as u32;
+            let height = (f64::from(height) * ratio).max(1.0) as u32;
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, width, height, WICBitmapInterpolationModeFant)
+                .ok()?;
+            (scaler.into(), width, height)
+        } else {
+            (frame.into(), width, height)
+        };
         let converter = factory.CreateFormatConverter().ok()?;
         converter
             .Initialize(
-                &scaler,
+                &source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -263,13 +481,16 @@ fn decode_raster(factory: &IWICImagingFactory, bytes: &[u8]) -> Option<Pixels> {
         converter
             .CopyPixels(std::ptr::null(), width * 4, &mut values)
             .ok()?;
-        Some(Pixels {
-            width,
-            height,
-            values,
-            natural_width: width as f32,
-            natural_height: height as f32,
-        })
+        Some((
+            Pixels {
+                width,
+                height,
+                values,
+                natural_width: width as f32,
+                natural_height: height as f32,
+            },
+            extension,
+        ))
     }
 }
 
@@ -286,4 +507,43 @@ fn decode_uri(value: &str) -> Option<Vec<u8>> {
         }
     }
     Some(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_save_protects_source_and_changed_destination() {
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("source.png");
+        let target = work.path().join("copy.png");
+        let png = encode_png(Pixels {
+            width: 1,
+            height: 1,
+            values: vec![0, 0, 255, 255],
+            natural_width: 1.0,
+            natural_height: 1.0,
+        })
+        .unwrap();
+        std::fs::write(&source, &png).unwrap();
+        let loader = Loader::new(Some(work.path()), work.path()).unwrap();
+        let picture = loader
+            .load_picture(&Graphic::Image("source.png".into()), None, |_| {})
+            .unwrap();
+        let denied = save_picture(&picture, SaveFormat::Png, &source, |_| {}).unwrap_err();
+        assert_eq!(denied.phase, "picture_target");
+
+        std::fs::write(&target, b"original destination").unwrap();
+        let conflict = save_picture(&picture, SaveFormat::Original, &target, |phase| {
+            if phase == "write" {
+                std::fs::write(&target, b"updated destination").unwrap();
+            }
+        })
+        .unwrap_err();
+        assert!(conflict.conflict());
+        assert_eq!(std::fs::read(&source).unwrap(), png);
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated destination");
+        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 2);
+    }
 }

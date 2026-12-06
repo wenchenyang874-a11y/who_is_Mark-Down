@@ -19,6 +19,7 @@ mod remote_image;
 mod search;
 mod settings;
 mod sidebar;
+mod viewer;
 mod worker;
 
 use app::{APP, App, Intent};
@@ -437,6 +438,9 @@ fn make_menu() -> Result<HMENU> {
 }
 
 fn shortcut(host: HWND, message: &MSG) -> bool {
+    if viewer::shortcut(message) {
+        return true;
+    }
     if message.message != WM_KEYDOWN
         || message.hwnd != host && !unsafe { IsChild(host, message.hwnd).as_bool() }
     {
@@ -1083,6 +1087,21 @@ unsafe extern "system" fn preview_proc(
                 app::preview_move_selection(x, y);
             }
             WM_CAPTURECHANGED => app::clear_preview_capture(),
+            WM_CONTEXTMENU if lparam.0 != -1 => {
+                let screen = POINT {
+                    x: i32::from(lparam.0 as i16),
+                    y: i32::from((lparam.0 >> 16) as i16),
+                };
+                let mut point = screen;
+                if ScreenToClient(window, &mut point).as_bool() {
+                    let dpi = GetDpiForWindow(window).max(96) as f32;
+                    app::preview_picture_menu(
+                        point.x as f32 * 96.0 / dpi,
+                        point.y as f32 * 96.0 / dpi,
+                        screen,
+                    );
+                }
+            }
             WM_KEYDOWN if wparam.0 == 0x09 => app::preview_traverse(GetKeyState(0x10) < 0),
             WM_KEYDOWN if matches!(wparam.0, 0x0d | 0x20) => app::preview_activate(),
             WM_KEYDOWN if wparam.0 == 0x43 && GetKeyState(0x11) < 0 => {

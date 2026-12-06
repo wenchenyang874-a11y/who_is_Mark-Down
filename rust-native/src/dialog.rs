@@ -10,16 +10,27 @@ pub enum FileKind {
     Markdown,
     Log,
     Pdf,
+    Picture(&'static str),
 }
 
 pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, u32> {
     let mut buffer = vec![0_u16; 32_768];
+    let (picture_filter, picture_extension) = match kind {
+        FileKind::Picture(ext) => (
+            format!("{} 图片 (*.{ext})\0*.{ext}\0\0", ext.to_ascii_uppercase())
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+            ext.encode_utf16().chain([0]).collect::<Vec<_>>(),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    };
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: match kind {
             FileKind::Log => w!("诊断日志 (*.jsonl)\0*.jsonl\0\0"),
             FileKind::Pdf => w!("PDF 文件 (*.pdf)\0*.pdf\0\0"),
+            FileKind::Picture(_) => PCWSTR(picture_filter.as_ptr()),
             FileKind::Markdown => {
                 w!("Markdown 文件 (*.md;*.markdown)\0*.md;*.markdown\0所有文件 (*.*)\0*.*\0\0")
             }
@@ -30,10 +41,12 @@ pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, 
             FileKind::Markdown => w!("md"),
             FileKind::Log => w!("jsonl"),
             FileKind::Pdf => w!("pdf"),
+            FileKind::Picture(_) => PCWSTR(picture_extension.as_ptr()),
         },
         lpstrTitle: match kind {
             FileKind::Log => w!("导出本次诊断日志"),
             FileKind::Pdf => w!("导出为 PDF"),
+            FileKind::Picture(_) => w!("另存图片"),
             FileKind::Markdown => PCWSTR::null(),
         },
         Flags: OFN_NOCHANGEDIR

@@ -12,7 +12,7 @@ use serde_json::json;
 use wimd_markdown::{BlockContent, Graphic, Layout};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, POINT},
         Graphics::Gdi::InvalidateRect,
         UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
     },
@@ -24,13 +24,13 @@ use crate::{
     diagnostics::Diagnostics,
     dialog,
     document::{Failure, FileVersion},
-    editing, editor, find_bar, layout,
+    editing, editor, find_bar, images, layout,
     preview::{Frame, Interaction, Preview},
     preview_actions,
     preview_selection::{self, Position, Selection},
     search,
     settings::{Mode, Settings, SidebarMode},
-    sidebar, wide,
+    sidebar, viewer, wide,
     worker::{Response, Worker},
 };
 
@@ -65,6 +65,7 @@ pub struct App {
     pub editor_line: usize,
     pub wheel_remainder: i32,
     pub images: HashMap<Graphic, Option<crate::images::Pixels>>,
+    originals: images::Originals,
     pub image_revision: u64,
     pub code_offsets: HashMap<usize, f32>,
     pub preview_selection: Option<Selection>,
@@ -152,6 +153,7 @@ impl App {
             editor_line: 0,
             wheel_remainder: 0,
             images: HashMap::new(),
+            originals: images::Originals::default(),
             image_revision: 0,
             code_offsets: HashMap::new(),
             preview_selection: None,
@@ -609,6 +611,7 @@ fn apply_text(
         app.image_epoch += 1;
         app.image_revision += 1;
         app.images.clear();
+        app.originals.clear();
         if let Some(renderer) = app.renderer.as_mut() {
             renderer.drop_images();
         }
@@ -865,7 +868,13 @@ pub fn receive_work() {
                     if matches!(graphic, Graphic::Image(_)) {
                         app.diagnostics.log.event("local_images_completed", json!({"decoded": usize::from(image.is_some()), "failed": usize::from(image.is_none())}));
                     }
-                    app.images.insert(graphic, image);
+                    let pixels = image.map(|asset| {
+                        if let Some(original) = asset.original {
+                            app.originals.insert(graphic.clone(), original);
+                        }
+                        asset.pixels
+                    });
+                    app.images.insert(graphic, pixels);
                     app.image_revision += 1;
                     app.show_preview
                 });
@@ -875,6 +884,11 @@ pub fn receive_work() {
                 if finished {
                     queue_images();
                 }
+            }
+            Response::PictureLoaded(operation, result) => viewer::loaded(operation, result),
+            Response::PictureSaved(operation, result) => {
+                viewer::saved(operation, result);
+                close_when_idle();
             }
             Response::WorkspaceRoot(epoch, listing) => sidebar::finish_root(epoch, listing),
             Response::WorkspaceNode(item, epoch, listing) => {
@@ -971,6 +985,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
             app.image_epoch += 1;
             app.image_revision += 1;
             app.images.clear();
+            app.originals.clear();
             if let Some(renderer) = app.renderer.as_mut() {
                 renderer.drop_images();
             }
@@ -1022,7 +1037,10 @@ fn close() {
                 app.settings_pending = true;
             }
         }
-        let pending = app.settings_pending || app.recent_writes > 0 || app.pdf_export.is_some();
+        let pending = app.settings_pending
+            || app.recent_writes > 0
+            || app.pdf_export.is_some()
+            || viewer::saving();
         if pending {
             unsafe {
                 SetTimer(Some(host), CLOSE_TIMER, 2000, None);
@@ -1044,6 +1062,7 @@ fn close_when_idle() {
                 && !app.settings_pending
                 && app.recent_writes == 0
                 && app.pdf_export.is_none()
+                && !viewer::saving()
         })
     });
     if closing {
@@ -1052,6 +1071,9 @@ fn close_when_idle() {
 }
 
 pub fn finish_close() {
+    if viewer::saving() {
+        return;
+    }
     if let Some(host) = App::host() {
         APP.with_borrow(|slot| {
             if let Some(app) = slot.as_ref() {
@@ -1307,6 +1329,121 @@ pub fn preview_click(x: f32, y: f32) {
     apply_preview_action(preview_target(x, y));
 }
 
+pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
+    let hit = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        (app.parsed_revision == Some(app.revision)).then_some(())?;
+        Some((
+            app.window.host,
+            app.revision,
+            app.preview_frame.picture_at(x, y)?.clone(),
+        ))
+    });
+    let Some((owner, revision, hit)) = hit else {
+        return;
+    };
+    let command = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("查看图片"));
+        if hit.link.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开链接"));
+        }
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            screen.x,
+            screen.y,
+            None,
+            owner,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        command.0
+    };
+    if !APP.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|app| !app.closing && app.revision == revision)
+    }) {
+        return;
+    }
+    match command {
+        1 => open_picture(hit.graphic),
+        2 => {
+            if let Some(link) = hit.link {
+                follow_preview_link(&link);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn open_picture(graphic: Graphic) {
+    let request = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.closing {
+            return None;
+        }
+        let root = app
+            .saved
+            .as_ref()
+            .and_then(|file| file.path.parent())
+            .map(PathBuf::from);
+        let original = app.originals.get(&graphic);
+        let operation = app.operation();
+        Some((
+            app.window.host,
+            viewer::Request {
+                operation,
+                graphic,
+                root,
+                original,
+            },
+        ))
+    });
+    if let Some((owner, request)) = request
+        && let Err(error) = viewer::show(owner, request)
+    {
+        picture_log("picture_window_failed", json!({"hresult": error.code().0}));
+        status("无法打开图片查看器。");
+    }
+}
+
+pub fn start_picture_load(request: viewer::Request) -> bool {
+    APP.with_borrow(|slot| {
+        let Some(app) = slot.as_ref().filter(|app| !app.closing) else {
+            return false;
+        };
+        app.worker.load_picture(
+            request.operation,
+            request.graphic,
+            request.root,
+            request.original,
+        );
+        true
+    })
+}
+
+pub fn start_picture_save(
+    picture: Arc<images::Picture>,
+    format: images::SaveFormat,
+    target: PathBuf,
+) -> Option<u64> {
+    APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut().filter(|app| !app.closing)?;
+        let operation = app.operation();
+        app.worker.save_picture(operation, picture, format, target);
+        Some(operation)
+    })
+}
+
+pub fn picture_log(event: &'static str, data: serde_json::Value) {
+    APP.with_borrow(|slot| {
+        if let Some(app) = slot.as_ref() {
+            app.diagnostics.log.event(event, data);
+        }
+    });
+}
+
 fn apply_preview_action(action: Option<Interaction>) {
     match action {
         Some(Interaction::Task { marker, checked }) => {
@@ -1337,6 +1474,7 @@ fn apply_preview_action(action: Option<Interaction>) {
             queue_images();
         }
         Some(Interaction::Link(destination)) => follow_preview_link(&destination),
+        Some(Interaction::Picture(graphic)) => open_picture(graphic),
         Some(Interaction::Details(row)) => {
             APP.with_borrow_mut(|slot| {
                 let Some(app) = slot.as_mut() else { return };
@@ -1377,10 +1515,13 @@ pub fn preview_begin_selection(x: f32, y: f32) -> bool {
         }
         app.preview_keyboard = None;
         app.preview_selection = None;
-        app.preview_drag = app
-            .preview_frame
-            .text_position(x, y)
-            .map(|position| (position, x, y));
+        app.preview_drag = if app.preview_frame.picture_at(x, y).is_some() {
+            None
+        } else {
+            app.preview_frame
+                .text_position(x, y)
+                .map(|position| (position, x, y))
+        };
         app.preview_drag.is_some()
     });
     invalidate_preview();

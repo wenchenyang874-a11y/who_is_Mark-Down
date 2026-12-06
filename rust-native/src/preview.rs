@@ -77,6 +77,7 @@ pub enum Interaction {
     Task { marker: Range<usize>, checked: bool },
     Fold(String),
     Link(String),
+    Picture(Graphic),
     CopyCode(usize),
     Details(usize),
     CodeOffset(usize, f32),
@@ -93,6 +94,13 @@ struct TextHit {
     text: Rc<MeasuredText>,
 }
 
+#[derive(Clone)]
+pub struct PictureHit {
+    bounds: D2D_RECT_F,
+    pub graphic: Graphic,
+    pub link: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Frame {
     pub count: usize,
@@ -101,17 +109,31 @@ pub struct Frame {
     pub graphics_drawn: usize,
     hits: Vec<Hit>,
     text_hits: Vec<TextHit>,
+    pictures: Vec<PictureHit>,
     selection: Option<Selection>,
     keyboard: Vec<Hit>,
 }
 
 impl Frame {
+    pub fn picture_at(&self, x: f32, y: f32) -> Option<&PictureHit> {
+        self.pictures.iter().find(|hit| {
+            let b = hit.bounds;
+            x >= b.left && x < b.right && y >= b.top && y < b.bottom
+        })
+    }
+
     pub fn interaction_at(&self, x: f32, y: f32) -> Option<Interaction> {
         let inside = |bounds: &D2D_RECT_F| {
             x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
         };
         if let Some(hit) = self.hits.iter().find(|hit| inside(&hit.bounds)) {
             return Some(hit.target.clone());
+        }
+        if let Some(hit) = self.picture_at(x, y) {
+            return Some(match &hit.link {
+                Some(link) => Interaction::Link(link.clone()),
+                None => Interaction::Picture(hit.graphic.clone()),
+            });
         }
         self.text_hits.iter().find_map(|hit| {
             if !inside(&hit.bounds) {
@@ -196,6 +218,15 @@ impl Frame {
                     target: hit.target.clone(),
                 }),
         );
+        self.keyboard.extend(
+            self.pictures
+                .iter()
+                .filter(|hit| hit.link.is_none() && hit.bounds.top < viewport_height)
+                .map(|hit| Hit {
+                    bounds: hit.bounds,
+                    target: Interaction::Picture(hit.graphic.clone()),
+                }),
+        );
         for hit in &self.text_hits {
             for (range, destination) in &hit.text.links {
                 let (mut x, mut y) = (0.0, 0.0);
@@ -242,7 +273,13 @@ struct MeasuredText {
     width: f32,
     links: Vec<(Range<u32>, String)>,
     code_backgrounds: Vec<D2D_RECT_F>,
-    graphics: Vec<(D2D_RECT_F, ID2D1Bitmap)>,
+    graphics: Vec<InlineGraphic>,
+}
+
+struct InlineGraphic {
+    bounds: D2D_RECT_F,
+    bitmap: ID2D1Bitmap,
+    picture: Option<(Graphic, Option<String>)>,
 }
 
 /// DirectWrite reserves the inline space. Direct2D draws the bitmap with the
@@ -580,9 +617,16 @@ impl Preview {
             };
             if let BlockContent::Graphic { graphic, .. } = &block.content
                 && let Some(Some(pixels)) = scene.images.get(graphic)
-                && let Ok(image_height) = surface.image(graphic, pixels, x, y, width)
+                && let Ok(bounds) = surface.image(graphic, pixels, x, y, width)
             {
-                flow.advance(image_height, false);
+                if crate::images::viewable(graphic) {
+                    frame.pictures.push(PictureHit {
+                        bounds,
+                        graphic: graphic.clone(),
+                        link: None,
+                    });
+                }
+                flow.advance(bounds.bottom - bounds.top, false);
                 frame.count += 1;
                 frame.graphics_drawn += 1;
                 continue;
@@ -1051,6 +1095,13 @@ impl Preview {
                     width,
                     height,
                     surface.bitmap(&item.graphic, pixels)?,
+                    crate::images::viewable(&item.graphic).then(|| {
+                        let link = links
+                            .iter()
+                            .find(|(link, _)| link.contains(&range.startPosition))
+                            .map(|(_, destination)| destination.clone());
+                        (item.graphic.clone(), link)
+                    }),
                 ));
             }
         }
@@ -1061,22 +1112,23 @@ impl Preview {
         let code_backgrounds = inline_code_bounds(&layout, &code_ranges, spec.width)?;
         bytes += code_backgrounds.len() * size_of::<D2D_RECT_F>();
         let mut graphics = Vec::with_capacity(placements.len());
-        for (position, width, height, bitmap) in placements {
+        for (position, width, height, bitmap, picture) in placements {
             let (mut x, mut y) = (0.0, 0.0);
             let mut metric = DWRITE_HIT_TEST_METRICS::default();
             unsafe {
                 layout.HitTestTextPosition(position, false, &mut x, &mut y, &mut metric)?;
             }
             let top = metric.top + (metric.height - height).max(0.0) / 2.0;
-            graphics.push((
-                D2D_RECT_F {
+            graphics.push(InlineGraphic {
+                bounds: D2D_RECT_F {
                     left: metric.left,
                     top,
                     right: metric.left + width,
                     bottom: top + height,
                 },
                 bitmap,
-            ));
+                picture,
+            });
         }
         let measured = Rc::new(MeasuredText {
             layout,
@@ -1208,7 +1260,8 @@ impl Surface {
                 &self.ink,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
-            for (bounds, bitmap) in &text.graphics {
+            for graphic in &text.graphics {
+                let bounds = graphic.bounds;
                 let bounds = D2D_RECT_F {
                     left: x + bounds.left,
                     top: y + bounds.top,
@@ -1216,12 +1269,19 @@ impl Surface {
                     bottom: y + bounds.bottom,
                 };
                 self.target.DrawBitmap(
-                    bitmap,
+                    &graphic.bitmap,
                     Some(&bounds),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
+                if let Some((graphic, link)) = &graphic.picture {
+                    frame.pictures.push(PictureHit {
+                        bounds,
+                        graphic: graphic.clone(),
+                        link: link.clone(),
+                    });
+                }
                 frame.graphics_drawn += 1;
             }
         }
@@ -1254,32 +1314,19 @@ impl Surface {
     fn bitmap(&self, key: &Graphic, pixels: &Pixels) -> Result<ID2D1Bitmap> {
         let mut bitmaps = self.bitmaps.borrow_mut();
         if !bitmaps.contains_key(key) {
-            let size = D2D_SIZE_U {
-                width: pixels.width,
-                height: pixels.height,
-            };
-            let properties = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let bitmap = unsafe {
-                self.target.CreateBitmap(
-                    size,
-                    Some(pixels.values.as_ptr().cast()),
-                    pixels.width * 4,
-                    &properties,
-                )?
-            };
-            bitmaps.insert(key.to_owned(), bitmap);
+            bitmaps.insert(key.to_owned(), create_bitmap(&self.target, pixels)?);
         }
         Ok(bitmaps[key].clone())
     }
 
-    fn image(&self, key: &Graphic, pixels: &Pixels, x: f32, y: f32, width: f32) -> Result<f32> {
+    fn image(
+        &self,
+        key: &Graphic,
+        pixels: &Pixels,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> Result<D2D_RECT_F> {
         let bitmap = self.bitmap(key, pixels)?;
         let width = width.min(pixels.natural_width);
         let height = width * pixels.natural_height / pixels.natural_width;
@@ -1298,6 +1345,29 @@ impl Surface {
                 None,
             );
         }
-        Ok(height)
+        Ok(bounds)
+    }
+}
+
+pub(crate) fn create_bitmap(target: &ID2D1RenderTarget, pixels: &Pixels) -> Result<ID2D1Bitmap> {
+    let size = D2D_SIZE_U {
+        width: pixels.width,
+        height: pixels.height,
+    };
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe {
+        target.CreateBitmap(
+            size,
+            Some(pixels.values.as_ptr().cast()),
+            pixels.width * 4,
+            &properties,
+        )
     }
 }
