@@ -51,7 +51,7 @@ def main():
         saved_revision = event(log, "save_requested")["details"]["revision"]
         wait_until(lambda: event(log, "preview_first_draw", lambda row: row["details"]["revision"] >= saved_revision), child)
         assert capture(host, out / "before-fold.png")
-        click(preview, 12, 60)
+        click(preview, 12, 70)
         wait_until(lambda: event(log, "preview_heading_fold", lambda row: row["details"]["collapsed"]), child)
         assert capture(host, out / "folded.png")
         assert not message(editor, 2159)

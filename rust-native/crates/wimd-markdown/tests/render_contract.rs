@@ -77,6 +77,13 @@ fn flow_uses_measured_heights_and_stops_below_the_viewport() {
     assert_eq!(ViewportFlow::column_width(432.0, 3), 144.0);
     flow.advance(34.0, true);
     assert_eq!(flow.position(0), None);
+
+    let mut wide = ViewportFlow::new(1200.0, 200.0).with_width_limit(740.0);
+    assert_eq!(wide.position(0), Some((230.0, 22.0, 740.0)));
+    wide.advance_with_gap(30.0, 20.0);
+    assert_eq!(wide.position(1), Some((244.0, 72.0, 726.0)));
+    let narrow = ViewportFlow::new(200.0, 200.0).with_width_limit(740.0);
+    assert_eq!(narrow.position(8), Some((80.0, 22.0, 96.0)));
 }
 
 #[test]

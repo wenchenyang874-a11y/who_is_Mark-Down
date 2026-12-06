@@ -302,6 +302,7 @@ pub struct ViewportFlow {
     width: f32,
     height: f32,
     top: f32,
+    margin: f32,
 }
 
 impl ViewportFlow {
@@ -310,19 +311,31 @@ impl ViewportFlow {
             width,
             height,
             top: 22.0,
+            margin: 24.0,
         }
+    }
+
+    pub fn with_width_limit(mut self, content_width: f32) -> Self {
+        self.margin = self.margin.max((self.width - content_width) / 2.0);
+        self
     }
 
     pub fn position(&self, indent: u16) -> Option<(f32, f32, f32)> {
         if self.top >= self.height {
             return None;
         }
-        let left = 24.0 + f32::from(indent.min(8)) * 14.0;
-        Some((left, self.top, (self.width - left - 24.0).max(1.0)))
+        let indent =
+            (f32::from(indent.min(8)) * 14.0).min((self.width - 2.0 * self.margin - 96.0).max(0.0));
+        let left = self.margin + indent;
+        Some((left, self.top, (self.width - left - self.margin).max(1.0)))
     }
 
     pub fn advance(&mut self, measured: f32, continuous_row: bool) {
-        self.top += measured.max(1.0) + if continuous_row { 0.0 } else { 12.0 };
+        self.advance_with_gap(measured, if continuous_row { 0.0 } else { 12.0 });
+    }
+
+    pub fn advance_with_gap(&mut self, measured: f32, gap: f32) {
+        self.top += measured.max(1.0) + gap;
     }
 
     pub fn column_width(available: f32, columns: usize) -> f32 {

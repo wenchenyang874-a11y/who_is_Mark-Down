@@ -112,7 +112,11 @@ def input_and_links(exe, output):
         message(preview, 0x0202, 0, coords(110, 94))
         repaint(preview)
         assert capture(host, output / "多段选区与代码滚动.png")
-        message(preview, 0x0202, 0, coords(70, 138))
+        pane = w.RECT()
+        assert USER32.GetClientRect(preview, ct.byref(pane))
+        width = pane.right / scale
+        margin = max(24.0, (width - 740.0) / 2.0)
+        message(preview, 0x0202, 0, coords(width - margin - 75, 155))
         wait_until(lambda: event(log, "preview_code_scroll"), child)
         command(host, 128)
         reader = wait_until(lambda: matching_window(child.pid, "WimdAccessiblePreview"), child)

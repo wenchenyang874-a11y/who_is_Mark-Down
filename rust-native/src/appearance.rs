@@ -418,6 +418,18 @@ impl Color {
         D2D1_COLOR_F { r, g, b, a: alpha }
     }
 
+    fn luminance(self) -> f32 {
+        let [r, g, b] = self.0.map(|component| {
+            let value = f32::from(component) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
     fn system(index: SYS_COLOR_INDEX) -> Self {
         let rgb = unsafe { GetSysColor(index) }.to_le_bytes();
         Self([rgb[0], rgb[1], rgb[2]])
@@ -510,13 +522,23 @@ fn palette(name: &'static str, dark: bool, colors: [u32; 7]) -> Palette {
 
 impl Palette {
     pub fn syntax(self, rgb: [u8; 3]) -> Color {
-        if self.high_contrast {
+        if self.high_contrast || rgb == [0, 0, 0] {
             return self.ink;
         }
-        if self.dark {
-            return Color(rgb.map(|channel| 132 + (u16::from(channel) * 123 / 255) as u8));
+        let base = if self.dark {
+            Color(rgb).mix(Color::hex(0xffffff), 52)
+        } else {
+            Color(rgb)
+        };
+        let background = self.code.luminance() + 0.05;
+        for amount in [0, 12, 24, 36, 48, 64, 80, 100] {
+            let color = base.mix(self.ink, amount);
+            let foreground = color.luminance() + 0.05;
+            if foreground.max(background) / foreground.min(background) >= 4.5 {
+                return color;
+            }
         }
-        Color(rgb)
+        self.ink
     }
 
     pub fn key(self) -> &'static str {

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
@@ -26,7 +27,7 @@ use windows::{
 use windows_numerics::Vector2;
 
 use crate::{
-    appearance::{self, Font, Palette},
+    appearance::{self, Color, Font, Palette},
     images::Pixels,
     preview_selection::{Position, Selection},
 };
@@ -44,7 +45,8 @@ struct Typography {
     body: IDWriteTextFormat,
     bold: IDWriteTextFormat,
     code: IDWriteTextFormat,
-    headings: [IDWriteTextFormat; 3],
+    headings: [IDWriteTextFormat; 6],
+    caption: IDWriteTextFormat,
     fold_markers: [IDWriteTextLayout; 2],
     copy_label: IDWriteTextLayout,
     code_arrows: [IDWriteTextLayout; 2],
@@ -57,6 +59,9 @@ struct Surface {
     palette: Palette,
     ink: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    soft_panel: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
     code_background: ID2D1SolidColorBrush,
     selection: ID2D1SolidColorBrush,
@@ -469,10 +474,31 @@ impl Typography {
             let bold = format(16.0, true, false)?;
             let code = format(15.0, false, true)?;
             let headings = [
-                format(30.0, true, false)?,
-                format(24.0, true, false)?,
-                format(19.0, true, false)?,
+                format(34.0, true, false)?,
+                format(26.0, true, false)?,
+                format(21.0, true, false)?,
+                format(18.0, true, false)?,
+                format(16.0, true, false)?,
+                format(15.0, true, false)?,
             ];
+            let caption = text_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0,
+                w!("zh-CN"),
+            )?;
+            caption.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = text_factory.CreateEllipsisTrimmingSign(&caption)?;
+            caption.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
             let controls = if font.family == "Microsoft YaHei UI" && font.points == 12 {
                 body.clone()
             } else {
@@ -499,6 +525,7 @@ impl Typography {
                 bold,
                 code,
                 headings,
+                caption,
                 fold_markers,
                 copy_label,
                 code_arrows,
@@ -567,6 +594,11 @@ impl Preview {
                     .CreateHwndRenderTarget(&properties, &window_properties)?;
                 let ink = target.CreateSolidColorBrush(&palette.ink.d2d(1.0), None)?;
                 let border = target.CreateSolidColorBrush(&palette.border.d2d(1.0), None)?;
+                let muted = target.CreateSolidColorBrush(&palette.muted.d2d(1.0), None)?;
+                let accent =
+                    target.CreateSolidColorBrush(&preview_accent(palette).d2d(1.0), None)?;
+                let soft_panel =
+                    target.CreateSolidColorBrush(&soft_panel_color(palette).d2d(1.0), None)?;
                 let link = target.CreateSolidColorBrush(&palette.link.d2d(1.0), None)?;
                 let code_background = target.CreateSolidColorBrush(&palette.code.d2d(1.0), None)?;
                 let selection = target.CreateSolidColorBrush(&palette.selection.d2d(0.62), None)?;
@@ -577,6 +609,9 @@ impl Preview {
                     palette,
                     ink,
                     border,
+                    muted,
+                    accent,
+                    soft_panel,
                     link,
                     code_background,
                     selection,
@@ -618,22 +653,43 @@ impl Preview {
         let mut flow = ViewportFlow::new(
             size.width as f32 * 96.0 / dpi,
             size.height as f32 * 96.0 / dpi,
-        );
+        )
+        .with_width_limit(740.0);
         let mut frame = Frame {
             selection: scene.selection,
             ..Frame::default()
         };
         let start = scene.visible_rows.partition_point(|row| *row < scene.start);
         let typography = &self.typography;
-        for &row in &scene.visible_rows[start..] {
+        for (index, &row) in scene.visible_rows[start..].iter().enumerate() {
             let block = &scene.layout.blocks()[row];
+            let next = scene
+                .visible_rows
+                .get(start + index + 1)
+                .map(|&next| &scene.layout.blocks()[next]);
+            let gap = match (&block.content, next) {
+                (BlockContent::TableRow { .. }, Some(next))
+                    if matches!(next.content, BlockContent::TableRow { header: false, .. })
+                        && block.indent == next.indent =>
+                {
+                    0.0
+                }
+                (_, Some(next)) if matches!(next.style, BlockStyle::Heading(1 | 2)) => 20.0,
+                (BlockContent::Task { .. }, Some(next))
+                    if matches!(next.content, BlockContent::Task { .. }) =>
+                {
+                    7.0
+                }
+                (_, _) if matches!(block.style, BlockStyle::Heading(_)) => 9.0,
+                _ => 14.0,
+            };
             let Some((x, y, width)) = flow.position(block.indent) else {
                 break;
             };
             let format = match block.style {
-                BlockStyle::Heading(1) => &typography.headings[0],
-                BlockStyle::Heading(2) => &typography.headings[1],
-                BlockStyle::Heading(_) => &typography.headings[2],
+                BlockStyle::Heading(level) => {
+                    &typography.headings[usize::from(level.clamp(1, 6) - 1)]
+                }
                 BlockStyle::Code => &typography.code,
                 BlockStyle::Body | BlockStyle::Quote => &typography.body,
             };
@@ -648,7 +704,7 @@ impl Preview {
                         link: None,
                     });
                 }
-                flow.advance(bounds.bottom - bounds.top, false);
+                flow.advance_with_gap(bounds.bottom - bounds.top, gap);
                 frame.count += 1;
                 frame.graphics_drawn += 1;
                 continue;
@@ -661,10 +717,10 @@ impl Preview {
                     surface.target.DrawTextLayout(
                         Vector2 {
                             X: x - 18.0,
-                            Y: y + 4.0,
+                            Y: y + (format.GetFontSize() - 15.0).max(0.0) / 2.0,
                         },
                         &typography.fold_markers[usize::from(folded)],
-                        &surface.ink,
+                        &surface.muted,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                 }
@@ -686,6 +742,8 @@ impl Preview {
                 } => {
                     let cell_width = ViewportFlow::column_width(width, cells.len());
                     let mut layouts = Vec::with_capacity(cells.len());
+                    let padding = (cell_width / 5.0).min(11.0);
+                    let text_width = (cell_width - 2.0 * padding).max(1.0);
                     let mut row_height: f32 = 30.0;
                     for (index, cell) in cells.iter().enumerate() {
                         let layout = self.measure(
@@ -695,7 +753,7 @@ impl Preview {
                                 ..TextSpec::rich(
                                     cell,
                                     if *header { &typography.bold } else { format },
-                                    (cell_width - 12.0).max(1.0),
+                                    text_width,
                                 )
                             },
                             surface,
@@ -705,48 +763,55 @@ impl Preview {
                         row_height = row_height.max(layout.height + 12.0);
                         layouts.push(layout);
                     }
-                    for (index, cell) in layouts.iter().enumerate() {
-                        let left = x + index as f32 * cell_width;
-                        let bounds = D2D_RECT_F {
-                            left,
-                            top: y,
-                            right: left + cell_width,
-                            bottom: y + row_height,
-                        };
-                        unsafe {
-                            if *header {
-                                surface
-                                    .target
-                                    .FillRectangle(&bounds, &surface.code_background);
-                            }
+                    let row_bounds = D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + width,
+                        bottom: y + row_height,
+                    };
+                    unsafe {
+                        if *header {
                             surface
                                 .target
-                                .DrawRectangle(&bounds, &surface.border, 1.0, None);
+                                .FillRectangle(&row_bounds, &surface.code_background);
+                        } else if row % 2 == 0 && !surface.palette.high_contrast() {
+                            surface
+                                .target
+                                .FillRectangle(&row_bounds, &surface.soft_panel);
+                        }
+                    }
+                    if *header {
+                        surface.horizontal_line(x, x + width, y + 0.5);
+                    }
+                    surface.horizontal_line(x, x + width, y + row_height - 0.5);
+                    for (index, cell) in layouts.iter().enumerate() {
+                        let left = x + index as f32 * cell_width;
+                        if surface.palette.high_contrast() {
+                            let bounds = D2D_RECT_F {
+                                left,
+                                top: y,
+                                right: left + cell_width,
+                                bottom: y + row_height,
+                            };
+                            unsafe {
+                                surface
+                                    .target
+                                    .DrawRectangle(&bounds, &surface.border, 1.0, None);
+                            }
                         }
                         surface.draw_text(
                             &mut frame,
                             cell,
-                            left + 6.0,
-                            y + 6.0,
-                            (cell_width - 12.0).max(1.0),
+                            left + padding,
+                            y + (row_height - cell.height) / 2.0,
+                            text_width,
                         );
                     }
-                    flow.advance(row_height, true);
+                    flow.advance_with_gap(row_height, gap);
                 }
                 BlockContent::Rule => {
-                    unsafe {
-                        surface.target.DrawLine(
-                            Vector2 { X: x, Y: y + 5.0 },
-                            Vector2 {
-                                X: x + width,
-                                Y: y + 5.0,
-                            },
-                            &surface.border,
-                            1.0,
-                            None,
-                        );
-                    }
-                    flow.advance(8.0, false);
+                    surface.horizontal_line(x, x + width, y + 7.5);
+                    flow.advance_with_gap(15.0, gap);
                 }
                 BlockContent::Task {
                     text,
@@ -768,10 +833,18 @@ impl Preview {
                         scene.images,
                     )?;
                     unsafe {
+                        let checkbox = D2D1_ROUNDED_RECT {
+                            rect: bounds,
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
                         surface
                             .target
-                            .DrawRectangle(&bounds, &surface.ink, 1.0, None);
+                            .DrawRoundedRectangle(&checkbox, &surface.muted, 1.0, None);
                         if *checked {
+                            surface
+                                .target
+                                .FillRoundedRectangle(&checkbox, &surface.soft_panel);
                             surface.target.DrawLine(
                                 Vector2 {
                                     X: x + 4.0,
@@ -781,7 +854,7 @@ impl Preview {
                                     X: x + 8.0,
                                     Y: y + 14.0,
                                 },
-                                &surface.ink,
+                                &surface.link,
                                 1.5,
                                 None,
                             );
@@ -794,7 +867,7 @@ impl Preview {
                                     X: x + 14.0,
                                     Y: y + 6.0,
                                 },
-                                &surface.ink,
+                                &surface.link,
                                 1.5,
                                 None,
                             );
@@ -808,10 +881,12 @@ impl Preview {
                             checked: *checked,
                         },
                     });
-                    flow.advance(layout.height.max(18.0), false);
+                    flow.advance_with_gap(layout.height.max(18.0), gap);
                 }
                 BlockContent::Code {
-                    text, highlights, ..
+                    text,
+                    language,
+                    highlights,
                 } => {
                     let padding = (width / 8.0).min(12.0);
                     let content_width = (width - 2.0 * padding).max(1.0);
@@ -834,12 +909,19 @@ impl Preview {
                             right: x + width,
                             bottom: y + height,
                         },
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
                     };
                     let content_right = x + width - padding;
+                    let maximum = (measured.width - content_width).max(0.0);
+                    let arrow_width = (content_width / 4.0).min(24.0);
+                    let copy_width = if maximum > 0.0 {
+                        (content_width - 2.0 * arrow_width - 4.0).clamp(1.0, 50.0)
+                    } else {
+                        content_width.min(50.0)
+                    };
                     let bounds = D2D_RECT_F {
-                        left: (content_right - 50.0).max(x + padding),
+                        left: content_right - copy_width,
                         top: y + 8.0,
                         right: content_right,
                         bottom: y + 33.0,
@@ -848,6 +930,9 @@ impl Preview {
                         surface
                             .target
                             .FillRoundedRectangle(&panel, &surface.code_background);
+                        surface
+                            .target
+                            .DrawRoundedRectangle(&panel, &surface.border, 1.0, None);
                         surface.target.DrawRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: bounds,
@@ -860,7 +945,7 @@ impl Preview {
                         );
                         surface.target.DrawTextLayout(
                             Vector2 {
-                                X: bounds.left + 7.0,
+                                X: bounds.left + (copy_width - 32.0).max(0.0) / 2.0,
                                 Y: bounds.top + 2.0,
                             },
                             &typography.copy_label,
@@ -868,18 +953,57 @@ impl Preview {
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
                     }
+                    surface.horizontal_line(x + padding, content_right, y + 37.5);
                     frame.hits.push(Hit {
                         bounds,
                         target: Interaction::CopyCode(row),
                     });
-                    let maximum = (measured.width - content_width).max(0.0);
                     let offset = scene
                         .code_offsets
                         .get(&row)
                         .copied()
                         .unwrap_or_default()
                         .min(maximum);
-                    if maximum > 0.0 {
+                    let caption_right = bounds.left - if maximum > 0.0 { 52.0 } else { 8.0 };
+                    let caption_width = caption_right - (x + padding);
+                    if caption_width >= 40.0
+                        && let Some(language) =
+                            language.as_deref().filter(|label| !label.is_empty())
+                    {
+                        let language = match language.char_indices().nth(96) {
+                            Some((end, _)) => Cow::Owned(format!("{}…", &language[..end])),
+                            None => Cow::Borrowed(language),
+                        };
+                        let label = self.measure(
+                            (row, 1),
+                            TextSpec::plain(&language, &typography.caption, caption_width),
+                            surface,
+                            &mut frame,
+                            scene.images,
+                        )?;
+                        unsafe {
+                            let caption_clip = D2D_RECT_F {
+                                left: x + padding,
+                                top: y + 8.0,
+                                right: caption_right,
+                                bottom: y + 32.0,
+                            };
+                            surface
+                                .target
+                                .PushAxisAlignedClip(&caption_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                            surface.target.DrawTextLayout(
+                                Vector2 {
+                                    X: x + padding,
+                                    Y: y + 12.0,
+                                },
+                                &label.layout,
+                                &surface.ink,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                            surface.target.PopAxisAlignedClip();
+                        }
+                    }
+                    if maximum > 0.0 && arrow_width >= 8.0 {
                         for (index, target) in [
                             (offset - content_width * 0.7).max(0.0),
                             (offset + content_width * 0.7).min(maximum),
@@ -890,11 +1014,11 @@ impl Preview {
                             if target == offset {
                                 continue;
                             }
-                            let left = x + padding + index as f32 * 24.0;
+                            let left = bounds.left - 2.0 - (2 - index) as f32 * arrow_width;
                             let rect = D2D_RECT_F {
                                 left,
                                 top: bounds.top,
-                                right: left + 22.0,
+                                right: left + arrow_width - 2.0,
                                 bottom: bounds.bottom,
                             };
                             unsafe {
@@ -903,7 +1027,7 @@ impl Preview {
                                     .DrawRectangle(&rect, &surface.border, 1.0, None);
                                 surface.target.DrawTextLayout(
                                     Vector2 {
-                                        X: left + 7.0,
+                                        X: left + (arrow_width - 10.0).max(0.0) / 2.0,
                                         Y: rect.top + 2.0,
                                     },
                                     &typography.code_arrows[index],
@@ -935,10 +1059,13 @@ impl Preview {
                         text_top,
                         content_width + offset,
                     );
+                    if let Some(hit) = frame.text_hits.last_mut() {
+                        hit.bounds.left = clip.left;
+                    }
                     unsafe {
                         surface.target.PopAxisAlignedClip();
                     }
-                    flow.advance(height, false);
+                    flow.advance_with_gap(height, gap);
                 }
                 BlockContent::Details { summary, open, .. } => {
                     let collapsed = *open == scene.details.contains(&row);
@@ -958,9 +1085,14 @@ impl Preview {
                         bottom: y + height + 5.0,
                     };
                     unsafe {
-                        surface
-                            .target
-                            .FillRectangle(&bounds, &surface.code_background);
+                        surface.target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: bounds,
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &surface.soft_panel,
+                        );
                         surface.target.DrawTextLayout(
                             Vector2 { X: x + 3.0, Y: y },
                             &typography.fold_markers[usize::from(collapsed)],
@@ -973,34 +1105,27 @@ impl Preview {
                         bounds,
                         target: Interaction::Details(row),
                     });
-                    flow.advance(height + 5.0, false);
+                    flow.advance_with_gap(height + 5.0, gap);
                 }
                 content => {
+                    let quote = block.style == BlockStyle::Quote;
+                    let padding = if quote { (width / 8.0).min(12.0) } else { 0.0 };
+                    let text_width = (width - 2.0 * padding).max(1.0);
                     let spec = match content {
-                        BlockContent::Text(text) => TextSpec::rich(text, format, width),
+                        BlockContent::Text(text) => TextSpec::rich(text, format, text_width),
                         BlockContent::Graphic { fallback, .. } if !fallback.is_empty() => {
-                            TextSpec::plain(fallback, format, width)
+                            TextSpec::plain(fallback, format, text_width)
                         }
-                        _ => TextSpec::plain("图片", format, width),
+                        _ => TextSpec::plain("图片", format, text_width),
                     };
                     let layout = self.measure((row, 0), spec, surface, &mut frame, scene.images)?;
-                    let height = layout.height.max(18.0);
-                    unsafe {
-                        if block.style == BlockStyle::Quote {
-                            surface.target.DrawLine(
-                                Vector2 { X: x - 8.0, Y: y },
-                                Vector2 {
-                                    X: x - 8.0,
-                                    Y: y + height,
-                                },
-                                &surface.border,
-                                2.0,
-                                None,
-                            );
-                        }
+                    let inset = if quote { 7.0 } else { 0.0 };
+                    let height = layout.height.max(18.0) + 2.0 * inset;
+                    if quote {
+                        surface.draw_quote(x, y, width, height);
                     }
-                    surface.draw_text(&mut frame, &layout, x, y, width);
-                    flow.advance(height, false);
+                    surface.draw_text(&mut frame, &layout, x + padding, y + inset, text_width);
+                    flow.advance_with_gap(height, gap);
                 }
             }
             frame.count += 1;
@@ -1252,6 +1377,43 @@ fn inline_code_bounds(
 }
 
 impl Surface {
+    fn horizontal_line(&self, left: f32, right: f32, y: f32) {
+        unsafe {
+            self.target.DrawLine(
+                Vector2 { X: left, Y: y },
+                Vector2 { X: right, Y: y },
+                &self.border,
+                1.0,
+                None,
+            );
+        }
+    }
+
+    fn draw_quote(&self, x: f32, y: f32, width: f32, height: f32) {
+        let panel = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x - 6.0,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        let rail = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                right: x - 3.0,
+                ..panel.rect
+            },
+            radiusX: 1.5,
+            radiusY: 1.5,
+        };
+        unsafe {
+            self.target.FillRoundedRectangle(&panel, &self.soft_panel);
+            self.target.FillRoundedRectangle(&rail, &self.accent);
+        }
+    }
+
     fn draw_backdrop(&self, image: Option<(u64, &Pixels, u8)>) -> std::result::Result<bool, i32> {
         let mut cache = self.backdrop.borrow_mut();
         let Some((stamp, pixels, opacity)) = image else {
@@ -1308,6 +1470,10 @@ impl Surface {
         unsafe {
             self.ink.SetColor(&palette.ink.d2d(1.0));
             self.border.SetColor(&palette.border.d2d(1.0));
+            self.muted.SetColor(&palette.muted.d2d(1.0));
+            self.accent.SetColor(&preview_accent(palette).d2d(1.0));
+            self.soft_panel
+                .SetColor(&soft_panel_color(palette).d2d(1.0));
             self.link.SetColor(&palette.link.d2d(1.0));
             self.code_background.SetColor(&palette.code.d2d(1.0));
             self.selection.SetColor(&palette.selection.d2d(0.62));
@@ -1321,9 +1487,9 @@ impl Surface {
             for background in &text.code_backgrounds {
                 let panel = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: x + background.left,
+                        left: x + (background.left - 1.5).max(0.0),
                         top: y + background.top,
-                        right: x + background.right,
+                        right: x + (background.right + 1.5).min(width),
                         bottom: y + background.bottom,
                     },
                     radiusX: 3.0,
@@ -1443,6 +1609,22 @@ impl Surface {
             );
         }
         Ok(bounds)
+    }
+}
+
+fn preview_accent(palette: Palette) -> Color {
+    if palette.high_contrast() {
+        palette.ink
+    } else {
+        palette.accent.mix(palette.preview, 24)
+    }
+}
+
+fn soft_panel_color(palette: Palette) -> Color {
+    if palette.high_contrast() {
+        palette.preview
+    } else {
+        palette.preview.mix(palette.code, 48)
     }
 }
 
