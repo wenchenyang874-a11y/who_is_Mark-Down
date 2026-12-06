@@ -521,6 +521,14 @@ fn palette(name: &'static str, dark: bool, colors: [u32; 7]) -> Palette {
 }
 
 impl Palette {
+    pub fn navigation(self) -> Color {
+        if self.high_contrast {
+            self.editor
+        } else {
+            self.chrome.mix(self.editor, 46)
+        }
+    }
+
     pub fn syntax(self, rgb: [u8; 3]) -> Color {
         if self.high_contrast || rgb == [0, 0, 0] {
             return self.ink;
@@ -813,7 +821,7 @@ pub fn round(dc: HDC, bounds: &RECT, diameter: i32, fill: Color, outline: Option
 }
 
 fn toolbar_icon(dc: HDC, id: usize, origin: POINT, dpi: i32, color: Color) {
-    use crate::{APPEARANCE, COMMAND_MENU, FIND, OPEN, SAVE};
+    use crate::{APPEARANCE, COMMAND_MENU, FIND, OPEN, SAVE, WORKSPACE, sidebar::SIDEBAR_TOGGLE};
     let point = |x: i32, y: i32| POINT {
         x: origin.x + x * dpi / 96,
         y: origin.y + y * dpi / 96,
@@ -833,7 +841,13 @@ fn toolbar_icon(dc: HDC, id: usize, origin: POINT, dpi: i32, color: Color) {
                     stroke(&[(2, y), (14, y)]);
                 }
             }
-            OPEN => stroke(&[(1, 13), (1, 4), (6, 4), (8, 6), (15, 6), (13, 13), (1, 13)]),
+            OPEN | WORKSPACE => {
+                stroke(&[(1, 13), (1, 4), (6, 4), (8, 6), (15, 6), (13, 13), (1, 13)])
+            }
+            SIDEBAR_TOGGLE => {
+                stroke(&[(2, 3), (14, 3), (14, 13), (2, 13), (2, 3)]);
+                stroke(&[(6, 3), (6, 13)]);
+            }
             SAVE => {
                 stroke(&[(2, 2), (12, 2), (14, 4), (14, 14), (2, 14), (2, 2)]);
                 stroke(&[(5, 2), (5, 6), (11, 6), (11, 2)]);
@@ -870,11 +884,28 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
     let focused = item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0;
     let palette = current();
+    let id = item.CtlID as usize;
+    let bounds = item.rcItem;
+    let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
+    let icon_only =
+        id == crate::sidebar::SIDEBAR_TOGGLE && bounds.right - bounds.left < 40 * dpi / 96;
+    let sidebar_control = matches!(
+        id,
+        crate::WORKSPACE
+            | crate::sidebar::WORKSPACE_TAB
+            | crate::sidebar::RECENT_TAB
+            | crate::sidebar::OUTLINE_TAB
+    ) || icon_only;
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
     let selected = style == 2;
     let primary = style == ButtonRole::Primary as isize && !disabled;
     let hover = !disabled && hovered(item.hwndItem);
     let tinted = pressed || selected || primary;
+    let base = if sidebar_control {
+        palette.navigation()
+    } else {
+        palette.chrome
+    };
     let fill_color = if primary && !palette.high_contrast() {
         if pressed || hover {
             palette.accent.mix(palette.chrome, 12)
@@ -889,10 +920,12 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
         palette.selection
     } else if hover {
         palette.code
+    } else if id == crate::WORKSPACE && !palette.high_contrast() {
+        base.mix(palette.code, 48)
     } else if style == 0 {
         palette.editor
     } else {
-        palette.chrome
+        base
     };
     let color = if disabled {
         palette.muted
@@ -911,7 +944,7 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
         Some(palette.ink)
     } else if focused || palette.high_contrast() && selected {
         Some(palette.accent)
-    } else if style == 0 {
+    } else if style == 0 || id == crate::WORKSPACE {
         Some(palette.border)
     } else {
         None
@@ -919,14 +952,17 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let mut label = [0_u16; 160];
     let count = unsafe { GetWindowTextW(item.hwndItem, &mut label) }.max(0) as usize;
     let font = unsafe { SendMessageW(item.hwndItem, WM_GETFONT, None, None) };
-    let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
-    let id = item.CtlID as usize;
     let icon = matches!(
         id,
-        crate::COMMAND_MENU | crate::OPEN | crate::SAVE | crate::FIND | crate::APPEARANCE
+        crate::COMMAND_MENU
+            | crate::OPEN
+            | crate::SAVE
+            | crate::FIND
+            | crate::APPEARANCE
+            | crate::WORKSPACE
+            | crate::sidebar::SIDEBAR_TOGGLE
     ) && style >= 3;
-    let bounds = item.rcItem;
-    fill(item.hDC, &bounds, palette.chrome);
+    fill(item.hDC, &bounds, base);
     round(item.hDC, &bounds, 13 * dpi / 96, fill_color, outline);
     unsafe {
         let saved = SaveDC(item.hDC);
@@ -944,21 +980,39 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
                 item.hDC,
                 id,
                 POINT {
-                    x: bounds.left + 12 * dpi / 96,
+                    x: if icon_only {
+                        (bounds.left + bounds.right) / 2 - 8 * dpi / 96
+                    } else {
+                        bounds.left
+                            + if id == crate::sidebar::SIDEBAR_TOGGLE {
+                                6
+                            } else {
+                                12
+                            } * dpi
+                                / 96
+                    },
                     y: (bounds.top + bounds.bottom) / 2 - 8 * dpi / 96,
                 },
                 dpi,
                 color,
             );
-            text_bounds.left = bounds.left + 34 * dpi / 96;
+            text_bounds.left = bounds.left
+                + if id == crate::sidebar::SIDEBAR_TOGGLE {
+                    24
+                } else {
+                    34
+                } * dpi
+                    / 96;
             align = DT_LEFT;
         }
-        DrawTextW(
-            item.hDC,
-            &mut label[..count],
-            &mut text_bounds,
-            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        if !icon_only {
+            DrawTextW(
+                item.hDC,
+                &mut label[..count],
+                &mut text_bounds,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
         let _ = RestoreDC(item.hDC, saved);
     }
     LRESULT(1)

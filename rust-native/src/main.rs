@@ -43,8 +43,9 @@ use windows::{
         },
         UI::{
             Controls::{
-                ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR,
-                TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+                DRAWITEMSTRUCT, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+                NM_CUSTOMDRAW, NMHDR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES,
+                TVS_INFOTIP, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
@@ -93,6 +94,7 @@ const HEADING_TWO: usize = 177;
 const HEADING_THREE: usize = 178;
 const COMMAND_MENU: usize = 190;
 const TOOLBAR_HEIGHT: i32 = 56;
+const SS_OWNERDRAW: WINDOW_STYLE = WINDOW_STYLE(0x000d);
 
 #[derive(Clone, Copy)]
 pub struct Window {
@@ -254,8 +256,18 @@ unsafe fn run(
                 None,
             )
         };
-        let editor = child(w!("Scintilla"), w!("源文"), WS_TABSTOP | WS_VSCROLL, 0)?;
-        let preview = child(classes[1].0, w!("实时预览"), WS_TABSTOP, 0)?;
+        let editor = child(
+            w!("Scintilla"),
+            w!("源文"),
+            WS_TABSTOP | WS_VSCROLL | WS_CLIPSIBLINGS,
+            0,
+        )?;
+        let preview = child(
+            classes[1].0,
+            w!("实时预览"),
+            WS_TABSTOP | WS_CLIPSIBLINGS,
+            0,
+        )?;
         let left_label = child(
             w!("STATIC"),
             w!("Markdown 源文"),
@@ -275,8 +287,21 @@ unsafe fn run(
         let appearance_button = child(w!("BUTTON"), w!("外观"), appearance::BUTTON, APPEARANCE)?;
         let tab_flags = appearance::BUTTON;
         let tree_flags = WS_TABSTOP
-            | WINDOW_STYLE(TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS);
+            | WINDOW_STYLE(
+                TVS_HASBUTTONS
+                    | TVS_HASLINES
+                    | TVS_LINESATROOT
+                    | TVS_SHOWSELALWAYS
+                    | TVS_DISABLEDRAGDROP,
+            );
         let side = sidebar::Controls {
+            panel: child(
+                w!("STATIC"),
+                w!(""),
+                SS_OWNERDRAW | WS_CLIPSIBLINGS,
+                sidebar::PANEL,
+            )?,
+            open_folder: child(w!("BUTTON"), w!("打开文件夹"), tab_flags, WORKSPACE)?,
             workspace_tab: child(
                 w!("BUTTON"),
                 w!("工作区"),
@@ -294,13 +319,13 @@ unsafe fn run(
             workspace: child(
                 WC_TREEVIEWW,
                 w!("工作区文件树"),
-                tree_flags,
+                tree_flags | WINDOW_STYLE(TVS_INFOTIP),
                 sidebar::WORKSPACE_TREE,
             )?,
             recent: child(
                 WC_TREEVIEWW,
                 w!("最近文件"),
-                tree_flags,
+                tree_flags | WINDOW_STYLE(TVS_INFOTIP),
                 sidebar::RECENT_TREE,
             )?,
             outline: child(
@@ -311,6 +336,8 @@ unsafe fn run(
             )?,
         };
         sidebar::initialize(side);
+        appearance::set_button_role(side.open_folder, appearance::ButtonRole::Quiet);
+        appearance::set_button_role(side.toggle, appearance::ButtonRole::Quiet);
         for item in [
             editor_tab,
             preview_tab,
@@ -507,6 +534,9 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         slot.as_ref()
             .is_some_and(|app| message.hwnd == app.window.editor)
     });
+    if !control && message.wParam.0 == 0x09 && sidebar_tab(message.hwnd, shift) {
+        return true;
+    }
     if !control
         && matches!(message.wParam.0, 0x09 | 0x0d)
         && !editor::composing(message.hwnd)
@@ -531,6 +561,7 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         (0x48, true, false) => REPLACE_TEXT,
         (0x72, false, false) => find_bar::NEXT,
         (0x72, false, true) => find_bar::PREVIOUS,
+        (0x1b, false, _) if overlay_has_focus(message.hwnd) => sidebar::SIDEBAR_TOGGLE,
         (0x1b, false, _) if find_bar::is_open(host) => find_bar::CLOSE,
         (0x42, true, false) if from_editor => BOLD,
         (0x49, true, false) if from_editor => ITALIC,
@@ -642,17 +673,14 @@ fn focus_pane(reverse: bool) {
     let Some(window) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) else {
         return;
     };
-    let mut choices: Vec<_> = [
-        window.sidebar.workspace,
-        window.sidebar.recent,
-        window.sidebar.outline,
-        window.sidebar.toggle,
-        window.editor,
-        window.preview,
-    ]
-    .into_iter()
-    .filter(|&item| unsafe { IsWindowVisible(item).as_bool() })
-    .collect();
+    let side = window.sidebar;
+    let tree = [side.workspace, side.recent, side.outline]
+        .into_iter()
+        .find(|&tree| unsafe { IsWindowVisible(tree).as_bool() });
+    let mut choices: Vec<_> = [tree.unwrap_or(side.toggle), window.editor, window.preview]
+        .into_iter()
+        .filter(|&item| unsafe { IsWindowVisible(item).as_bool() })
+        .collect();
     if reverse {
         choices.reverse();
     }
@@ -667,6 +695,41 @@ fn focus_pane(reverse: bool) {
             .map_or(0, |index| (index + 1) % choices.len());
         let _ = SetFocus(Some(choices[next]));
     }
+}
+
+fn overlay_has_focus(hwnd: HWND) -> bool {
+    APP.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|app| {
+            app.sidebar_overlay
+                && Geometry::of(app.window.host).is_some_and(|area| area.width < area.scale(900))
+                && app.window.sidebar.focus_order().contains(&hwnd)
+        })
+    })
+}
+
+fn sidebar_tab(hwnd: HWND, reverse: bool) -> bool {
+    let Some(window) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) else {
+        return false;
+    };
+    let sidebar = window.sidebar.focus_order();
+    if !sidebar.contains(&hwnd) {
+        return false;
+    }
+    let mut order = sidebar
+        .into_iter()
+        .chain([window.editor, window.preview])
+        .filter(|&control| unsafe { IsWindowVisible(control).as_bool() })
+        .collect::<Vec<_>>();
+    if reverse {
+        order.reverse();
+    }
+    let Some(index) = order.iter().position(|&control| control == hwnd) else {
+        return false;
+    };
+    unsafe {
+        let _ = SetFocus(Some(order[(index + 1) % order.len()]));
+    }
+    true
 }
 
 struct Geometry {
@@ -750,7 +813,10 @@ fn layout(host: HWND) {
             side_visible,
             overlay,
         );
-        let header_start = if dock == 0 && !overlay {
+        let overlay_drawn = overlay && area.width < area.scale(900);
+        let header_start = if overlay_drawn {
+            area.scale(sidebar::WIDTH)
+        } else if dock == 0 {
             area.scale(72)
         } else {
             dock
@@ -877,6 +943,9 @@ fn layout(host: HWND) {
             footer,
             true,
         );
+        if dock != 0 || overlay_drawn {
+            sidebar::raise_panel(window.sidebar);
+        }
         CheckMenuRadioItem(
             GetSubMenu(window.menu, 2),
             SPLIT as u32,
@@ -897,6 +966,24 @@ fn layout(host: HWND) {
         }
         if old_focus == window.preview && !show_preview {
             let _ = SetFocus(Some(window.editor));
+        }
+        if window.sidebar.focus_order().contains(&old_focus)
+            && !IsWindowVisible(old_focus).as_bool()
+        {
+            let target = if dock == 0 && !overlay_drawn {
+                if show_editor {
+                    window.editor
+                } else {
+                    window.preview
+                }
+            } else {
+                match side_mode {
+                    SidebarMode::Workspace => window.sidebar.workspace,
+                    SidebarMode::Recent => window.sidebar.recent,
+                    SidebarMode::Outline => window.sidebar.outline,
+                }
+            };
+            let _ = SetFocus(Some(target));
         }
     }
     let line = editor::first_source_line(window.editor);
@@ -961,7 +1048,13 @@ unsafe extern "system" fn main_proc(
 ) -> LRESULT {
     unsafe {
         match message {
-            WM_DRAWITEM => return appearance::paint_button(lparam),
+            WM_DRAWITEM => {
+                if wparam.0 == sidebar::PANEL && lparam.0 != 0 {
+                    sidebar::paint_panel(&*(lparam.0 as *const DRAWITEMSTRUCT));
+                    return LRESULT(1);
+                }
+                return appearance::paint_button(lparam);
+            }
             WM_SYSCOMMAND if (wparam.0 & 0xfff0) == SC_KEYMENU as usize => {
                 let section = match (lparam.0 as u8).to_ascii_lowercase() {
                     b'f' => Some(0),
@@ -1050,9 +1143,11 @@ unsafe extern "system" fn main_proc(
             }
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_NOTIFY if lparam.0 != 0 => {
-                let notification = &*(lparam.0 as *const NMHDR);
-                if notification.code == editor::SCN_UPDATEUI {
+                let notification = lparam.0 as *mut NMHDR;
+                if (*notification).code == editor::SCN_UPDATEUI {
                     app::editor_scrolled();
+                } else if (*notification).code == NM_CUSTOMDRAW {
+                    return LRESULT(sidebar::custom_draw(notification) as isize);
                 } else {
                     sidebar::notification(notification);
                 }
@@ -1079,7 +1174,10 @@ unsafe extern "system" fn main_proc(
                     app.diagnostics.log.acknowledge(wparam.0 as u64);
                 }
             }),
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                sidebar::clear_icons();
+                PostQuitMessage(0);
+            }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
     }
@@ -1091,11 +1189,11 @@ fn apply_window_palette(window: Window) {
     let palette = appearance::current();
     appearance::window_frame(window.host);
     editor::set_palette(window.editor, palette);
-    let navigation = if palette.high_contrast() {
-        palette.editor
-    } else {
-        palette.chrome.mix(palette.editor, 57)
-    };
+    let navigation = palette.navigation();
+    sidebar::update_icons(
+        unsafe { GetDpiForWindow(window.host) }.max(96) as i32,
+        palette,
+    );
     unsafe {
         for tree in [
             window.sidebar.workspace,
@@ -1138,6 +1236,7 @@ fn apply_chrome_fonts(window: Window) {
         (window.sidebar.recent_tab, normal),
         (window.sidebar.outline_tab, normal),
         (window.sidebar.toggle, normal),
+        (window.sidebar.open_folder, strong),
         (window.sidebar.workspace, normal),
         (window.sidebar.recent, normal),
         (window.sidebar.outline, normal),
@@ -1146,7 +1245,11 @@ fn apply_chrome_fonts(window: Window) {
             SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
         }
     }
-    let height = Geometry::of(window.host).map_or(26, |area| area.scale(26));
+    let height = Geometry::of(window.host).map_or(30, |area| area.scale(30));
+    sidebar::update_icons(
+        unsafe { GetDpiForWindow(window.host) }.max(96) as i32,
+        appearance::current(),
+    );
     for tree in [
         window.sidebar.workspace,
         window.sidebar.recent,

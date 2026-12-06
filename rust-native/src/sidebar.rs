@@ -1,6 +1,7 @@
 use crate::{
     Geometry,
     app::{self, Intent},
+    appearance,
     navigation::Listing,
     settings::SidebarMode,
     wide,
@@ -8,7 +9,7 @@ use crate::{
 use std::{
     cell::RefCell,
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 use wimd_markdown::Heading;
 use windows::{
@@ -20,6 +21,9 @@ use windows::{
     core::{PWSTR, w},
 };
 
+#[path = "sidebar_icons.rs"]
+mod nav_icons;
+
 pub const WORKSPACE_TAB: usize = 150;
 pub const RECENT_TAB: usize = 151;
 pub const OUTLINE_TAB: usize = 152;
@@ -27,6 +31,8 @@ pub const SIDEBAR_TOGGLE: usize = 153;
 pub const WORKSPACE_TREE: usize = 154;
 pub const RECENT_TREE: usize = 155;
 pub const OUTLINE_TREE: usize = 156;
+pub const PANEL: usize = 157;
+pub const WIDTH: i32 = 232;
 
 thread_local! {
     static STATE: RefCell<Option<Sidebar>> = const { RefCell::new(None) };
@@ -41,6 +47,23 @@ pub struct Controls {
     pub workspace: HWND,
     pub recent: HWND,
     pub outline: HWND,
+    pub panel: HWND,
+    pub open_folder: HWND,
+}
+
+impl Controls {
+    pub fn focus_order(self) -> [HWND; 8] {
+        [
+            self.workspace_tab,
+            self.recent_tab,
+            self.outline_tab,
+            self.toggle,
+            self.open_folder,
+            self.workspace,
+            self.recent,
+            self.outline,
+        ]
+    }
 }
 
 struct WorkspaceNode {
@@ -60,6 +83,10 @@ struct Sidebar {
     outline: Vec<(Heading, HTREEITEM)>,
     revision: Option<u64>,
     following: Option<usize>,
+    active: Option<PathBuf>,
+    active_workspace: Option<HTREEITEM>,
+    active_recent: Option<HTREEITEM>,
+    icons: Option<nav_icons::Images>,
 }
 
 pub fn initialize(controls: Controls) {
@@ -70,6 +97,7 @@ pub fn initialize(controls: Controls) {
             TVS_EX_DOUBLEBUFFER as usize,
             TVS_EX_DOUBLEBUFFER as isize,
         );
+        handle(tree, CCM_SETVERSION, 5, 0);
     }
     let mut sidebar = Sidebar {
         controls,
@@ -82,13 +110,12 @@ pub fn initialize(controls: Controls) {
         outline: Vec::new(),
         revision: None,
         following: None,
+        active: None,
+        active_workspace: None,
+        active_recent: None,
+        icons: None,
     };
-    insert(
-        controls.workspace,
-        TVI_ROOT,
-        "从「文件」打开工作区文件夹",
-        false,
-    );
+    insert(controls.workspace, TVI_ROOT, "未打开工作区", false);
     insert(controls.outline, TVI_ROOT, "当前文档没有标题", false);
     sidebar.rebuild_recent();
     STATE.with_borrow_mut(|slot| *slot = Some(sidebar));
@@ -106,7 +133,7 @@ pub fn arrange(
     visible: bool,
     overlay: bool,
 ) -> i32 {
-    let canonical_width = area.scale(232);
+    let canonical_width = area.scale(WIDTH);
     let narrow = area.width < area.scale(900);
     let drawn = if narrow { overlay } else { visible };
     let width = if drawn {
@@ -119,20 +146,18 @@ pub fn arrange(
     let put = |control, x, y, width, height, display| unsafe {
         let _ = MoveWindow(control, x, y, width, height, true);
         let _ = ShowWindow(control, if display { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        if display && narrow && overlay {
-            let _ = SetWindowPos(
-                control,
-                Some(HWND_TOP),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
     };
     let padding = area.scale(8);
-    let button_width = (width - 2 * padding).max(0) / 3;
+    put(
+        controls.panel,
+        0,
+        toolbar + 1,
+        width,
+        (area.height - toolbar - footer - 1).max(0),
+        drawn,
+    );
+    let close_width = area.scale(28);
+    let button_width = (width - 2 * padding - close_width).max(0) / 3;
     for (index, (button, selected)) in [
         (controls.workspace_tab, mode == SidebarMode::Workspace),
         (controls.recent_tab, mode == SidebarMode::Recent),
@@ -151,27 +176,61 @@ pub fn arrange(
         );
         crate::appearance::set_tab(button, selected);
     }
+    let folder_height = area.scale(38);
+    put(
+        controls.open_folder,
+        padding,
+        toolbar + bar - area.scale(4),
+        (width - 2 * padding).max(0),
+        area.scale(31),
+        drawn && mode == SidebarMode::Workspace,
+    );
     for (tree, selected) in [
         (controls.workspace, mode == SidebarMode::Workspace),
         (controls.recent, mode == SidebarMode::Recent),
         (controls.outline, mode == SidebarMode::Outline),
     ] {
+        let top = toolbar
+            + bar
+            + if tree == controls.workspace {
+                folder_height
+            } else {
+                0
+            };
         put(
             tree,
             padding,
-            toolbar + bar,
+            top,
             (width - 2 * padding).max(0),
-            (area.height - toolbar - footer - bar - area.scale(7)).max(0),
+            (area.height - top - footer - area.scale(7)).max(0),
             drawn && selected,
+        );
+    }
+    unsafe {
+        let _ = SetWindowTextW(
+            controls.toggle,
+            if drawn {
+                w!("隐藏侧栏")
+            } else {
+                w!("侧栏")
+            },
         );
     }
     put(
         controls.toggle,
-        padding,
+        if drawn {
+            width - padding - close_width
+        } else {
+            padding
+        },
         toolbar + area.scale(5),
-        toggle_width - padding,
+        if drawn {
+            close_width
+        } else {
+            toggle_width - padding
+        },
         area.scale(29),
-        !drawn,
+        true,
     );
     if drawn && !narrow {
         width + area.scale(4)
@@ -180,12 +239,99 @@ pub fn arrange(
     }
 }
 
+pub fn raise_panel(controls: Controls) {
+    for control in std::iter::once(controls.panel).chain(controls.focus_order()) {
+        unsafe {
+            if IsWindowVisible(control).as_bool() {
+                let _ = SetWindowPos(
+                    control,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+}
+
+pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
+    let palette = appearance::current();
+    if palette.high_contrast()
+        || !matches!(
+            unsafe { (*pointer).idFrom },
+            WORKSPACE_TREE | RECENT_TREE | OUTLINE_TREE
+        )
+    {
+        return CDRF_DODEFAULT;
+    }
+    let item = unsafe { &mut *pointer.cast::<NMTVCUSTOMDRAW>() };
+    match item.nmcd.dwDrawStage {
+        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
+        CDDS_ITEMPREPAINT if item.nmcd.uItemState.0 & CDIS_SELECTED.0 != 0 => {
+            item.clrText = palette.ink.rgb();
+            item.clrTextBk = palette.navigation().mix(palette.accent, 22).rgb();
+            CDRF_NEWFONT
+        }
+        _ => CDRF_DODEFAULT,
+    }
+}
+
+pub fn paint_panel(item: &DRAWITEMSTRUCT) {
+    let palette = appearance::current();
+    appearance::fill(item.hDC, &item.rcItem, palette.navigation());
+    let divider = RECT {
+        left: item.rcItem.right - 1,
+        ..item.rcItem
+    };
+    appearance::fill(item.hDC, &divider, palette.border);
+}
+
+pub fn update_icons(dpi: i32, palette: appearance::Palette) {
+    STATE.with_borrow_mut(|slot| {
+        let Some(sidebar) = slot.as_mut() else { return };
+        if sidebar
+            .icons
+            .as_ref()
+            .is_some_and(|icons| icons.dpi == dpi && icons.palette == palette)
+        {
+            return;
+        }
+        let Some(icons) = nav_icons::Images::new(sidebar.controls.workspace, dpi, palette) else {
+            return;
+        };
+        for tree in [sidebar.controls.workspace, sidebar.controls.recent] {
+            handle(
+                tree,
+                TVM_SETIMAGELIST,
+                TVSIL_NORMAL as usize,
+                icons.handle.0,
+            );
+        }
+        sidebar.icons = Some(icons);
+    });
+}
+
+pub fn clear_icons() {
+    STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            for tree in [state.controls.workspace, state.controls.recent] {
+                handle(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, 0);
+            }
+            state.icons = None;
+        }
+    });
+}
+
 pub fn start_workspace(path: PathBuf) {
     let epoch = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
         state.workspace_epoch += 1;
         state.pending_directories = 0;
         state.root = None;
+        state.active_workspace = None;
         state.workspace_nodes.clear();
         clear(state.controls.workspace);
         insert(state.controls.workspace, TVI_ROOT, "正在读取工作区…", false);
@@ -212,7 +358,7 @@ pub fn finish_root(epoch: u64, listing: Result<Listing, crate::document::Failure
                     .file_name()
                     .unwrap_or(value.directory.as_os_str())
                     .to_string_lossy();
-                let root = insert(tree, TVI_ROOT, &label, true);
+                let root = insert_icon(tree, TVI_ROOT, &label, true, nav_icons::FOLDER);
                 state.root = Some(value.directory.clone());
                 state.workspace_nodes.insert(
                     id(root),
@@ -256,8 +402,20 @@ impl Sidebar {
         let tree = self.controls.workspace;
         let has_children = !listing.entries.is_empty() || listing.limited;
         for entry in listing.entries {
-            let item = insert(tree, parent, &entry.name, entry.directory);
+            let current = self.active.as_ref() == Some(&entry.path) && !entry.directory;
+            let icon = if entry.directory {
+                nav_icons::FOLDER
+            } else if current {
+                nav_icons::CURRENT
+            } else {
+                nav_icons::DOCUMENT
+            };
+            let item = insert_icon(tree, parent, &entry.name, entry.directory, icon);
             if id(item) != 0 {
+                if current {
+                    self.active_workspace = Some(item);
+                    bold(tree, item, true);
+                }
                 self.workspace_nodes.insert(
                     id(item),
                     WorkspaceNode {
@@ -283,20 +441,36 @@ impl Sidebar {
         let top = self.recent_nodes.get(&first).cloned();
         clear(tree);
         self.recent_nodes.clear();
+        self.active_recent = None;
         if self.recent.is_empty() {
-            insert(
-                tree,
-                TVI_ROOT,
-                "最近打开的 Markdown 文件会显示在这里",
-                false,
-            );
+            insert(tree, TVI_ROOT, "暂无最近文件", false);
         }
         for path in &self.recent {
             let file = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
-            let item = insert(tree, TVI_ROOT, &file, false);
+            let duplicate = self
+                .recent
+                .iter()
+                .any(|other| other != path && other.file_name() == path.file_name());
+            let label = match path.parent().and_then(Path::file_name) {
+                Some(folder) if duplicate => {
+                    format!("{file}  ·  {}", folder.to_string_lossy()).into()
+                }
+                _ => file,
+            };
+            let current = self.active.as_ref() == Some(path);
+            let icon = if current {
+                nav_icons::CURRENT
+            } else {
+                nav_icons::DOCUMENT
+            };
+            let item = insert_icon(tree, TVI_ROOT, &label, false, icon);
+            if current && id(item) != 0 {
+                self.active_recent = Some(item);
+                bold(tree, item, true);
+            }
             self.recent_nodes.insert(id(item), path.clone());
             if top.as_ref() == Some(path) {
                 handle(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, item.0);
@@ -330,6 +504,40 @@ pub fn record_open(path: &Path) {
             state.recent.truncate(40);
             state.rebuild_recent();
         }
+    });
+}
+
+pub fn active_document(path: Option<&Path>) {
+    STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else { return };
+        if state.active.as_deref() == path {
+            return;
+        }
+        let workspace = path.and_then(|path| {
+            state.workspace_nodes.iter().find_map(|(&item, node)| {
+                (!node.directory && node.path == path).then_some(HTREEITEM(item as isize))
+            })
+        });
+        let recent = path.and_then(|path| {
+            state
+                .recent_nodes
+                .iter()
+                .find_map(|(&item, file)| (file == path).then_some(HTREEITEM(item as isize)))
+        });
+        for (tree, previous, current) in [
+            (state.controls.workspace, state.active_workspace, workspace),
+            (state.controls.recent, state.active_recent, recent),
+        ] {
+            if let Some(item) = previous {
+                set_file_active(tree, item, false);
+            }
+            if let Some(item) = current {
+                set_file_active(tree, item, true);
+            }
+        }
+        state.active_workspace = workspace;
+        state.active_recent = recent;
+        state.active = path.map(Path::to_owned);
     });
 }
 
@@ -506,15 +714,58 @@ enum Action {
     Context(PathBuf, Option<PathBuf>),
 }
 
-pub fn notification(header: &NMHDR) {
+pub unsafe fn notification(raw: *mut NMHDR) {
+    let header = unsafe { raw.read() };
     let action = STATE.with(|state| {
         // Tree-view messages can synchronously reenter the host. UI updates
         // performed while replacing model data must never become user actions.
         let mut slot = state.try_borrow_mut().ok()?;
         let state = slot.as_mut()?;
         let tree = header.hwndFrom;
+        if header.code == TVN_GETINFOTIPW {
+            let tip = unsafe { &mut *raw.cast::<NMTVGETINFOTIPW>() };
+            let item = id(tip.hItem);
+            let path = if tree == state.controls.recent {
+                state.recent_nodes.get(&item)
+            } else if tree == state.controls.workspace {
+                state.workspace_nodes.get(&item).map(|node| &node.path)
+            } else {
+                None
+            };
+            if let Some(path) = path
+                && !tip.pszText.is_null()
+                && tip.cchTextMax > 0
+            {
+                let mut units = wide(path.as_os_str());
+                let path = match path.components().next() {
+                    Some(Component::Prefix(prefix)) => match prefix.kind() {
+                        Prefix::VerbatimDisk(_) => &units[4..],
+                        Prefix::VerbatimUNC(..) => {
+                            units[6] = u16::from(b'\\');
+                            &units[6..]
+                        }
+                        _ => &units[..],
+                    },
+                    _ => &units[..],
+                };
+                let count = path
+                    .len()
+                    .saturating_sub(1)
+                    .min(tip.cchTextMax as usize - 1);
+                let count = if count > 0 && (0xd800..=0xdbff).contains(&path[count - 1]) {
+                    count - 1
+                } else {
+                    count
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(path.as_ptr(), tip.pszText.0, count);
+                    tip.pszText.0.add(count).write(0);
+                }
+            }
+            return None;
+        }
         if header.code == TVN_ITEMEXPANDINGW && tree == state.controls.workspace {
-            let details = unsafe { &*(std::ptr::from_ref(header).cast::<NMTREEVIEWW>()) };
+            let details = unsafe { &*raw.cast::<NMTREEVIEWW>() };
             if details.action != TVE_EXPAND || state.pending_directories >= 4 {
                 return None;
             }
@@ -647,15 +898,27 @@ fn hovered(tree: HWND) -> bool {
 }
 
 fn insert(tree: HWND, parent: HTREEITEM, label: &str, has_children: bool) -> HTREEITEM {
+    insert_icon(tree, parent, label, has_children, I_IMAGENONE)
+}
+
+fn insert_icon(
+    tree: HWND,
+    parent: HTREEITEM,
+    label: &str,
+    has_children: bool,
+    icon: i32,
+) -> HTREEITEM {
     let mut text = wide(label.as_ref());
     let input = TVINSERTSTRUCTW {
         hParent: parent,
         hInsertAfter: TVI_LAST,
         Anonymous: TVINSERTSTRUCTW_0 {
             item: TVITEMW {
-                mask: TVIF_TEXT | TVIF_CHILDREN,
+                mask: TVIF_TEXT | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
                 pszText: PWSTR(text.as_mut_ptr()),
                 cChildren: TVITEMEXW_CHILDREN(i32::from(has_children)),
+                iImage: icon,
+                iSelectedImage: icon,
                 ..Default::default()
             },
         },
@@ -666,6 +929,23 @@ fn insert(tree: HWND, parent: HTREEITEM, label: &str, has_children: bool) -> HTR
         0,
         std::ptr::from_ref(&input) as isize,
     ))
+}
+
+fn set_file_active(tree: HWND, item: HTREEITEM, active: bool) {
+    let icon = if active {
+        nav_icons::CURRENT
+    } else {
+        nav_icons::DOCUMENT
+    };
+    let input = TVITEMW {
+        hItem: item,
+        mask: TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+        iImage: icon,
+        iSelectedImage: icon,
+        ..Default::default()
+    };
+    handle(tree, TVM_SETITEMW, 0, std::ptr::from_ref(&input) as isize);
+    bold(tree, item, active);
 }
 
 fn bold(tree: HWND, item: HTREEITEM, value: bool) {

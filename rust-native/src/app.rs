@@ -326,12 +326,19 @@ pub fn toggle_sidebar() {
     let host = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let area = crate::Geometry::of(app.window.host)?;
-        if area.width < area.scale(900) {
+        let overlay = area.width < area.scale(900);
+        let visible = if overlay {
             app.sidebar_overlay = !app.sidebar_overlay;
+            app.sidebar_overlay
         } else {
             app.settings.sidebar_visible = !app.settings.sidebar_visible;
             app.options_touched = true;
-        }
+            app.settings.sidebar_visible
+        };
+        app.diagnostics.log.event(
+            "sidebar_visibility",
+            json!({"overlay": overlay, "visible": visible}),
+        );
         Some(app.window.host)
     });
     if let Some(host) = host {
@@ -424,6 +431,7 @@ pub fn check_external() {
 }
 
 fn record_recent(path: PathBuf) {
+    sidebar::active_document(Some(&path));
     sidebar::record_open(&path);
     APP.with_borrow_mut(|slot| {
         if let Some(app) = slot.as_mut()
@@ -669,6 +677,8 @@ fn apply_text(
     find_bar::request(search::Action::Count, true);
     if let Some(path) = opened {
         record_recent(path);
+    } else {
+        sidebar::active_document(None);
     }
     submit_preview();
     invalidate_preview();
