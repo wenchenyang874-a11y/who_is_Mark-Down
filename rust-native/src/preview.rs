@@ -40,6 +40,7 @@ pub struct Preview {
 }
 
 struct Typography {
+    system_fonts: Option<IDWriteFontCollection>,
     body: IDWriteTextFormat,
     bold: IDWriteTextFormat,
     code: IDWriteTextFormat,
@@ -428,9 +429,19 @@ impl Preview {
 
 impl Typography {
     fn new(text_factory: &IDWriteFactory, font: &Font) -> Result<Self> {
-        let family = crate::wide(std::ffi::OsStr::new(&font.family));
+        let bundled = crate::fonts::bundled(&font.family);
+        let family = crate::wide(std::ffi::OsStr::new(
+            bundled.map_or(font.family.as_str(), |font| font.family),
+        ));
         let scale = font.dips() / 16.0;
         unsafe {
+            let custom = bundled
+                .map(|font| font.collection(text_factory))
+                .transpose()?;
+            let mut system_fonts = None;
+            if custom.is_some() {
+                text_factory.GetSystemFontCollection(&mut system_fonts, false)?;
+            }
             let format = |size, bold, code| {
                 text_factory.CreateTextFormat(
                     if code {
@@ -438,7 +449,7 @@ impl Typography {
                     } else {
                         windows::core::PCWSTR(family.as_ptr())
                     },
-                    None,
+                    if code { None } else { custom.as_ref() },
                     if bold {
                         DWRITE_FONT_WEIGHT_SEMI_BOLD
                     } else {
@@ -479,6 +490,7 @@ impl Typography {
             let copy_label = label("复制", 44.0)?;
             let code_arrows = [label("‹", 14.0)?, label("›", 14.0)?];
             Ok(Self {
+                system_fonts,
                 body,
                 bold,
                 code,
@@ -1048,6 +1060,9 @@ impl Preview {
                         layout.SetStrikethrough(true, range)?;
                     }
                     if run.style.monospace {
+                        if let Some(system) = &self.typography.system_fonts {
+                            layout.SetFontCollection(system, range)?;
+                        }
                         layout.SetFontFamilyName(w!("Consolas"), range)?;
                         code_ranges.push(range);
                     }

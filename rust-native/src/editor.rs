@@ -30,6 +30,8 @@ const SCI_SETCARETFORE: u32 = 2069;
 const SCI_TEXTWIDTH: u32 = 2276;
 const SCI_SETWRAPMODE: u32 = 2268;
 const SCI_SETTECHNOLOGY: u32 = 2630;
+const SC_TECHNOLOGY_DEFAULT: usize = 0;
+const SC_TECHNOLOGY_DIRECTWRITE: usize = 1;
 const SCI_SETIMEINTERACTION: u32 = 2678;
 const SCI_EMPTYUNDOBUFFER: u32 = 2175;
 const SCI_SETMARGINS: u32 = 2252;
@@ -63,7 +65,7 @@ pub const SCEN_CHANGE: usize = 768;
 pub const SCN_UPDATEUI: u32 = 2007;
 
 pub fn configure(editor: HWND) {
-    call(editor, SCI_SETTECHNOLOGY, 1, 0);
+    call(editor, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITE, 0);
     call(editor, SCI_SETCODEPAGE, 65001, 0);
     call(editor, SCI_SETIMEINTERACTION, 1, 0);
     call(editor, SCI_STYLESETFONT, 32, c"Consolas".as_ptr() as isize);
@@ -76,10 +78,27 @@ pub fn configure(editor: HWND) {
 }
 
 pub fn set_font(editor: HWND, font: &Font) {
-    let Ok(family) = CString::new(font.family.as_str()) else {
+    let (family, technology) = if let Some(bundled) = crate::fonts::bundled(&font.family) {
+        match bundled.register_editor() {
+            Ok(()) => (bundled.family, SC_TECHNOLOGY_DEFAULT),
+            Err(error) => {
+                crate::app::log_event(
+                    "appearance_editor_font_failed",
+                    serde_json::json!({"font": bundled.id, "hresult": error.code().0}),
+                );
+                ("Consolas", SC_TECHNOLOGY_DIRECTWRITE)
+            }
+        }
+    } else {
+        (font.family.as_str(), SC_TECHNOLOGY_DIRECTWRITE)
+    };
+    let Ok(family) = CString::new(family) else {
         return;
     };
     let first = first_source_line(editor);
+    // Scintilla's DirectWrite backend uses the system font collection. The
+    // process-private GDI resource is scoped to bundled-font selections.
+    call(editor, SCI_SETTECHNOLOGY, technology, 0);
     for style in [0, 32, 33] {
         call(editor, SCI_STYLESETFONT, style, family.as_ptr() as isize);
         call(editor, SCI_STYLESETSIZE, style, font.points as isize);

@@ -48,7 +48,9 @@ Markdown 源码 → Document（语义、源码范围、标题）
 
 ## 外观设置
 
-「视图 → 外观设置」提供跟随 Windows、浅色和深色。Windows 高对比度启用时，应用内容使用系统颜色。编辑区与预览区各自选择本机字体和 8 到 48 pt 的独立字号。两种主题都给行内代码和代码块独立底色。系统菜单、对话框及控件的原生部件随 Windows 绘制。
+从主窗「外观」或「视图 → 外观设置」打开原生色卡。共有跟随 Windows、明亮、深色、暖色护眼、樱雾粉、青苔、雾屿蓝、鸢尾紫和墨海九种。主窗菜单栏、侧栏切换、窗格和状态栏使用统一配色。各主题分别为行内代码和代码块提供有区分的底色。Windows 高对比度启用时，应用内容使用系统颜色，系统对话框和下拉菜单沿用 Windows 的原生绘制。
+
+编辑区与预览区各自选择字体和 8 到 48 pt 的字号。字体下拉框支持中英文和别名筛选，选择列表中的候选后提交。当前随包提供霞鹜文楷和 JetBrains Mono 两款内置字体。编辑区通过进程私有 GDI 字体使用随包字体，预览区通过 DirectWrite 私有集合使用。两种方式均无需安装到 Windows。系统字体仍可作为两栏的选择。固定来源和许可随包放在 `fonts`。
 
 「应用」保存并留在设置窗口，「保存」应用后关闭，「取消」丢弃尚未应用的改动。设置保存在原生应用独立数据目录的 `appearance.json`。切换颜色更新现有绘制资源，调整预览字体会重新排版。光标、选区、首个可见源码行和预览锚点随当前文档保留。日志记录 `appearance_applied` 与 `appearance_preview_drawn`，便于查看缓存命中和重绘耗时。
 
@@ -66,7 +68,7 @@ cargo clippy --workspace --all-targets --offline --locked -- -D warnings
   -OutputDirectory <新的便携目录>
 ```
 
-脚本按 SHA-256 检查官方发布归档和可执行文件。便携目录包含程序、`Scintilla.dll`、官方许可和 `render-tools`。移动时请保留这些同目录文件。后端从同目录按需启动。固定来源为 [Scintilla 5.6.9](https://www.scintilla.org/SciTEDownload.html)、[Typst 0.15.1](https://github.com/typst/typst/releases/tag/v0.15.1)、[Mermaid Rust 0.3.1](https://github.com/1jehuang/mermaid-rs-renderer/releases/tag/v0.3.1)、[MiTeX 0.2.7](https://typst.app/universe/package/mitex/)。
+脚本按 SHA-256 检查官方发布归档、可执行文件和随包字体。便携目录包含程序、`Scintilla.dll`、应用图标、官方许可、`fonts` 和 `render-tools`。移动时请保留这些同目录文件。后端和字体按需加载。固定来源为 [Scintilla 5.6.9](https://www.scintilla.org/SciTEDownload.html)、[Typst 0.15.1](https://github.com/typst/typst/releases/tag/v0.15.1)、[Mermaid Rust 0.3.1](https://github.com/1jehuang/mermaid-rs-renderer/releases/tag/v0.3.1)、[MiTeX 0.2.7](https://typst.app/universe/package/mitex/)。
 
 Windows 行为测试使用 `qa/round2.py`、`qa/round2_dialogs.py`、`qa/round3.py`、`qa/round3_interactions.py` 和 `qa/round3_shell.py`，向它们传入产物 EXE 与各自的新测试输出目录。脚本使用自建合成文档和独立设置，窗口操作只发送给本次启动的测试进程。
 
@@ -79,3 +81,5 @@ Windows 行为测试使用 `qa/round2.py`、`qa/round2_dialogs.py`、`qa/round3.
 `qa/round7_viewer.py <EXE> <输出目录>` 验证独立窗口、图片与链接入口、连续换图、100% 像素显示、原格式和 PNG 另存、取消与错误处理，并抓取查看窗口截图。
 
 `qa/round8_appearance.py <EXE> <输出目录>` 通过原生外观窗口验证深浅配色、缓存复用、独立字体和字号、设置持久化及草稿取消，检查实际图片菜单中的复制入口。位图头和像素格式由 Rust 测试验证。
+
+`qa/round9_appearance.py <EXE> <输出目录>` 核对九张主题色卡、主题配色与代码底色、选区保留和窄窗操作。它从实际字体下拉框切换两款内置字体，检查编辑区与预览区呈现、设置重启恢复，并保存窗口截图。

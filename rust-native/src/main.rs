@@ -3,6 +3,7 @@
 mod app;
 mod appearance;
 mod appearance_window;
+mod chrome;
 mod diagnostics;
 mod dialog;
 mod document;
@@ -10,6 +11,7 @@ mod editing;
 mod editor;
 mod engines;
 mod find_bar;
+mod fonts;
 mod images;
 mod navigation;
 mod pdf;
@@ -98,6 +100,7 @@ pub struct Window {
     right_label: HWND,
     editor_tab: HWND,
     preview_tab: HWND,
+    appearance_button: HWND,
     splitter: HWND,
     status: HWND,
     sidebar: sidebar::Controls,
@@ -172,12 +175,8 @@ unsafe fn run(
         {
             return Err(Error::from_thread());
         }
-        let dll = wide(
-            std::env::current_exe()
-                .map_err(Error::from)?
-                .with_file_name("Scintilla.dll")
-                .as_os_str(),
-        );
+        let exe = std::env::current_exe().map_err(Error::from)?;
+        let dll = wide(exe.with_file_name("Scintilla.dll").as_os_str());
         // Scintilla registers the control class when the pinned app-local DLL is loaded.
         let _library = LoadLibraryExW(
             PCWSTR(dll.as_ptr()),
@@ -186,6 +185,16 @@ unsafe fn run(
         )?;
         diagnostics.log.event("editor_library_loaded", json!({}));
         let module = GetModuleHandleW(None)?;
+        let icon = wide(exe.with_file_name("app.ico").as_os_str());
+        let icon = LoadImageW(
+            None,
+            PCWSTR(icon.as_ptr()),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        )
+        .map_or_else(|_| HICON::default(), |icon| HICON(icon.0));
         let classes: [(PCWSTR, WNDPROC, PCWSTR); 3] = [
             (w!("WimdNativeProbe"), Some(main_proc), IDC_ARROW),
             (w!("WimdNativeProbePreview"), Some(preview_proc), IDC_ARROW),
@@ -196,6 +205,7 @@ unsafe fn run(
                 lpfnWndProc: proc,
                 hInstance: module.into(),
                 hCursor: LoadCursorW(None, cursor)?,
+                hIcon: icon,
                 hbrBackground: GetSysColorBrush(COLOR_WINDOW),
                 lpszClassName: class,
                 ..Default::default()
@@ -205,10 +215,11 @@ unsafe fn run(
             }
         }
         let menu = make_menu()?;
+        chrome::prepare_menu(menu);
         let host = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             classes[0].0,
-            w!("WIMD 原生便携原型"),
+            w!("WIMD"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -253,9 +264,9 @@ unsafe fn run(
         let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP, 0)?;
         let editor_tab = child(w!("BUTTON"), w!("编辑"), appearance::BUTTON, NARROW_EDITOR)?;
         let preview_tab = child(w!("BUTTON"), w!("预览"), appearance::BUTTON, NARROW_PREVIEW)?;
-        let tab_flags = WS_TABSTOP | WINDOW_STYLE((BS_PUSHLIKE | BS_AUTORADIOBUTTON) as u32);
+        let appearance_button = child(w!("BUTTON"), w!("外观"), appearance::BUTTON, APPEARANCE)?;
+        let tab_flags = appearance::BUTTON;
         let tree_flags = WS_TABSTOP
-            | WS_BORDER
             | WINDOW_STYLE(TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS);
         let side = sidebar::Controls {
             workspace_tab: child(
@@ -292,27 +303,16 @@ unsafe fn run(
             )?,
         };
         sidebar::initialize(side);
-        let font = GetStockObject(DEFAULT_GUI_FONT);
         for item in [
-            left_label,
-            right_label,
-            status,
             editor_tab,
             preview_tab,
+            appearance_button,
             side.workspace_tab,
             side.recent_tab,
             side.outline_tab,
             side.toggle,
-            side.workspace,
-            side.recent,
-            side.outline,
         ] {
-            SendMessageW(
-                item,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(0)),
-            );
+            appearance::watch_button(item);
         }
         editor::configure(editor);
         diagnostics.log.event("editor_configured", json!({}));
@@ -325,10 +325,12 @@ unsafe fn run(
             right_label,
             editor_tab,
             preview_tab,
+            appearance_button,
             splitter,
             status,
             sidebar: side,
         };
+        apply_chrome_fonts(window);
         APP.with_borrow_mut(|slot| *slot = Some(App::new(window, diagnostics, root)));
         appearance::activate(appearance::resolve(appearance::Theme::System));
         apply_window_palette(window);
@@ -669,7 +671,7 @@ fn layout(host: HWND) {
     unsafe {
         let old_focus = GetFocus();
         let both = show_editor && show_preview;
-        let footer = area.scale(27);
+        let footer = area.scale(30);
         let dock = sidebar::arrange(
             window.sidebar,
             &area,
@@ -683,9 +685,10 @@ fn layout(host: HWND) {
         } else {
             dock
         };
-        let top = area.scale(if narrow { 40 } else { 31 });
+        let top = area.scale(42);
+        let inset = area.scale(10);
         let split_width = if both { area.scale(8) } else { 0 };
-        let usable = (area.width - dock - split_width).max(0);
+        let usable = (area.width - dock - split_width - inset * 2).max(0);
         let left_width = if both {
             (usable * ratio as i32 / 1000).clamp(area.scale(230), usable - area.scale(230))
         } else if show_editor {
@@ -693,13 +696,13 @@ fn layout(host: HWND) {
         } else {
             0
         };
-        let right_left = dock + left_width + split_width;
-        let right_width = (area.width - right_left).max(0);
-        let pane_height = (area.height - footer - top).max(0);
+        let right_left = dock + inset + left_width + split_width;
+        let right_width = (area.width - right_left - inset).max(0);
+        let pane_height = (area.height - footer - top - area.scale(7)).max(0);
         let find_height = find_controls.map_or(0, |controls| {
             controls.arrange(
                 &area,
-                dock,
+                dock + inset,
                 top,
                 left_width,
                 find_mode.filter(|_| show_editor),
@@ -711,7 +714,7 @@ fn layout(host: HWND) {
         };
         position(
             window.editor,
-            dock,
+            dock + inset,
             top + find_height,
             left_width,
             (pane_height - find_height).max(0),
@@ -727,23 +730,23 @@ fn layout(host: HWND) {
         );
         position(
             window.left_label,
-            header_start + area.scale(10),
-            area.scale(7),
-            (dock + left_width - header_start - area.scale(10)).max(0),
-            top - area.scale(7),
+            header_start + inset,
+            area.scale(12),
+            (dock + left_width - header_start - area.scale(73)).max(0),
+            top - area.scale(12),
             show_editor && !narrow,
         );
         position(
             window.right_label,
-            right_left.max(header_start) + area.scale(10),
-            area.scale(7),
-            (area.width - right_left.max(header_start) - area.scale(10)).max(0),
-            top - area.scale(7),
+            right_left.max(header_start) + area.scale(3),
+            area.scale(12),
+            (area.width - right_left.max(header_start) - area.scale(88)).max(0),
+            top - area.scale(12),
             show_preview && !narrow,
         );
         position(
             window.splitter,
-            dock + left_width,
+            dock + inset + left_width,
             top,
             split_width,
             pane_height,
@@ -752,7 +755,7 @@ fn layout(host: HWND) {
         position(
             window.editor_tab,
             header_start + area.scale(8),
-            area.scale(4),
+            area.scale(6),
             area.scale(72),
             area.scale(28),
             narrow,
@@ -760,16 +763,26 @@ fn layout(host: HWND) {
         position(
             window.preview_tab,
             header_start + area.scale(84),
-            area.scale(4),
+            area.scale(6),
             area.scale(72),
             area.scale(28),
             narrow,
         );
+        appearance::set_tab(window.editor_tab, narrow && show_editor);
+        appearance::set_tab(window.preview_tab, narrow && show_preview);
+        position(
+            window.appearance_button,
+            (area.width - area.scale(72)).max(0),
+            area.scale(7),
+            area.scale(62),
+            area.scale(27),
+            true,
+        );
         position(
             window.status,
-            area.scale(8),
-            (area.height - footer + area.scale(4)).max(0),
-            (area.width - area.scale(8)).max(0),
+            inset,
+            (area.height - footer + area.scale(7)).max(0),
+            (area.width - inset * 2).max(0),
             footer,
             true,
         );
@@ -857,11 +870,29 @@ unsafe extern "system" fn main_proc(
 ) -> LRESULT {
     unsafe {
         match message {
-            WM_DRAWITEM => return appearance::paint_button(lparam),
+            WM_DRAWITEM => {
+                return if chrome::draw(window, lparam) {
+                    LRESULT(1)
+                } else {
+                    appearance::paint_button(lparam)
+                };
+            }
+            WM_MEASUREITEM if chrome::measure(window, lparam) => return LRESULT(1),
+            WM_MENUCHAR => {
+                return chrome::mnemonic(wparam, lparam)
+                    .unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam));
+            }
             WM_ERASEBKGND => {
                 let mut area = RECT::default();
                 if GetClientRect(window, &mut area).is_ok() {
                     FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
+                    let dpi = GetDpiForWindow(window).max(96) as i32;
+                    chrome::footer_line(
+                        HDC(wparam.0 as *mut _),
+                        area,
+                        30 * dpi / 96,
+                        10 * dpi / 96,
+                    );
                 }
                 return LRESULT(1);
             }
@@ -891,6 +922,9 @@ unsafe extern "system" fn main_proc(
                     rect.bottom - rect.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                if let Some(windows) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) {
+                    apply_chrome_fonts(windows);
+                }
                 layout(window);
             }
             WM_COMMAND if (wparam.0 >> 16) & 0xffff == editor::SCEN_CHANGE && lparam.0 != 0 => {
@@ -949,6 +983,7 @@ unsafe extern "system" fn main_proc(
 fn apply_window_palette(window: Window) {
     use windows::Win32::UI::Controls::{TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR};
     let palette = appearance::current();
+    chrome::recolor_menu(window.host);
     appearance::window_frame(window.host);
     editor::set_palette(window.editor, palette);
     unsafe {
@@ -971,6 +1006,45 @@ fn apply_window_palette(window: Window) {
             None,
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
+    }
+}
+
+fn apply_chrome_fonts(window: Window) {
+    let normal = chrome::font(window.host, false);
+    let strong = chrome::font(window.host, true);
+    for (control, font) in [
+        (window.left_label, strong),
+        (window.right_label, strong),
+        (window.status, normal),
+        (window.editor_tab, normal),
+        (window.preview_tab, normal),
+        (window.appearance_button, normal),
+        (window.sidebar.workspace_tab, normal),
+        (window.sidebar.recent_tab, normal),
+        (window.sidebar.outline_tab, normal),
+        (window.sidebar.toggle, normal),
+        (window.sidebar.workspace, normal),
+        (window.sidebar.recent, normal),
+        (window.sidebar.outline, normal),
+    ] {
+        unsafe {
+            SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+        }
+    }
+    let height = Geometry::of(window.host).map_or(26, |area| area.scale(26));
+    for tree in [
+        window.sidebar.workspace,
+        window.sidebar.recent,
+        window.sidebar.outline,
+    ] {
+        unsafe {
+            SendMessageW(
+                tree,
+                windows::Win32::UI::Controls::TVM_SETITEMHEIGHT,
+                Some(WPARAM(height as usize)),
+                None,
+            );
+        }
     }
 }
 
@@ -1009,8 +1083,9 @@ unsafe extern "system" fn splitter_proc(
                     };
                     change_ratio(
                         host,
-                        ((cursor.x - dock) * 1000 / (geometry.width - dock).max(1)).clamp(180, 820)
-                            as u32,
+                        ((cursor.x - dock - geometry.scale(14)) * 1000
+                            / (geometry.width - dock - geometry.scale(28)).max(1))
+                        .clamp(180, 820) as u32,
                     );
                 }
             }
@@ -1027,8 +1102,23 @@ unsafe extern "system" fn splitter_proc(
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut paint);
-                FillRect(dc, &paint.rcPaint, appearance::splitter());
+                let mut area = RECT::default();
+                if GetClientRect(window, &mut area).is_ok() {
+                    FillRect(dc, &paint.rcPaint, appearance::brush(false));
+                    let middle = area.right / 2;
+                    let active = GetFocus() == window
+                        || windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window;
+                    let line = RECT {
+                        left: middle,
+                        right: middle + 1 + i32::from(active),
+                        ..area
+                    };
+                    FillRect(dc, &line, appearance::splitter());
+                }
                 let _ = EndPaint(window, &paint);
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                let _ = InvalidateRect(Some(window), None, false);
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
@@ -1076,7 +1166,13 @@ unsafe extern "system" fn preview_proc(
                         if !app.show_preview { return false; }
                         let start = Instant::now();
                         if app.renderer.is_none() {
-                            match Preview::new(&app.appearance.preview) {
+                            let font = &app.appearance.preview;
+                            let renderer = Preview::new(font).or_else(|error| {
+                                if fonts::bundled(&font.family).is_none() { return Err(error); }
+                                app.diagnostics.log.event("appearance_preview_font_failed", json!({"hresult": error.code().0}));
+                                Preview::new(&appearance::Font::new("Microsoft YaHei UI", font.points))
+                            });
+                            match renderer {
                                 Ok(renderer) => {
                                     app.diagnostics.log.event("preview_backend_ready", json!({}));
                                     app.renderer = Some(renderer);

@@ -49,6 +49,14 @@ def begin(child, host):
     return wait_until(visible, child)
 
 
+def select_theme(window, index):
+    combo = USER32.GetDlgItem(window, 401)
+    if combo:
+        message(combo, 0x014E, index)
+    else:
+        message(window, 0x0111, 450 + index)
+
+
 def apply(child, settings, log, close=False):
     previous = len([row for row in records(log) if row["stage"] == "appearance_applied"])
     command(settings, 1 if close else 407)
@@ -125,8 +133,7 @@ def exercise(exe, output):
         wait_until(lambda: event(log, "preview_graphics_drawn"), child)
         clipboard = picture_menu(child, host, preview, output / "picture-preview.png", log)
         settings = begin(child, host)
-        combo = item(settings, 401)
-        message(combo, 0x014E, 1)  # CB_SETCURSEL
+        select_theme(settings, 1)
         light = apply(child, settings, log)
         repaint(preview)
         palette = colors(preview_picture(host, preview, output / "light.png"))
@@ -136,7 +143,7 @@ def exercise(exe, output):
         first = message(editor, 2152)
         revision = event(log, "preview_first_draw")["details"]["revision"]
 
-        message(combo, 0x014E, 2)
+        select_theme(settings, 2)
         dark = apply(child, settings, log)
         result = paint_evidence(log, child, dark["operation"])
         assert dark["palette"] == "dark" and result["reason"] == "palette"
@@ -161,7 +168,7 @@ def exercise(exe, output):
         stored = json.loads(profile.read_text(encoding="utf-8"))
         assert stored["theme"] == "dark" and stored["editor"] == {"family": "Lucida Console", "points": 16}, stored
         assert stored["preview"] == {"family": "Microsoft YaHei UI", "points": 20}
-        message(combo, 0x014E, 1)
+        select_theme(settings, 1)
         set_text(item(settings, 404), "99")
         command(settings, 407)
         status = item(settings, 406)
@@ -183,7 +190,7 @@ def exercise(exe, output):
         assert startup["details"]["palette"] == "dark"
         wait_until(lambda: message(editor, 2485, 32) == 16, child)
         settings = begin(child, host)
-        message(item(settings, 401), 0x014E, 0)
+        select_theme(settings, 0)
         apply(child, settings, log, close=True)
         assert json.loads((output / "state" / "appearance.json").read_text(encoding="utf-8"))["theme"] == "system"
     finally:

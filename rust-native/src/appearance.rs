@@ -5,14 +5,18 @@ use std::{cell::RefCell, path::Path};
 use serde_json::{Value, json};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{Direct2D::Common::D2D1_COLOR_F, Dwm::*, Gdi::*},
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Controls::{
                 DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON,
+                WM_MOUSELEAVE,
             },
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -30,14 +34,102 @@ pub enum Theme {
     System,
     Light,
     Dark,
+    Warm,
+    Rose,
+    Sage,
+    Mist,
+    Lilac,
+    Midnight,
 }
 
 impl Theme {
+    pub const ALL: [Self; 9] = [
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Warm,
+        Self::Rose,
+        Self::Sage,
+        Self::Mist,
+        Self::Lilac,
+        Self::Midnight,
+    ];
+
     pub fn key(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::Light => "light",
             Self::Dark => "dark",
+            Self::Warm => "warm",
+            Self::Rose => "rose",
+            Self::Sage => "sage",
+            Self::Mist => "mist",
+            Self::Lilac => "lilac",
+            Self::Midnight => "midnight",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随 Windows",
+            Self::Light => "明亮",
+            Self::Dark => "深色",
+            Self::Warm => "暖色护眼",
+            Self::Rose => "樱雾粉",
+            Self::Sage => "青苔",
+            Self::Mist => "雾屿蓝",
+            Self::Lilac => "鸢尾紫",
+            Self::Midnight => "墨海",
+        }
+    }
+
+    pub fn palette(self) -> Palette {
+        // Match the WPF catalog's themed backgrounds, surfaces, accents and borders.
+        match self {
+            Self::System | Self::Light => LIGHT,
+            Self::Dark => DARK,
+            Self::Warm => palette(
+                "warm",
+                false,
+                [
+                    0xf4ebdd, 0xfff9ef, 0x352b23, 0x766858, 0x9a6640, 0xd9c5a8, 0xefe2d0,
+                ],
+            ),
+            Self::Rose => palette(
+                "rose",
+                false,
+                [
+                    0xfbf4f6, 0xfffafb, 0x40323a, 0x77616d, 0x9b526f, 0xdcc5d0, 0xf4e9ee,
+                ],
+            ),
+            Self::Sage => palette(
+                "sage",
+                false,
+                [
+                    0xf1f5f1, 0xfafcf9, 0x2d3d34, 0x5e7165, 0x476e5b, 0xc6d5c8, 0xe5ede4,
+                ],
+            ),
+            Self::Mist => palette(
+                "mist",
+                false,
+                [
+                    0xf1f5f9, 0xfafcfe, 0x2d3a49, 0x5f7085, 0x496e91, 0xc5d3e2, 0xe5ecf4,
+                ],
+            ),
+            Self::Lilac => palette(
+                "lilac",
+                false,
+                [
+                    0xf5f2f9, 0xfcfaff, 0x3c3249, 0x72627f, 0x795a98, 0xd4c8e0, 0xece5f4,
+                ],
+            ),
+            Self::Midnight => palette(
+                "midnight",
+                true,
+                [
+                    0x111e28, 0x1b2c38, 0xe4edf3, 0xa7bac7, 0x95ccd3, 0x506d80, 0x243947,
+                ],
+            ),
         }
     }
 }
@@ -82,11 +174,10 @@ fn decode(bytes: &[u8]) -> Option<Appearance> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     value.as_object()?;
     let mut appearance = Appearance {
-        theme: match value["theme"].as_str() {
-            Some("light") => Theme::Light,
-            Some("dark") => Theme::Dark,
-            _ => Theme::System,
-        },
+        theme: Theme::ALL
+            .into_iter()
+            .find(|theme| Some(theme.key()) == value["theme"].as_str())
+            .unwrap_or_default(),
         ..Default::default()
     };
     for (name, font) in [
@@ -194,6 +285,16 @@ pub fn save(
 pub struct Color(pub [u8; 3]);
 
 impl Color {
+    pub const fn hex(hex: u32) -> Self {
+        Self([(hex >> 16) as u8, (hex >> 8) as u8, hex as u8])
+    }
+
+    pub fn mix(self, other: Self, percent: u16) -> Self {
+        Self(std::array::from_fn(|i| {
+            ((u16::from(self.0[i]) * (100 - percent) + u16::from(other.0[i]) * percent) / 100) as u8
+        }))
+    }
+
     pub const fn rgb(self) -> COLORREF {
         let [r, g, b] = self.0;
         COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -212,6 +313,7 @@ impl Color {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
+    name: &'static str,
     pub chrome: Color,
     pub editor: Color,
     pub preview: Color,
@@ -219,6 +321,7 @@ pub struct Palette {
     pub muted: Color,
     pub border: Color,
     pub link: Color,
+    pub accent: Color,
     pub code: Color,
     pub selection: Color,
     pub selected_ink: Color,
@@ -229,6 +332,7 @@ pub struct Palette {
 }
 
 pub const LIGHT: Palette = Palette {
+    name: "light",
     chrome: Color([245, 247, 250]),
     editor: Color([255, 255, 255]),
     preview: Color([250, 251, 253]),
@@ -236,6 +340,7 @@ pub const LIGHT: Palette = Palette {
     muted: Color([101, 117, 129]),
     border: Color([199, 207, 217]),
     link: Color([26, 82, 166]),
+    accent: Color::hex(0x5356bd),
     code: Color([233, 238, 246]),
     selection: Color([164, 201, 251]),
     selected_ink: Color([20, 30, 48]),
@@ -246,6 +351,7 @@ pub const LIGHT: Palette = Palette {
 };
 
 pub const DARK: Palette = Palette {
+    name: "dark",
     chrome: Color([21, 25, 34]),
     editor: Color([27, 33, 46]),
     preview: Color([27, 33, 46]),
@@ -253,6 +359,7 @@ pub const DARK: Palette = Palette {
     muted: Color([168, 180, 202]),
     border: Color([83, 96, 122]),
     link: Color([152, 189, 255]),
+    accent: Color::hex(0xaeb8ff),
     code: Color([43, 52, 72]),
     selection: Color([61, 96, 151]),
     selected_ink: Color([243, 247, 255]),
@@ -261,6 +368,32 @@ pub const DARK: Palette = Palette {
     dark: true,
     high_contrast: false,
 };
+
+fn palette(name: &'static str, dark: bool, colors: [u32; 7]) -> Palette {
+    let [chrome, surface, ink, muted, accent, border, code] = colors.map(Color::hex);
+    Palette {
+        name,
+        chrome,
+        editor: surface,
+        preview: surface,
+        ink,
+        muted,
+        border,
+        accent,
+        link: if dark { accent } else { accent.mix(ink, 22) },
+        code,
+        selection: surface.mix(accent, 30),
+        selected_ink: ink,
+        canvas: if dark {
+            chrome.mix(Color::hex(0), 25)
+        } else {
+            chrome.mix(ink, 72)
+        },
+        matte: code,
+        dark,
+        high_contrast: false,
+    }
+}
 
 impl Palette {
     pub fn syntax(self, rgb: [u8; 3]) -> Color {
@@ -274,13 +407,11 @@ impl Palette {
     }
 
     pub fn key(self) -> &'static str {
-        if self.high_contrast {
-            "contrast"
-        } else if self.dark {
-            "dark"
-        } else {
-            "light"
-        }
+        self.name
+    }
+
+    pub fn high_contrast(self) -> bool {
+        self.high_contrast
     }
 }
 
@@ -300,6 +431,7 @@ pub fn resolve(theme: Theme) -> Palette {
     } && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
     if high_contrast {
         return Palette {
+            name: "contrast",
             chrome: Color::system(COLOR_BTNFACE),
             editor: Color::system(COLOR_WINDOW),
             preview: Color::system(COLOR_WINDOW),
@@ -307,6 +439,7 @@ pub fn resolve(theme: Theme) -> Palette {
             muted: Color::system(COLOR_WINDOWTEXT),
             border: Color::system(COLOR_WINDOWTEXT),
             link: Color::system(COLOR_HOTLIGHT),
+            accent: Color::system(COLOR_HIGHLIGHT),
             code: Color::system(COLOR_BTNFACE),
             selection: Color::system(COLOR_HIGHLIGHT),
             selected_ink: Color::system(COLOR_HIGHLIGHTTEXT),
@@ -316,28 +449,29 @@ pub fn resolve(theme: Theme) -> Palette {
             ..LIGHT
         };
     }
-    let dark = match theme {
-        Theme::Dark => true,
-        Theme::Light => false,
-        Theme::System => {
-            let mut light = 1_u32;
-            let mut length = size_of::<u32>() as u32;
-            // Match the existing WIMD Windows personalization preference.
-            let result = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                    w!("AppsUseLightTheme"),
-                    RRF_RT_REG_DWORD,
-                    None,
-                    Some((&raw mut light).cast()),
-                    Some(&mut length),
-                )
-            };
-            result.0 == 0 && light == 0
+    if theme == Theme::System {
+        let mut light = 1_u32;
+        let mut length = size_of::<u32>() as u32;
+        // Match the existing WIMD Windows personalization preference.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut light).cast()),
+                Some(&mut length),
+            )
+        };
+        if result.0 == 0 && light == 0 {
+            DARK
+        } else {
+            LIGHT
         }
-    };
-    if dark { DARK } else { LIGHT }
+    } else {
+        theme.palette()
+    }
 }
 
 struct Brushes {
@@ -345,13 +479,12 @@ struct Brushes {
     chrome: HBRUSH,
     paper: HBRUSH,
     border: HBRUSH,
-    selection: HBRUSH,
 }
 
 impl Drop for Brushes {
     fn drop(&mut self) {
         unsafe {
-            for brush in [self.chrome, self.paper, self.border, self.selection] {
+            for brush in [self.chrome, self.paper, self.border] {
                 let _ = DeleteObject(brush.into());
             }
         }
@@ -372,7 +505,6 @@ pub fn activate(palette: Palette) {
                     chrome: CreateSolidBrush(palette.chrome.rgb()),
                     paper: CreateSolidBrush(palette.editor.rgb()),
                     border: CreateSolidBrush(palette.border.rgb()),
-                    selection: CreateSolidBrush(palette.selection.rgb()),
                 }
             });
         }
@@ -423,6 +555,102 @@ pub fn control_color(dc: HDC, paper: bool) -> LRESULT {
 
 pub const BUTTON: WINDOW_STYLE = WINDOW_STYLE(BS_OWNERDRAW as u32 | WS_TABSTOP.0);
 
+pub fn watch_button(window: HWND) {
+    unsafe {
+        let _ = SetWindowSubclass(window, Some(button_mouse), 1, 0);
+    }
+}
+
+unsafe extern "system" fn button_mouse(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_MOUSEMOVE => {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut track);
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            WM_MOUSELEAVE => {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            BM_GETCHECK if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
+                return LRESULT(isize::from(GetWindowLongPtrW(window, GWLP_USERDATA) == 2));
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(window, Some(button_mouse), 1);
+            }
+            _ => (),
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+pub fn set_tab(window: HWND, active: bool) {
+    unsafe {
+        let previous = SetWindowLongPtrW(window, GWLP_USERDATA, if active { 2 } else { 1 });
+        if (previous == 2) != active {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+    }
+}
+
+pub fn ui_font(dpi: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -14 * dpi / 96,
+            0,
+            0,
+            0,
+            if bold {
+                FW_SEMIBOLD.0 as i32
+            } else {
+                FW_NORMAL.0 as i32
+            },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    }
+}
+
+pub fn fill(dc: HDC, rect: &RECT, color: Color) {
+    unsafe {
+        let brush = CreateSolidBrush(color.rgb());
+        FillRect(dc, rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+fn frame(dc: HDC, rect: &RECT, color: Color) {
+    unsafe {
+        let brush = CreateSolidBrush(color.rgb());
+        FrameRect(dc, rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+fn hovered(window: HWND) -> bool {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point).is_ok() && WindowFromPoint(point) == window }
+}
+
 pub fn paint_button(parameter: LPARAM) -> LRESULT {
     if parameter.0 == 0 {
         return LRESULT(0);
@@ -438,23 +666,39 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let mut label = [0_u16; 160];
     let count = unsafe { GetWindowTextW(item.hwndItem, &mut label) }.max(0) as usize;
     let font = unsafe { SendMessageW(item.hwndItem, WM_GETFONT, None, None) };
-    let fill = if pressed {
-        BRUSHES.with_borrow(|slot| {
-            slot.as_ref().map_or_else(
-                || unsafe { GetSysColorBrush(COLOR_HIGHLIGHT) },
-                |brushes| brushes.selection,
-            )
-        })
+    let tab = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
+    let selected = tab == 2;
+    let hover = !disabled && hovered(item.hwndItem);
+    let fill_color = if pressed || selected {
+        palette.selection
+    } else if hover {
+        palette.code
+    } else if tab != 0 {
+        palette.chrome
     } else {
-        brush(true)
+        palette.editor
     };
     unsafe {
         let saved = SaveDC(item.hDC);
-        FillRect(item.hDC, &item.rcItem, fill);
-        FrameRect(item.hDC, &item.rcItem, splitter());
+        fill(item.hDC, &item.rcItem, fill_color);
+        if focused || (tab == 0 && hover) {
+            frame(item.hDC, &item.rcItem, palette.accent);
+        } else if tab == 0 {
+            frame(item.hDC, &item.rcItem, palette.border);
+        }
+        if selected {
+            let dpi = GetDpiForWindow(item.hwndItem).max(96) as i32;
+            let area = RECT {
+                left: item.rcItem.left + 8 * dpi / 96,
+                right: item.rcItem.right - 8 * dpi / 96,
+                top: item.rcItem.bottom - 2 * dpi / 96,
+                bottom: item.rcItem.bottom,
+            };
+            fill(item.hDC, &area, palette.accent);
+        }
         let color = if disabled {
             palette.muted
-        } else if pressed {
+        } else if pressed || selected {
             palette.selected_ink
         } else {
             palette.ink
@@ -483,14 +727,133 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     LRESULT(1)
 }
 
+pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRESULT {
+    let item = unsafe { &*(parameter.0 as *const DRAWITEMSTRUCT) };
+    let palette = current();
+    let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
+    let px = |n| n * dpi / 96;
+    let focused = item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0;
+    let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+    let emphasized = focused || selected || !disabled && hovered(item.hwndItem);
+    let swatch = if palette.high_contrast() {
+        palette
+    } else if theme == Theme::System {
+        resolve(Theme::System)
+    } else {
+        theme.palette()
+    };
+    let rc = item.rcItem;
+    let chip = RECT {
+        left: rc.left + px(12),
+        top: rc.top + px(11),
+        right: rc.left + px(52),
+        bottom: rc.bottom - px(11),
+    };
+    fill(
+        item.hDC,
+        &rc,
+        if selected {
+            palette.code
+        } else {
+            palette.editor
+        },
+    );
+    frame(
+        item.hDC,
+        &rc,
+        if emphasized {
+            palette.accent
+        } else {
+            palette.border
+        },
+    );
+    if selected {
+        fill(
+            item.hDC,
+            &RECT {
+                right: rc.left + px(3),
+                ..rc
+            },
+            palette.accent,
+        );
+    }
+    fill(item.hDC, &chip, swatch.preview);
+    frame(item.hDC, &chip, swatch.border);
+    fill(
+        item.hDC,
+        &RECT {
+            top: chip.top + px(1),
+            bottom: chip.top + px(7),
+            left: chip.left + px(1),
+            right: chip.right - px(1),
+        },
+        swatch.accent,
+    );
+    fill(
+        item.hDC,
+        &RECT {
+            left: chip.left + px(7),
+            top: chip.top + px(13),
+            right: chip.right - px(7),
+            bottom: chip.top + px(15),
+        },
+        swatch.ink,
+    );
+    fill(
+        item.hDC,
+        &RECT {
+            left: chip.left + px(7),
+            top: chip.top + px(20),
+            right: chip.right - px(13),
+            bottom: chip.top + px(22),
+        },
+        swatch.muted,
+    );
+    unsafe {
+        let saved = SaveDC(item.hDC);
+        let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
+        if font.0 != 0 {
+            SelectObject(item.hDC, HGDIOBJ(font.0 as *mut _));
+        }
+        SetTextColor(
+            item.hDC,
+            if disabled { palette.muted } else { palette.ink }.rgb(),
+        );
+        SetBkMode(item.hDC, TRANSPARENT);
+        let mut title = theme.label().encode_utf16().collect::<Vec<_>>();
+        let mut bounds = RECT {
+            left: rc.left + px(62),
+            right: rc.right - px(10),
+            ..rc
+        };
+        DrawTextW(
+            item.hDC,
+            &mut title,
+            &mut bounds,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        if focused {
+            let outline = RECT {
+                left: rc.left + px(5),
+                top: rc.top + px(4),
+                right: rc.right - px(4),
+                bottom: rc.bottom - px(4),
+            };
+            let _ = DrawFocusRect(item.hDC, &outline);
+        }
+        let _ = RestoreDC(item.hDC, saved);
+    }
+    LRESULT(1)
+}
+
 pub fn window_frame(window: HWND) {
     let palette = current();
-    let caption = if palette.dark {
+    let caption = if !palette.high_contrast {
         palette.chrome.rgb().0
     } else {
         DWMWA_COLOR_DEFAULT
     };
-    let ink = if palette.dark {
+    let ink = if !palette.high_contrast {
         palette.ink.rgb().0
     } else {
         DWMWA_COLOR_DEFAULT

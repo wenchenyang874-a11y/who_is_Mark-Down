@@ -113,7 +113,7 @@ pub fn arrange(
     } else {
         0
     };
-    let bar = area.scale(31);
+    let bar = area.scale(42);
     let toggle_width = area.scale(68);
     let put = |control, x, y, width, height, display| unsafe {
         let _ = MoveWindow(control, x, y, width, height, true);
@@ -130,7 +130,8 @@ pub fn arrange(
             );
         }
     };
-    let button_width = (width - area.scale(4)).max(0) / 3;
+    let padding = area.scale(8);
+    let button_width = (width - 2 * padding).max(0) / 3;
     for (index, (button, selected)) in [
         (controls.workspace_tab, mode == SidebarMode::Workspace),
         (controls.recent_tab, mode == SidebarMode::Recent),
@@ -141,22 +142,13 @@ pub fn arrange(
     {
         put(
             button,
-            index as i32 * button_width + 2,
-            1,
-            button_width,
-            bar - 2,
+            index as i32 * button_width + padding,
+            area.scale(6),
+            (button_width - area.scale(3)).max(0),
+            area.scale(29),
             drawn,
         );
-        handle(
-            button,
-            BM_SETCHECK,
-            if selected {
-                BST_CHECKED.0 as usize
-            } else {
-                BST_UNCHECKED.0 as usize
-            },
-            0,
-        );
+        crate::appearance::set_tab(button, selected);
     }
     for (tree, selected) in [
         (controls.workspace, mode == SidebarMode::Workspace),
@@ -165,14 +157,21 @@ pub fn arrange(
     ] {
         put(
             tree,
-            0,
+            padding,
             bar,
-            width,
-            (area.height - footer - bar).max(0),
+            (width - 2 * padding).max(0),
+            (area.height - footer - bar - area.scale(7)).max(0),
             drawn && selected,
         );
     }
-    put(controls.toggle, 0, 0, toggle_width, bar - 2, !drawn);
+    put(
+        controls.toggle,
+        padding,
+        area.scale(6),
+        toggle_width - padding,
+        area.scale(29),
+        !drawn,
+    );
     if drawn && !narrow {
         width + area.scale(4)
     } else {

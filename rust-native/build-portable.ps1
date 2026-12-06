@@ -80,6 +80,23 @@ try {
     $null = Resolve-VerifiedFile (Join-Path $destination 'Scintilla.dll') '15E48BD363335C63BE69CC0709E5275E301E122F44AD18390F4D16047657DBC9'
     $null = Resolve-VerifiedFile (Join-Path $helpers 'typst.exe') '081217A463ADB006F8894B44227FE4B9C9E91FC85F5463D5948E8370DB9BB31E'
     $null = Resolve-VerifiedFile (Join-Path $helpers 'mmdr.exe') '4040E3828440E56B2B54FF5BDB2570FFF91AC1A60C4A49F25F713D9CDDFC2CE9'
+    $fontSource = Join-Path $PSScriptRoot '../assets/fonts'
+    $fontTarget = Join-Path $destination 'fonts'
+    New-Item -ItemType Directory -Path $fontTarget | Out-Null
+    $fontFiles = @{
+        'lxgw-wenkai/LXGWWenKai-Regular.ttf' = '2D73EEA94AD808999D90C0000C239A84A33B09D4BC6AB6C5B8BBF1EDA8A7FC8B'
+        'jetbrains-mono/JetBrainsMono-Regular.ttf' = 'A0BF60EF0F83C5ED4D7A75D45838548B1F6873372DFAC88F71804491898D138F'
+    }
+    foreach ($relative in $fontFiles.Keys) {
+        $verified = Resolve-VerifiedFile (Join-Path $fontSource $relative) $fontFiles[$relative]
+        $parent = Split-Path $relative -Parent
+        $target = Join-Path $fontTarget $parent
+        New-Item -ItemType Directory -Path $target | Out-Null
+        Copy-Item -LiteralPath $verified -Destination $target
+        Copy-Item -LiteralPath (Join-Path $fontSource "$parent/OFL.txt") -Destination $target
+    }
+    Copy-Item -LiteralPath (Join-Path $fontSource 'README.md') -Destination $fontTarget
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../assets/app.ico') -Destination $destination
     Copy-Item -LiteralPath '.\target\release\wimd-native-probe.exe' -Destination $destination
     Write-Output $destination
 } finally {

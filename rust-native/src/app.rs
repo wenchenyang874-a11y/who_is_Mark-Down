@@ -1221,7 +1221,6 @@ fn apply_appearance(value: Appearance, operation: Option<u64>, cause: &'static s
         if preview_changed {
             if let Some(renderer) = app.renderer.as_mut()
                 && let Err(error) = renderer.set_font(&app.appearance.preview) {
-                app.renderer = None;
                 app.diagnostics.log.event("appearance_preview_font_failed", json!({"operation": operation, "hresult": error.code().0}));
             }
             app.preview_frame = Frame::default();
@@ -2057,10 +2056,7 @@ pub fn refresh_title() {
             .map_or_else(|| "未命名".into(), |name| name.to_string_lossy());
         Some((
             app.window.host,
-            format!(
-                "{name}{} - WIMD 原生便携原型",
-                if dirty { " *" } else { "" }
-            ),
+            format!("{name}{} - WIMD", if dirty { " *" } else { "" }),
         ))
     }) else {
         return;
