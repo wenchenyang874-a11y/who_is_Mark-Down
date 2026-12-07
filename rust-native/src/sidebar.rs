@@ -285,13 +285,9 @@ pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
     }
     let item = unsafe { &mut *pointer.cast::<NMTVCUSTOMDRAW>() };
     match item.nmcd.dwDrawStage {
-        CDDS_PREPAINT => {
-            let mut bounds = RECT::default();
-            if unsafe { GetClientRect(item.nmcd.hdr.hwndFrom, &mut bounds) }.is_ok() {
-                appearance::fill(item.nmcd.hdc, &bounds, palette.navigation());
-            }
-            CDRF_NOTIFYITEMDRAW
-        }
+        // TreeView can issue an item-only paint after selection or scrolling.
+        // Clearing the client here would erase rows it will not call us for.
+        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
         CDDS_ITEMPREPAINT => {
             let tree = item.nmcd.hdr.hwndFrom;
             let row = HTREEITEM(item.nmcd.dwItemSpec as isize);
@@ -330,27 +326,18 @@ fn paint_row(
         cchTextMax: label.len() as i32,
         ..Default::default()
     };
-    let mut rect = RECT::default();
-    unsafe {
-        std::ptr::addr_of_mut!(rect)
-            .cast::<HTREEITEM>()
-            .write_unaligned(row);
-    }
     if handle(
         tree,
         TVM_GETITEMW,
         0,
         std::ptr::from_mut(&mut item) as isize,
     ) == 0
-        || handle(
-            tree,
-            TVM_GETITEMRECT,
-            1,
-            std::ptr::from_mut(&mut rect) as isize,
-        ) == 0
     {
         return false;
     }
+    let Some(mut rect) = item_bounds(tree, row) else {
+        return false;
+    };
     let Some(area) = Geometry::of(tree) else {
         return false;
     };
@@ -438,6 +425,41 @@ fn paint_row(
     true
 }
 
+fn item_bounds(tree: HWND, row: HTREEITEM) -> Option<RECT> {
+    if id(row) == 0 {
+        return None;
+    }
+    let mut bounds = RECT::default();
+    unsafe {
+        std::ptr::addr_of_mut!(bounds)
+            .cast::<HTREEITEM>()
+            .write_unaligned(row);
+    }
+    (handle(
+        tree,
+        TVM_GETITEMRECT,
+        1,
+        std::ptr::from_mut(&mut bounds) as isize,
+    ) != 0)
+        .then_some(bounds)
+}
+
+fn repaint_row(tree: HWND, row: HTREEITEM) {
+    let Some(bounds) = item_bounds(tree, row) else {
+        return;
+    };
+    let mut area = RECT::default();
+    unsafe {
+        if GetClientRect(tree, &mut area).is_ok() {
+            area.top = area.top.max(bounds.top);
+            area.bottom = area.bottom.min(bounds.bottom);
+            if area.top < area.bottom {
+                let _ = InvalidateRect(Some(tree), Some(&area), false);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn row_hover(
     tree: HWND,
     msg: u32,
@@ -455,17 +477,17 @@ unsafe extern "system" fn row_hover(
                 };
                 let hit = pointer_hit(tree, pt);
                 let row = (hit.hItem.0 != 0).then_some((tree, hit.hItem));
-                let changed = HOT_ROW.with(|current| {
-                    let previous = current.get().map(|(hwnd, item, _)| (hwnd, item));
-                    if previous == row {
-                        return false;
-                    }
-                    current.set(row.map(|(hwnd, item)| (hwnd, item, Instant::now())));
-                    true
-                });
+                let previous = HOT_ROW.with(Cell::get).map(|(hwnd, item, _)| (hwnd, item));
+                let changed = previous != row;
                 if changed {
-                    let _ = InvalidateRect(Some(tree), None, false);
-                    if row.is_some() {
+                    HOT_ROW.with(|current| {
+                        current.set(row.map(|(hwnd, item)| (hwnd, item, Instant::now())))
+                    });
+                    if let Some((owner, item)) = previous {
+                        repaint_row(owner, item);
+                    }
+                    if let Some((owner, item)) = row {
+                        repaint_row(owner, item);
                         SetTimer(Some(tree), HOVER_TIMER, 16, None);
                     }
                 }
@@ -504,25 +526,30 @@ unsafe extern "system" fn row_hover(
                 }
             }
             WM_TIMER if wparam.0 == HOVER_TIMER => {
-                let _ = InvalidateRect(Some(tree), None, false);
-                if HOT_ROW.with(Cell::get).is_none_or(|(owner, _, started)| {
-                    owner != tree || started.elapsed() >= HOVER_DURATION
-                }) {
+                let active = HOT_ROW
+                    .with(Cell::get)
+                    .filter(|(owner, _, _)| *owner == tree);
+                if let Some((_, item, _)) = active {
+                    repaint_row(tree, item);
+                }
+                if active.is_none_or(|(_, _, started)| started.elapsed() >= HOVER_DURATION) {
                     let _ = KillTimer(Some(tree), HOVER_TIMER);
                 }
                 return LRESULT(0);
             }
             WM_MOUSELEAVE | WM_NCDESTROY => {
                 let _ = KillTimer(Some(tree), HOVER_TIMER);
-                HOT_ROW.with(|state| {
-                    if state.get().is_some_and(|(window, _, _)| window == tree) {
+                let previous = HOT_ROW.with(|state| {
+                    let previous = state.get().filter(|(window, _, _)| *window == tree);
+                    if previous.is_some() {
                         state.set(None);
                     }
+                    previous
                 });
                 if msg == WM_NCDESTROY {
                     let _ = RemoveWindowSubclass(tree, Some(row_hover), 1);
-                } else {
-                    let _ = InvalidateRect(Some(tree), None, false);
+                } else if let Some((_, row, _)) = previous {
+                    repaint_row(tree, row);
                 }
             }
             _ => {}
@@ -978,9 +1005,9 @@ pub unsafe fn notification(raw: *mut NMHDR) {
     if header.code == TVN_SELCHANGEDW
         && matches!(header.idFrom, WORKSPACE_TREE | RECENT_TREE | OUTLINE_TREE)
     {
-        unsafe {
-            let _ = InvalidateRect(Some(header.hwndFrom), None, false);
-        }
+        let change = unsafe { &*raw.cast::<NMTREEVIEWW>() };
+        repaint_row(header.hwndFrom, change.itemOld.hItem);
+        repaint_row(header.hwndFrom, change.itemNew.hItem);
         return;
     }
     let action = STATE.with(|state| {
@@ -1343,6 +1370,14 @@ fn id(item: HTREEITEM) -> usize {
 }
 
 fn clear(tree: HWND) {
+    HOT_ROW.with(|hot| {
+        if hot.get().is_some_and(|(owner, _, _)| owner == tree) {
+            hot.set(None);
+            unsafe {
+                let _ = KillTimer(Some(tree), HOVER_TIMER);
+            }
+        }
+    });
     handle(tree, TVM_DELETEITEM, 0, TVI_ROOT.0);
 }
 

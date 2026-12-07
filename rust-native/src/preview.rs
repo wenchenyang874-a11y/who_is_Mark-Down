@@ -38,6 +38,7 @@ pub struct Preview {
     typography: Typography,
     surface: Option<Surface>,
     layouts: RefCell<TextCache>,
+    picture_slots: RefCell<HashMap<(Graphic, bool), (f32, f32)>>,
 }
 
 struct Typography {
@@ -77,6 +78,7 @@ pub struct Scene<'a> {
     pub revision: Option<u64>,
     pub visible_rows: &'a [usize],
     pub start: usize,
+    pub offset: f32,
     pub folded: &'a HashSet<String>,
     pub details: &'a HashSet<usize>,
     pub images: &'a HashMap<Graphic, Option<Pixels>>,
@@ -124,6 +126,8 @@ pub struct Frame {
     pub layout_hits: usize,
     pub graphics_drawn: usize,
     pub assets_pending: usize,
+    pub row_extents: Vec<(usize, f32)>,
+    pub content_fits: bool,
     hits: Vec<Hit>,
     text_hits: Vec<TextHit>,
     pictures: Vec<PictureHit>,
@@ -229,7 +233,7 @@ impl Frame {
         self.keyboard.extend(
             self.hits
                 .iter()
-                .filter(|hit| hit.bounds.top < viewport_height)
+                .filter(|hit| hit.bounds.bottom > 0.0 && hit.bounds.top < viewport_height)
                 .map(|hit| Hit {
                     bounds: hit.bounds,
                     target: hit.target.clone(),
@@ -238,7 +242,11 @@ impl Frame {
         self.keyboard.extend(
             self.pictures
                 .iter()
-                .filter(|hit| hit.link.is_none() && hit.bounds.top < viewport_height)
+                .filter(|hit| {
+                    hit.link.is_none()
+                        && hit.bounds.bottom > 0.0
+                        && hit.bounds.top < viewport_height
+                })
                 .map(|hit| Hit {
                     bounds: hit.bounds,
                     target: Interaction::Picture(hit.graphic.clone()),
@@ -259,6 +267,7 @@ impl Frame {
                 }
                 .is_ok()
                     && hit.bounds.top + metric.top < viewport_height
+                    && hit.bounds.top + metric.top + metric.height > 0.0
                 {
                     let bounds = D2D_RECT_F {
                         left: hit.x + metric.left,
@@ -434,6 +443,7 @@ impl Preview {
                 typography,
                 surface: None,
                 layouts: RefCell::new(TextCache::default()),
+                picture_slots: RefCell::default(),
             })
         }
     }
@@ -559,6 +569,7 @@ impl Preview {
     }
 
     pub fn drop_images(&mut self) {
+        self.picture_slots.get_mut().clear();
         if let Some(surface) = self.surface.as_mut() {
             surface.bitmaps.get_mut().clear();
         }
@@ -672,7 +683,8 @@ impl Preview {
             size.width as f32 * 96.0 / dpi,
             size.height as f32 * 96.0 / dpi,
         )
-        .with_width_limit(740.0);
+        .with_width_limit(740.0)
+        .with_offset(scene.offset);
         let mut frame = Frame {
             selection: scene.selection,
             ..Frame::default()
@@ -713,8 +725,25 @@ impl Preview {
             };
             if let BlockContent::Graphic { graphic, .. } = &block.content {
                 let asset = scene.images.get(graphic);
-                if let Some(Some(pixels)) = asset {
-                    let bounds = surface.image(graphic, pixels, x, y, width)?;
+                let pixels = asset.and_then(Option::as_ref);
+                let formula = matches!(graphic, Graphic::Math { .. });
+                let margin = if formula { 14.0 } else { 0.0 };
+                let (slot_width, slot_height) = self.graphic_slot(graphic, pixels, width, false);
+                let left = if formula {
+                    x + (width - slot_width) / 2.0
+                } else {
+                    x
+                };
+                let slot = D2D_RECT_F {
+                    left,
+                    top: y + margin,
+                    right: left + slot_width,
+                    bottom: y + margin + slot_height,
+                };
+                if let Some(pixels) = pixels {
+                    let bounds =
+                        fit_graphic(slot, (pixels.natural_width, pixels.natural_height), formula);
+                    surface.draw_bitmap(&surface.bitmap(graphic, pixels)?, &bounds);
                     if crate::images::viewable(graphic) {
                         frame.pictures.push(PictureHit {
                             bounds,
@@ -722,30 +751,23 @@ impl Preview {
                             link: None,
                         });
                     }
-                    flow.advance_with_gap(bounds.bottom - bounds.top, gap);
                     frame.graphics_drawn += 1;
                 } else {
                     let pending = asset.is_none();
-                    let (kind, height) = match graphic {
-                        Graphic::Math { .. } => (0, 40.0),
-                        Graphic::Image(_) => (1, 84.0),
-                        Graphic::Mermaid(_) => (2, 84.0),
+                    let kind = match graphic {
+                        Graphic::Math { .. } => 0,
+                        Graphic::Image(_) => 1,
+                        Graphic::Mermaid(_) => 2,
                     };
-                    let bounds = D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + width.min(220.0),
-                        bottom: y + height,
-                    };
-                    surface.asset_placeholder(bounds);
+                    surface.asset_placeholder(slot);
                     unsafe {
                         surface
                             .target
-                            .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+                            .PushAxisAlignedClip(&slot, D2D1_ANTIALIAS_MODE_ALIASED);
                         surface.target.DrawTextLayout(
                             Vector2 {
-                                X: x + 10.0,
-                                Y: y + (height - 20.0) / 2.0,
+                                X: slot.left + 10.0,
+                                Y: slot.top + (slot_height - 20.0) / 2.0,
                             },
                             &typography.asset_labels[kind + if pending { 0 } else { 3 }],
                             &surface.muted,
@@ -754,8 +776,9 @@ impl Preview {
                         surface.target.PopAxisAlignedClip();
                     }
                     frame.assets_pending += usize::from(pending);
-                    flow.advance_with_gap(height, gap);
                 }
+                flow.advance_with_gap(slot_height + 2.0 * margin, gap);
+                frame.row_extents.push((row, flow.cursor() - y));
                 frame.count += 1;
                 continue;
             }
@@ -1175,9 +1198,15 @@ impl Preview {
                     flow.advance_with_gap(height, gap);
                 }
             }
+            frame.row_extents.push((row, flow.cursor() - y));
             frame.count += 1;
         }
-        frame.keyboard_targets(size.height as f32 * 96.0 / dpi);
+        let height = size.height as f32 * 96.0 / dpi;
+        frame.content_fits = start == 0
+            && scene.offset == 0.0
+            && frame.count == scene.visible_rows.len()
+            && flow.cursor() <= height;
+        frame.keyboard_targets(height);
         if let Some(hit) = scene
             .keyboard_index
             .and_then(|index| frame.keyboard.get(index))
@@ -1189,6 +1218,34 @@ impl Preview {
             }
         }
         Ok(frame)
+    }
+
+    fn graphic_slot(
+        &self,
+        graphic: &Graphic,
+        pixels: Option<&Pixels>,
+        width: f32,
+        inline: bool,
+    ) -> (f32, f32) {
+        let math = matches!(graphic, Graphic::Math { .. });
+        let natural = pixels.map(|pixels| (pixels.natural_width, pixels.natural_height));
+        let size = if math {
+            natural.unwrap_or(if inline { (42.0, 13.0) } else { (158.0, 40.0) })
+        } else {
+            // Once a picture occupies a visible slot, use that footprint for
+            // the rest of the document visit, including during cache eviction.
+            let mut slots = self.picture_slots.borrow_mut();
+            *slots.entry((graphic.clone(), inline)).or_insert_with(|| {
+                natural.unwrap_or(if inline { (72.0, 40.0) } else { (340.0, 204.0) })
+            })
+        };
+        let maximum = if inline {
+            if math { 96.0 } else { 64.0 }
+        } else {
+            f32::INFINITY
+        };
+        let scale = (width / size.0).min(maximum / size.1).min(1.0);
+        ((size.0 * scale).max(1.0), (size.1 * scale).max(1.0))
     }
 
     fn measure(
@@ -1280,25 +1337,14 @@ impl Preview {
             for item in &rich.graphics {
                 let range = offsets.range(&item.display);
                 let asset = images.get(&item.graphic);
-                let (width, height, bitmap) = match asset {
-                    Some(Some(pixels)) => {
-                        let maximum = if matches!(item.graphic, Graphic::Math { .. }) {
-                            96.0
-                        } else {
-                            64.0
-                        };
-                        let scale = (spec.width / pixels.natural_width)
-                            .min(maximum / pixels.natural_height)
-                            .min(1.0);
-                        (
-                            (pixels.natural_width * scale).max(1.0),
-                            (pixels.natural_height * scale).max(1.0),
-                            Some(surface.bitmap(&item.graphic, pixels)?),
-                        )
-                    }
-                    Some(None) => continue,
-                    None => (spec.width.min(42.0), 13.0, None),
-                };
+                if matches!(item.graphic, Graphic::Math { .. }) && matches!(asset, Some(None)) {
+                    continue;
+                }
+                let pixels = asset.and_then(Option::as_ref);
+                let (width, height) = self.graphic_slot(&item.graphic, pixels, spec.width, true);
+                let bitmap = pixels
+                    .map(|pixels| surface.bitmap(&item.graphic, pixels))
+                    .transpose()?;
                 let object: IDWriteInlineObject = InlineBox { width, height }.into();
                 unsafe {
                     layout.SetInlineObject(&object, range)?;
@@ -1309,7 +1355,8 @@ impl Preview {
                     height,
                     asset.is_none(),
                     bitmap,
-                    (asset.is_some() && crate::images::viewable(&item.graphic)).then(|| {
+                    pixels.map(|pixels| (pixels.natural_width, pixels.natural_height)),
+                    (pixels.is_some() && crate::images::viewable(&item.graphic)).then(|| {
                         let link = links
                             .iter()
                             .find(|(link, _)| link.contains(&range.startPosition))
@@ -1326,20 +1373,21 @@ impl Preview {
         let code_backgrounds = inline_code_bounds(&layout, &code_ranges, spec.width)?;
         bytes += code_backgrounds.len() * size_of::<D2D_RECT_F>();
         let mut graphics = Vec::with_capacity(placements.len());
-        for (position, width, height, pending, bitmap, picture) in placements {
+        for (position, width, height, pending, bitmap, natural, picture) in placements {
             let (mut x, mut y) = (0.0, 0.0);
             let mut metric = DWRITE_HIT_TEST_METRICS::default();
             unsafe {
                 layout.HitTestTextPosition(position, false, &mut x, &mut y, &mut metric)?;
             }
             let top = metric.top + (metric.height - height).max(0.0) / 2.0;
+            let slot = D2D_RECT_F {
+                left: metric.left,
+                top,
+                right: metric.left + width,
+                bottom: top + height,
+            };
             graphics.push(InlineGraphic {
-                bounds: D2D_RECT_F {
-                    left: metric.left,
-                    top,
-                    right: metric.left + width,
-                    bottom: top + height,
-                },
+                bounds: natural.map_or(slot, |size| fit_graphic(slot, size, false)),
                 bitmap,
                 pending,
                 picture,
@@ -1687,26 +1735,24 @@ impl Surface {
             }
         }
     }
+}
 
-    fn image(
-        &self,
-        key: &Graphic,
-        pixels: &Pixels,
-        x: f32,
-        y: f32,
-        width: f32,
-    ) -> Result<D2D_RECT_F> {
-        let bitmap = self.bitmap(key, pixels)?;
-        let width = width.min(pixels.natural_width);
-        let height = width * pixels.natural_height / pixels.natural_width;
-        let bounds = D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
+fn fit_graphic(slot: D2D_RECT_F, size: (f32, f32), centered: bool) -> D2D_RECT_F {
+    let available = (slot.right - slot.left, slot.bottom - slot.top);
+    let scale = (available.0 / size.0).min(available.1 / size.1).min(1.0);
+    let (width, height) = (size.0 * scale, size.1 * scale);
+    let left = slot.left
+        + if centered {
+            (available.0 - width) / 2.0
+        } else {
+            0.0
         };
-        self.draw_bitmap(&bitmap, &bounds);
-        Ok(bounds)
+    let top = slot.top + (available.1 - height) / 2.0;
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 

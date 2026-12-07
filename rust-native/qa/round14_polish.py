@@ -64,11 +64,17 @@ def exercise(exe, out):
         shot(host, out / "formula-transparent.png")
         repaint(preview)
         image = preview_picture(host, preview, out / "formula-transparent.png")
-        patch = image.crop((24, 21, 100, 43))
+        scale = USER32.GetDpiForWindow(preview) / 96
+        mid = image.width // 2
+        patch = image.crop((mid - round(40 * scale), round(34 * scale),
+                            mid + round(40 * scale), round(65 * scale)))
         colors = {color: count for count, color in patch.getcolors(patch.width * patch.height)}
         background = image.getpixel((1, 1))
         assert colors.get(background, 0) / (patch.width * patch.height) > 0.8
         assert any(min(color) > 150 for color in colors) and (255, 255, 255) not in colors
+        ink_columns = [x for x in range(patch.width)
+                       if any(min(patch.getpixel((x, y))) > 150 for y in range(patch.height))]
+        assert abs((min(ink_columns) + max(ink_columns)) / 2 - patch.width / 2) < 4 * scale
 
         command(host, 152)
         tree = USER32.GetDlgItem(host, 156)

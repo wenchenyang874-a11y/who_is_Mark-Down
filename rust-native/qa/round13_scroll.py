@@ -62,8 +62,8 @@ def exercise(exe, out):
     try:
         wait_until(lambda: event(log, "preview_first_draw"), child)
         # A single wheel burst skips beyond both previous prefetch margins.
-        message(preview, 0x020A, (-4800 & 0xffff) << 16)
-        wait_until(lambda: event(log, "preview_scroll_mapped", lambda row: row["details"]["row"] == 120), child)
+        message(preview, 0x020A, (-5100 & 0xffff) << 16)
+        wait_until(lambda: event(log, "preview_scroll_mapped", lambda row: 100 <= row["details"]["row"] <= 120), child)
         repaint(preview)
         wait_until(lambda: event(log, "preview_assets_pending", lambda row: row["details"]["count"] > 0), child)
         wait_until(lambda: event(log, "preview_graphics_drawn", lambda row: row["details"]["count"] == 3), child)
@@ -73,8 +73,8 @@ def exercise(exe, out):
         resolved = [row for row in records(log) if row["stage"] == "graphic_resolved"]
         assert sum(row["details"]["kind"] == "math" and row["details"]["result"] is None
                    for row in resolved) == 2
-        message(preview, 0x020A, (4800 & 0xffff) << 16)
-        message(preview, 0x020A, (-4800 & 0xffff) << 16)
+        message(preview, 0x020A, (5100 & 0xffff) << 16)
+        message(preview, 0x020A, (-5100 & 0xffff) << 16)
         repaint(preview)
         assert len([row for row in records(log) if row["stage"] == "graphic_resolved"]) == len(resolved)
 

@@ -320,6 +320,15 @@ impl ViewportFlow {
         self
     }
 
+    pub fn with_offset(mut self, offset: f32) -> Self {
+        self.top -= offset;
+        self
+    }
+
+    pub fn cursor(&self) -> f32 {
+        self.top
+    }
+
     pub fn position(&self, indent: u16) -> Option<(f32, f32, f32)> {
         if self.top >= self.height {
             return None;

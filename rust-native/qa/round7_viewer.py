@@ -181,6 +181,19 @@ def exercise(exe, output):
         assert navigator_box(jumped) != navigator_box(navigator_panned)
         assert "125%" in status_text()
         evidence["navigator_click_jumps_without_changing_zoom"] = True
+        left, top, right, bottom = navigator_box(jumped)
+        center_x, center_y = (left + right) // 2, (top + bottom) // 2
+        message(canvas, 0x0201, 1, pack(center_x, center_y))
+        message(canvas, 0x0200, 1, pack(center_x + round(58 * scale), center_y + round(27 * scale)))
+        repaint(canvas)
+        dragged = preview_picture(window, canvas, output / "image-navigator-dragged.png")
+        assert navigator_box(dragged)[0] > left + round(36 * scale)
+        message(canvas, 0x0202, 0, pack(center_x + round(75 * scale), center_y + round(28 * scale)))
+        repaint(canvas)
+        released = preview_picture(window, canvas, output / "image-navigator-released.png")
+        assert navigator_box(released)[0] > navigator_box(dragged)[0]
+        assert "125%" in status_text()
+        evidence["navigator_drag_moves_selection_before_release"] = True
 
         for id, target in [(305, output / "副本.png"), (306, output / "透明 PNG.png")]:
             previous = event(log, "picture_save_finished")

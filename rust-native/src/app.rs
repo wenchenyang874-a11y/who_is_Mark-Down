@@ -41,6 +41,8 @@ thread_local! {
     pub static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+pub const PREVIEW_SCROLL_STEPS: usize = 64;
+
 pub struct App {
     pub window: Window,
     pub find: find_bar::State,
@@ -49,6 +51,11 @@ pub struct App {
     pub renderer: Option<Preview>,
     pub layout: Layout,
     pub preview_start: usize,
+    pub preview_offset: f32,
+    preview_extents: HashMap<usize, f32>,
+    pub preview_size_key: (u32, i32),
+    pub preview_height: f32,
+    pub preview_fits: bool,
     pub visible_rows: Vec<usize>,
     pub folded: HashSet<String>,
     pub details: HashSet<usize>,
@@ -71,7 +78,6 @@ pub struct App {
     pub show_preview: bool,
     pub suppress_scroll: bool,
     pub editor_line: usize,
-    pub wheel_remainder: i32,
     pub assets: Assets,
     originals: images::Originals,
     picture_copy: Option<(u64, u64)>,
@@ -145,6 +151,11 @@ impl App {
             renderer: None,
             layout: Layout::default(),
             preview_start: 0,
+            preview_offset: 0.0,
+            preview_extents: HashMap::new(),
+            preview_size_key: (0, 0),
+            preview_height: 1.0,
+            preview_fits: false,
             visible_rows: Vec::new(),
             folded: HashSet::new(),
             details: HashSet::new(),
@@ -167,7 +178,6 @@ impl App {
             show_preview: true,
             suppress_scroll: false,
             editor_line: 0,
-            wheel_remainder: 0,
             assets: Assets::default(),
             originals: images::Originals::default(),
             picture_copy: None,
@@ -220,10 +230,87 @@ impl App {
         self.visible_rows = self
             .layout
             .visible_rows_with_details(&self.folded, &self.details);
-        self.preview_start = self.visible_anchor(self.preview_start);
+        let anchor = self.visible_anchor(self.preview_start);
+        if anchor != self.preview_start {
+            self.preview_offset = 0.0;
+        }
+        self.preview_start = anchor;
+        self.preview_extents.clear();
+        self.preview_fits = false;
         self.assets.replan();
         self.preview_frame = Frame::default();
         self.preview_keyboard = None;
+    }
+
+    fn preview_rank(&self) -> usize {
+        self.visible_rows
+            .partition_point(|&row| row < self.preview_start)
+            .min(self.visible_rows.len().saturating_sub(1))
+    }
+
+    fn preview_extent(&self, rank: usize) -> f32 {
+        let row = self.visible_rows[rank];
+        self.preview_extents.get(&row).copied().unwrap_or_else(|| {
+            match &self.layout.blocks()[row].content {
+                BlockContent::Graphic {
+                    graphic: Graphic::Math { .. },
+                    ..
+                } => 82.0,
+                BlockContent::Graphic { .. } => 218.0,
+                BlockContent::Code { .. } => 110.0,
+                _ => 34.0,
+            }
+        })
+    }
+
+    fn last_preview_offset(&self) -> f32 {
+        self.visible_rows
+            .last()
+            .and_then(|row| self.preview_extents.get(row))
+            .map_or(0.0, |&extent| {
+                (extent - self.preview_height + 22.0).clamp(0.0, (extent - 1.0).max(0.0))
+            })
+    }
+
+    pub fn preview_scroll_state(&self) -> (usize, usize, usize) {
+        let page = self.drawn_blocks.max(1) * PREVIEW_SCROLL_STEPS;
+        let Some(last) = self.visible_rows.len().checked_sub(1) else {
+            return (0, 0, page);
+        };
+        if self.preview_fits && self.preview_start == 0 && self.preview_offset == 0.0 {
+            return (0, 0, page);
+        }
+        let rank = self.preview_rank();
+        let fraction = |offset: f32, rank: usize| {
+            (PREVIEW_SCROLL_STEPS as f32 * offset / self.preview_extent(rank))
+                .round()
+                .clamp(0.0, (PREVIEW_SCROLL_STEPS - 1) as f32) as usize
+        };
+        let start = rank * PREVIEW_SCROLL_STEPS + fraction(self.preview_offset, rank);
+        let maximum = last * PREVIEW_SCROLL_STEPS + fraction(self.last_preview_offset(), last);
+        (start.min(maximum), maximum, page)
+    }
+
+    pub fn record_preview_geometry(&mut self, frame: &Frame) -> bool {
+        self.preview_extents
+            .extend(frame.row_extents.iter().copied());
+        self.preview_fits = frame.content_fits;
+        let Some(&first) = self.preview_extents.get(&self.preview_start) else {
+            return false;
+        };
+        let clamped = self.preview_offset.min((first - 1.0).max(0.0));
+        let changed = clamped != self.preview_offset;
+        self.preview_offset = clamped;
+        changed
+    }
+
+    pub fn update_preview_size(&mut self, width: u32, dpi: i32, height: f32) {
+        self.preview_height = height;
+        if self.preview_size_key != (width, dpi) {
+            self.preview_size_key = (width, dpi);
+            self.preview_extents.clear();
+            self.preview_fits = false;
+        }
     }
 
     pub fn ready_for_input(&self) {
@@ -663,6 +750,9 @@ fn apply_text(
         app.saving_old_revision = None;
         app.layout = Layout::default();
         app.preview_start = 0;
+        app.preview_offset = 0.0;
+        app.preview_extents.clear();
+        app.preview_fits = false;
         app.visible_rows.clear();
         app.folded.clear();
         app.details.clear();
@@ -775,6 +865,7 @@ pub fn receive_work() {
                     }
                     let anchor = app.layout.blocks().get(app.preview_start).map_or(app.editor_line, |block| block.source.start_line);
                     app.preview_start = layout.row_at_line(anchor);
+                    app.preview_offset = 0.0;
                     app.diagnostics.log.event("markdown_parsed", json!({"revision": revision, "blocks": layout.blocks().len(), "parse_ms": elapsed_ms}));
                     app.folded.retain(|anchor| layout.heading_for_anchor(anchor).is_some());
                     app.details.retain(|row| app.layout.blocks().get(*row).zip(layout.blocks().get(*row)).is_some_and(|(old, new)| old == new));
@@ -1276,6 +1367,8 @@ fn apply_appearance(
         }
         app.appearance = value;
         if preview_changed {
+            app.preview_extents.clear();
+            app.preview_fits = false;
             if let Some(renderer) = app.renderer.as_mut()
                 && let Err(error) = renderer.set_font(&app.appearance.preview) {
                 app.diagnostics.log.event("appearance_preview_font_failed", json!({"operation": operation, "hresult": error.code().0}));
@@ -1423,6 +1516,7 @@ pub fn editor_scrolled() {
             return Some(false);
         }
         app.preview_start = row;
+        app.preview_offset = 0.0;
         app.preview_frame = Frame::default();
         app.diagnostics
             .log
@@ -1452,6 +1546,7 @@ fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
         let previously_folded = app.folded.len();
         app.layout.reveal(line, &mut app.folded);
         app.preview_start = app.layout.row_at_line(line);
+        app.preview_offset = 0.0;
         app.layout.reveal_details(app.preview_start, &mut app.details);
         app.update_preview_rows();
         app.diagnostics.log.event(
@@ -1491,48 +1586,72 @@ fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
 }
 
 pub fn wheel(delta: i16) {
-    let ticks = APP.with_borrow_mut(|slot| {
-        let Some(app) = slot.as_mut() else { return 0 };
-        app.wheel_remainder += i32::from(delta);
-        let ticks = app.wheel_remainder / 120;
-        app.wheel_remainder %= 120;
-        ticks
+    move_preview(|app, origin, maximum| {
+        let mut rank = origin;
+        let mut offset = app.preview_offset - f32::from(delta) * 0.8;
+        while offset < 0.0 && rank > 0 {
+            rank -= 1;
+            offset += app.preview_extent(rank);
+        }
+        while rank < maximum && offset >= app.preview_extent(rank) {
+            offset -= app.preview_extent(rank);
+            rank += 1;
+        }
+        (rank, offset.max(0.0))
     });
-    if ticks != 0 {
-        scroll_preview(|origin| origin.saturating_add_signed(-3 * ticks as isize));
-    }
 }
 
-pub fn scroll_preview(position: impl FnOnce(usize) -> usize) {
-    let target = APP.with_borrow_mut(|slot| {
+pub fn scroll_preview_units(units: usize) {
+    move_preview(|app, _, maximum| {
+        let rank = (units / PREVIEW_SCROLL_STEPS).min(maximum);
+        let offset = (units % PREVIEW_SCROLL_STEPS) as f32 * app.preview_extent(rank)
+            / PREVIEW_SCROLL_STEPS as f32;
+        (rank, offset)
+    });
+}
+
+fn move_preview(position: impl FnOnce(&App, usize, usize) -> (usize, f32)) {
+    let moved = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
-        let maximum = app.visible_rows.len().checked_sub(1)?;
-        let origin = app
-            .visible_rows
-            .partition_point(|row| *row < app.preview_start)
-            .min(maximum);
-        let position = position(origin).min(maximum);
-        let row = app.visible_rows[position];
-        if row == app.preview_start {
-            return None;
-        }
-        app.preview_start = row;
-        app.preview_frame = Frame::default();
-        let line = app.layout.blocks().get(row)?.source.start_line;
         if app.parsed_revision != Some(app.revision) {
             return None;
         }
-        app.diagnostics
-            .log
-            .event("preview_scroll_mapped", json!({"line": line, "row": row}));
+        if app.preview_fits && app.preview_offset == 0.0 {
+            return None;
+        }
+        let maximum = app.visible_rows.len().checked_sub(1)?;
+        let (position, offset) = position(app, app.preview_rank(), maximum);
+        let limit = if position == maximum {
+            app.last_preview_offset()
+        } else {
+            (app.preview_extent(position) - 1.0).max(0.0)
+        };
+        let offset = offset.min(limit);
+        let row = app.visible_rows[position];
+        let changed_row = row != app.preview_start;
+        if !changed_row && offset == app.preview_offset {
+            return None;
+        }
+        app.preview_start = row;
+        app.preview_offset = offset;
+        app.preview_frame = Frame::default();
+        let line = app.layout.blocks().get(row)?.source.start_line;
+        app.diagnostics.log.event(
+            "preview_scroll_mapped",
+            json!({"line": line, "row": row, "offset_dip": offset}),
+        );
+        if !changed_row {
+            return Some(None);
+        }
         app.suppress_scroll = true;
         let follow = app
             .layout
             .blocks()
             .get(app.visible_rows[(position + app.drawn_blocks / 2).min(maximum)])
             .map_or(line, |block| block.source.start_line);
-        Some((app.window.editor, line, follow))
+        Some(Some((app.window.editor, line, follow)))
     });
+    let Some(target) = moved else { return };
     if let Some((editor, line, follow)) = target {
         editor::scroll_to_source(editor, line);
         let actual = editor::first_source_line(editor);

@@ -1545,9 +1545,10 @@ unsafe extern "system" fn preview_proc(
                                 }
                             }
                         }
+                        app.update_preview_size(size.width, area.dpi, area.height as f32 * 96.0 / area.dpi as f32);
                         let scene = preview::Scene {
                             background: app.background_image.as_ref().map(|image| (app.background_revision, image, app.appearance.background.opacity)),
-                            layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start,
+                            layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start, offset: app.preview_offset,
                             folded: &app.folded, details: &app.details, images: &app.assets.ready, image_revision: app.image_revision,
                             code_offsets: &app.code_offsets,
                             selection: app.preview_selection, keyboard_index: app.preview_keyboard,
@@ -1564,6 +1565,9 @@ unsafe extern "system" fn preview_proc(
                                     app.diagnostics.log.event("appearance_background_upload_failed", json!({"hresult": error}));
                                 }
                                 viewport_changed = app.drawn_blocks != frame.count;
+                                if app.record_preview_geometry(&frame) {
+                                    let _ = InvalidateRect(Some(window), None, false);
+                                }
                                 app.drawn_blocks = frame.count;
                                 if app.drawn_pending != frame.assets_pending {
                                     app.drawn_pending = frame.assets_pending;

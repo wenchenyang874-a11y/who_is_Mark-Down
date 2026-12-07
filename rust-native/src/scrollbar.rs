@@ -19,7 +19,7 @@ use windows::Win32::{
 
 use crate::{
     Geometry,
-    app::{self, APP},
+    app::{self, APP, PREVIEW_SCROLL_STEPS},
     appearance, editor, sidebar,
 };
 
@@ -116,27 +116,12 @@ fn source(window: HWND) -> Option<Source> {
 
 fn range(source: Source) -> Range {
     let (start, max, page) = match source {
-        Source::Preview => {
-            return APP.with(|slot| {
-                let Ok(slot) = slot.try_borrow() else {
-                    return Range::default();
-                };
-                let Some(app) = slot.as_ref() else {
-                    return Range::default();
-                };
-                let last = app.visible_rows.len().saturating_sub(1);
-                let start = app
-                    .visible_rows
-                    .partition_point(|&row| row < app.preview_start)
-                    .min(last);
-                let page = app.drawn_blocks.max(1);
-                Range {
-                    start,
-                    max: if start == 0 && page > last { 0 } else { last },
-                    page,
-                }
-            });
-        }
+        Source::Preview => APP.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(app::App::preview_scroll_state))
+                .unwrap_or((0, 0, 1))
+        }),
         Source::Editor(editor) => editor::scroll_state(editor),
         Source::Sidebar(tree) => sidebar::scroll_state(tree),
     };
@@ -158,7 +143,7 @@ fn thumb(range: &Range, bounds: &Geometry) -> Thumb {
 
 fn set(source: Source, position: usize) {
     match source {
-        Source::Preview => app::scroll_preview(|_| position),
+        Source::Preview => app::scroll_preview_units(position),
         Source::Editor(editor) => {
             editor::scroll_display(editor, position);
             app::editor_scrolled();
@@ -175,13 +160,18 @@ pub fn refresh(rail: HWND) {
 
 fn scroll_key(source: Source, key: usize) {
     let state = range(source);
+    let step = if matches!(source, Source::Preview) {
+        PREVIEW_SCROLL_STEPS / 2
+    } else {
+        1
+    };
     let next = match key {
         0x21 => state.start.saturating_sub(state.page),
         0x22 => state.start.saturating_add(state.page),
         0x23 => state.max,
         0x24 => 0,
-        0x26 => state.start.saturating_sub(1),
-        _ => state.start.saturating_add(1),
+        0x26 => state.start.saturating_sub(step),
+        _ => state.start.saturating_add(step),
     };
     set(source, next.min(state.max));
 }

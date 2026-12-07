@@ -78,12 +78,76 @@ struct Viewer {
     operation: u64,
     picture: Option<Arc<Picture>>,
     viewport: Viewport,
-    drag: Option<POINT>,
+    drag: Option<CanvasDrag>,
     surface: Option<Surface>,
     font: HFONT,
     notice: &'static str,
     drawn: bool,
     paint_failure: Option<i32>,
+}
+
+#[derive(Clone, Copy)]
+enum CanvasDrag {
+    Picture(POINT),
+    Navigator {
+        map: D2D_RECT_F,
+        down: POINT,
+        grab: (f32, f32),
+        moved: bool,
+    },
+}
+
+fn navigator_fraction(map: D2D_RECT_F, point: (f32, f32)) -> (f32, f32) {
+    (
+        ((point.0 - map.left) / (map.right - map.left)).clamp(0.0, 1.0),
+        ((point.1 - map.top) / (map.bottom - map.top)).clamp(0.0, 1.0),
+    )
+}
+
+fn includes(bounds: D2D_RECT_F, point: POINT) -> bool {
+    (bounds.left..=bounds.right).contains(&(point.x as f32))
+        && (bounds.top..=bounds.bottom).contains(&(point.y as f32))
+}
+
+fn drag_canvas(at: POINT, release: bool) {
+    let drag = VIEWER.with_borrow_mut(|state| {
+        let viewer = state.as_mut()?;
+        let drag = viewer.drag?;
+        viewer.drag = Some(match drag {
+            CanvasDrag::Picture(_) => CanvasDrag::Picture(at),
+            CanvasDrag::Navigator {
+                map,
+                down,
+                grab,
+                moved,
+            } => CanvasDrag::Navigator {
+                map,
+                down,
+                grab,
+                moved: moved || (at.x - down.x).abs().max((at.y - down.y).abs()) >= 2,
+            },
+        });
+        Some((drag, viewer.drag?))
+    });
+    match drag {
+        Some((CanvasDrag::Picture(previous), _)) => change_view(|view, image, area| {
+            view.x += (at.x - previous.x) as f32;
+            view.y += (at.y - previous.y) as f32;
+            view.clamp(image, area);
+        }),
+        Some((
+            _,
+            CanvasDrag::Navigator {
+                map, grab, moved, ..
+            },
+        )) if release || moved => {
+            let offset = if moved { grab } else { (0.0, 0.0) };
+            let position =
+                navigator_fraction(map, (at.x as f32 - offset.0, at.y as f32 - offset.1));
+            change_view(|view, image, area| view.center_on(image, area, position));
+        }
+        _ => {}
+    }
 }
 
 struct Surface {
@@ -853,50 +917,38 @@ unsafe extern "system" fn canvas_proc(
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
             WM_LBUTTONDOWN => {
                 let at = point(lparam);
-                let fraction = VIEWER.with_borrow(|state| {
-                    let viewer = state.as_ref()?;
+                let drag = VIEWER.with_borrow_mut(|state| {
+                    let viewer = state.as_mut()?;
                     let image = dimensions(viewer.picture.as_ref()?);
                     let area = canvas_size(window);
-                    let scale = navigator_scale(window, area)?;
-                    let (map, _) =
-                        navigator_bounds(image, viewer.viewport.bounds(image), area, scale);
-                    let x = (at.x as f32 - map.left) / (map.right - map.left);
-                    let y = (at.y as f32 - map.top) / (map.bottom - map.top);
-                    ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+                    let navigator = navigator_scale(window, area).and_then(|scale| {
+                        let (map, visible) =
+                            navigator_bounds(image, viewer.viewport.bounds(image), area, scale);
+                        includes(map, at).then_some(CanvasDrag::Navigator {
+                            map,
+                            down: at,
+                            moved: false,
+                            grab: if includes(visible, at) {
+                                (
+                                    at.x as f32 - (visible.left + visible.right) / 2.0,
+                                    at.y as f32 - (visible.top + visible.bottom) / 2.0,
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            },
+                        })
+                    });
+                    viewer.drag = Some(navigator.unwrap_or(CanvasDrag::Picture(at)));
+                    viewer.drag
                 });
-                if let Some(fraction) = fraction {
-                    let _ = SetFocus(Some(window));
-                    change_view(|view, image, area| view.center_on(image, area, fraction));
-                    return LRESULT(0);
-                }
-                let drag = VIEWER.with_borrow_mut(|state| {
-                    let Some(viewer) = state.as_mut().filter(|viewer| viewer.picture.is_some())
-                    else {
-                        return false;
-                    };
-                    viewer.drag = Some(at);
-                    true
-                });
-                if drag {
+                if drag.is_some() {
                     let _ = SetFocus(Some(window));
                     SetCapture(window);
                 }
             }
-            WM_MOUSEMOVE if GetCapture() == window => {
-                let current = point(lparam);
-                let previous = VIEWER.with_borrow_mut(|state| {
-                    let previous = state.as_mut()?.drag.as_mut()?;
-                    Some(std::mem::replace(previous, current))
-                });
-                if let Some(previous) = previous {
-                    change_view(|view, image, area| {
-                        view.x += (current.x - previous.x) as f32;
-                        view.y += (current.y - previous.y) as f32;
-                        view.clamp(image, area);
-                    });
-                }
-            }
+            WM_MOUSEMOVE if GetCapture() == window => drag_canvas(point(lparam), false),
             WM_LBUTTONUP if GetCapture() == window => {
+                drag_canvas(point(lparam), true);
                 let _ = ReleaseCapture();
             }
             WM_CAPTURECHANGED => VIEWER.with_borrow_mut(|state| {
