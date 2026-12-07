@@ -14,6 +14,7 @@ struct Fonts {
     dpi: i32,
     normal: HFONT,
     strong: HFONT,
+    theme_label: HFONT,
 }
 
 impl Drop for Fonts {
@@ -21,6 +22,7 @@ impl Drop for Fonts {
         unsafe {
             let _ = DeleteObject(self.normal.into());
             let _ = DeleteObject(self.strong.into());
+            let _ = DeleteObject(self.theme_label.into());
         }
     }
 }
@@ -34,6 +36,17 @@ fn dpi(window: HWND) -> i32 {
 }
 
 pub fn font(window: HWND, strong: bool) -> HGDIOBJ {
+    cached_font(
+        window,
+        |entry| if strong { entry.strong } else { entry.normal },
+    )
+}
+
+pub fn theme_label_font(window: HWND) -> HGDIOBJ {
+    cached_font(window, |entry| entry.theme_label)
+}
+
+fn cached_font(window: HWND, select: impl FnOnce(&Fonts) -> HFONT) -> HGDIOBJ {
     let dpi = dpi(window);
     FONTS.with_borrow_mut(|fonts| {
         if !fonts.iter().any(|entry| entry.dpi == dpi) {
@@ -41,13 +54,14 @@ pub fn font(window: HWND, strong: bool) -> HGDIOBJ {
                 dpi,
                 normal: appearance::ui_font(dpi, false),
                 strong: appearance::ui_font(dpi, true),
+                theme_label: appearance::interface_font(dpi, 16, false),
             });
         }
         let entry = fonts
             .iter()
             .find(|entry| entry.dpi == dpi)
             .expect("DPI font initialized");
-        let font = if strong { entry.strong } else { entry.normal };
+        let font = select(entry);
         if font.is_invalid() {
             unsafe { GetStockObject(DEFAULT_GUI_FONT) }
         } else {

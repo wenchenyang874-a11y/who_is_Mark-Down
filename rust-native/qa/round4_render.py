@@ -39,6 +39,19 @@ def preview_picture(host, preview, output):
                              pane.right - frame.left, pane.bottom - frame.top))
 
 
+def light_code_rail(picture, scale):
+    margin = max(24.0, (picture.width / scale - 740.0) / 2.0)
+    left, right = round((margin + 12) * scale), picture.width - round((margin + 12) * scale)
+    start, end = left + round(7 * scale), left + round(17 * scale)
+    track = right - round(15 * scale)
+    thumb = (101, 117, 129)
+    for y in range(round(65 * scale), picture.height):
+        if (picture.getpixel((track, y)) != thumb
+                and all(picture.getpixel((x, y)) == thumb for x in range(start, end))):
+            return (start + end) // 2, track, y
+    raise AssertionError("Could not find the horizontal code scrollbar")
+
+
 def link_click(host, preview, snapshot):
     picture = preview_picture(host, preview, snapshot)
     scale = USER32.GetDpiForWindow(preview) / 96

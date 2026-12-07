@@ -32,6 +32,7 @@ use crate::{
     document::Failure,
     images::{Original, Picture, SaveFormat},
     preview::create_bitmap,
+    settings::PictureWindow,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("WimdPictureViewer");
@@ -58,6 +59,7 @@ thread_local! {
     static VIEWER: RefCell<Option<Viewer>> = const { RefCell::new(None) };
     static LOAD: RefCell<LoadQueue> = const { RefCell::new(LoadQueue { active: 0, pending: None }) };
     static SAVE: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    static FOLLOWING_OWNER: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct Request {
@@ -75,6 +77,9 @@ struct LoadQueue {
 struct Viewer {
     window: HWND,
     canvas: HWND,
+    owner: HWND,
+    anchor: Option<OwnerFrame>,
+    placement: PictureWindow,
     operation: u64,
     picture: Option<Arc<Picture>>,
     viewport: Viewport,
@@ -84,6 +89,74 @@ struct Viewer {
     notice: &'static str,
     drawn: bool,
     paint_failure: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct OwnerFrame {
+    bounds: RECT,
+    monitor: HMONITOR,
+    work: RECT,
+    dpi: i32,
+}
+
+impl OwnerFrame {
+    fn read(owner: HWND) -> Option<Self> {
+        unsafe {
+            if IsIconic(owner).as_bool() {
+                return None;
+            }
+            let mut bounds = RECT::default();
+            GetWindowRect(owner, &mut bounds).ok()?;
+            let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            Some(Self {
+                bounds,
+                monitor,
+                work: info.rcWork,
+                dpi: GetDpiForWindow(owner).max(96) as i32,
+            })
+        }
+    }
+
+    fn centered(self, placement: PictureWindow) -> RECT {
+        let (width, height) = self.fit_size(
+            placement.width * self.dpi / 96,
+            placement.height * self.dpi / 96,
+        );
+        let (x, y) = self.center();
+        self.place(x - width / 2, y - height / 2, width, height)
+    }
+
+    fn center(self) -> (i32, i32) {
+        (
+            (self.bounds.left + self.bounds.right) / 2,
+            (self.bounds.top + self.bounds.bottom) / 2,
+        )
+    }
+
+    fn fit_size(self, width: i32, height: i32) -> (i32, i32) {
+        (
+            width.min(self.work.right - self.work.left),
+            height.min(self.work.bottom - self.work.top),
+        )
+    }
+
+    fn place(self, x: i32, y: i32, width: i32, height: i32) -> RECT {
+        let left = x.clamp(self.work.left, self.work.right - width);
+        let top = y.clamp(self.work.top, self.work.bottom - height);
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -287,12 +360,15 @@ fn canvas_size(window: HWND) -> (f32, f32) {
     (area.right as f32, area.bottom as f32)
 }
 
-pub fn show(owner: HWND, request: Request) -> Result<()> {
-    let (window, canvas) = match VIEWER
+pub fn show(owner: HWND, request: Request, placement: PictureWindow) -> Result<()> {
+    let (window, canvas, created) = match VIEWER
         .with_borrow(|viewer| viewer.as_ref().map(|viewer| (viewer.window, viewer.canvas)))
     {
-        Some(windows) => windows,
-        None => create(owner)?,
+        Some((window, canvas)) => (window, canvas, false),
+        None => {
+            let (window, canvas) = create(owner, placement)?;
+            (window, canvas, true)
+        }
     };
     let operation = request.operation;
     VIEWER.with_borrow_mut(|state| {
@@ -316,10 +392,13 @@ pub fn show(owner: HWND, request: Request) -> Result<()> {
             window,
             if IsIconic(window).as_bool() {
                 SW_RESTORE
+            } else if created && placement.maximized {
+                SW_SHOWMAXIMIZED
             } else {
                 SW_SHOW
             },
         );
+        owner_position_changed(owner);
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(canvas));
     }
@@ -526,7 +605,7 @@ fn refresh() {
     }
 }
 
-fn create(owner: HWND) -> Result<(HWND, HWND)> {
+fn create(owner: HWND, placement: PictureWindow) -> Result<(HWND, HWND)> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let window_class = WNDCLASSW {
@@ -552,16 +631,34 @@ fn create(owner: HWND) -> Result<(HWND, HWND)> {
                 }
             }
         }
+        let anchor = OwnerFrame::read(owner);
         let dpi = GetDpiForWindow(owner).max(96) as i32;
+        let (x, y, width, height) = anchor.map_or(
+            (
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                placement.width * dpi / 96,
+                placement.height * dpi / 96,
+            ),
+            |anchor| {
+                let rect = anchor.centered(placement);
+                (
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                )
+            },
+        );
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             WINDOW_CLASS,
             w!("WIMD 图片查看器"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            820 * dpi / 96,
-            630 * dpi / 96,
+            x,
+            y,
+            width,
+            height,
             Some(owner),
             None,
             Some(instance.into()),
@@ -610,6 +707,9 @@ fn create(owner: HWND) -> Result<(HWND, HWND)> {
             *state = Some(Viewer {
                 window,
                 canvas,
+                owner,
+                anchor,
+                placement,
                 operation: 0,
                 picture: None,
                 viewport: Viewport::default(),
@@ -626,6 +726,140 @@ fn create(owner: HWND) -> Result<(HWND, HWND)> {
         appearance::window_frame(window);
         Ok((window, canvas))
     }
+}
+
+pub fn placement() -> Option<PictureWindow> {
+    VIEWER.with_borrow(|state| state.as_ref().map(|viewer| viewer.placement))
+}
+
+pub fn owner_position_changed(owner: HWND) {
+    let window = VIEWER.with_borrow(|state| {
+        state
+            .as_ref()
+            .filter(|viewer| viewer.owner == owner)
+            .map(|viewer| viewer.window)
+    });
+    let Some(window) = window else { return };
+    if unsafe { !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() } {
+        return;
+    }
+    let Some(frame) = OwnerFrame::read(owner) else {
+        return;
+    };
+    let changed = VIEWER.with_borrow_mut(|state| {
+        let viewer = state
+            .as_mut()
+            .filter(|viewer| viewer.owner == owner && viewer.anchor != Some(frame))?;
+        if viewer.placement.maximized
+            && viewer
+                .anchor
+                .is_some_and(|old| old.monitor != frame.monitor)
+            && unsafe { GetCapture() == owner }
+        {
+            return None;
+        }
+        let old = viewer.anchor.replace(frame);
+        Some((old, viewer.placement))
+    });
+    let Some((old, placement)) = changed else {
+        return;
+    };
+    let viewer_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let same_display = old.filter(|old| {
+        old.monitor == frame.monitor && old.dpi == frame.dpi && viewer_monitor == frame.monitor
+    });
+    let bounds = if let Some(old) = same_display {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+            return;
+        }
+        let (old_x, old_y) = old.center();
+        let (new_x, new_y) = frame.center();
+        let (width, height) = frame.fit_size(rect.right - rect.left, rect.bottom - rect.top);
+        frame.place(
+            rect.left + new_x - old_x,
+            rect.top + new_y - old_y,
+            width,
+            height,
+        )
+    } else {
+        frame.centered(placement)
+    };
+    if placement.maximized && same_display.is_some() {
+        return;
+    }
+    FOLLOWING_OWNER.set(true);
+    let moved = unsafe {
+        if placement.maximized {
+            let keep_owner_active = GetForegroundWindow() == owner;
+            let result = maximize_on_display(window, bounds);
+            if keep_owner_active {
+                let _ = SetForegroundWindow(owner);
+            }
+            result
+        } else {
+            SetWindowPos(
+                window,
+                None,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+    };
+    FOLLOWING_OWNER.set(false);
+    if let Err(error) = moved {
+        app::log_event(
+            "picture_window_follow_failed",
+            json!({"hresult": error.code().0}),
+        );
+    }
+}
+
+unsafe fn maximize_on_display(window: HWND, bounds: RECT) -> Result<()> {
+    // Windows maximizes on the current display. Move the restored rectangle
+    // first so both the maximized window and its later restore use that display.
+    unsafe {
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        if IsZoomed(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        let result = SetWindowPos(
+            window,
+            None,
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        let _ = ShowWindow(window, SW_SHOWMAXIMIZED);
+        result
+    }
+}
+
+fn update_placement(window: HWND, size_kind: u32) {
+    if !matches!(size_kind, SIZE_RESTORED | SIZE_MAXIMIZED) {
+        return;
+    }
+    VIEWER.with_borrow_mut(|state| {
+        if let Some(viewer) = state.as_mut() {
+            viewer.placement.maximized = size_kind == SIZE_MAXIMIZED;
+            if size_kind == SIZE_RESTORED && !FOLLOWING_OWNER.get() {
+                let mut bounds = RECT::default();
+                if unsafe { GetWindowRect(window, &mut bounds) }.is_ok() {
+                    let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
+                    let dip = |pixels| (pixels * 96 + dpi / 2) / dpi;
+                    viewer.placement.resize(
+                        dip(bounds.right - bounds.left),
+                        dip(bounds.bottom - bounds.top),
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn update_font(window: HWND) {
@@ -849,26 +1083,31 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(1);
             }
             WM_CTLCOLORSTATIC => return appearance::control_color(HDC(wparam.0 as *mut _), false),
-            WM_SIZE => layout(window),
+            WM_SIZE => {
+                update_placement(window, wparam.0 as u32);
+                layout(window);
+            }
             WM_DPICHANGED => {
                 let area = &*(lparam.0 as *const RECT);
                 update_font(window);
-                let _ = SetWindowPos(
-                    window,
-                    None,
-                    area.left,
-                    area.top,
-                    area.right - area.left,
-                    area.bottom - area.top,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
+                if !FOLLOWING_OWNER.get() {
+                    let _ = SetWindowPos(
+                        window,
+                        None,
+                        area.left,
+                        area.top,
+                        area.right - area.left,
+                        area.bottom - area.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
                 layout(window);
             }
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(window).max(96) as i32;
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                info.ptMinTrackSize.x = 500 * dpi / 96;
-                info.ptMinTrackSize.y = 250 * dpi / 96;
+                info.ptMinTrackSize.x = PictureWindow::MIN_WIDTH * dpi / 96;
+                info.ptMinTrackSize.y = PictureWindow::MIN_HEIGHT * dpi / 96;
             }
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
@@ -881,6 +1120,7 @@ unsafe extern "system" fn window_proc(
                     }
                 });
                 if let Some(viewer) = viewer {
+                    app::remember_picture_window(viewer.placement);
                     LOAD.with_borrow_mut(|queue| queue.pending = None);
                     if !viewer.font.is_invalid() {
                         let _ = DeleteObject(viewer.font.into());
@@ -1127,6 +1367,58 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_window_is_centered_and_clamped_on_scaled_secondary_display() {
+        let work = RECT {
+            left: -1600,
+            top: 40,
+            right: 0,
+            bottom: 900,
+        };
+        let owner = OwnerFrame {
+            bounds: RECT {
+                left: -1690,
+                top: 710,
+                right: -1030,
+                bottom: 1090,
+            },
+            monitor: HMONITOR::default(),
+            work,
+            dpi: 144,
+        };
+        assert_eq!(
+            owner.centered(PictureWindow::default()),
+            RECT {
+                left: -1600,
+                top: 40,
+                right: -370,
+                bottom: 900
+            },
+        );
+        let owner = OwnerFrame {
+            bounds: RECT {
+                left: -1400,
+                top: 200,
+                right: -200,
+                bottom: 740,
+            },
+            ..owner
+        };
+        assert_eq!(
+            owner.centered(PictureWindow {
+                width: 600,
+                height: 350,
+                maximized: false
+            }),
+            RECT {
+                left: -1250,
+                top: 208,
+                right: -350,
+                bottom: 733
+            },
+        );
+    }
 
     #[test]
     fn actual_size_is_pixel_aligned_and_zoom_keeps_an_unclamped_anchor() {

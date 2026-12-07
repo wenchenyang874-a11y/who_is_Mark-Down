@@ -15,7 +15,8 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
-                COMBOBOXINFO, DRAWITEMSTRUCT, EM_SETLIMITTEXT, GetComboBoxInfo, SetScrollInfo,
+                COMBOBOXINFO, DRAWITEMSTRUCT, EM_SETLIMITTEXT, GetComboBoxInfo, ODT_COMBOBOX,
+                SetScrollInfo,
             },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
@@ -28,7 +29,7 @@ use windows::{
 use crate::{
     app,
     appearance::{self, Appearance, Font, Theme},
-    background, chrome, dialog, fonts, wide,
+    appearance_fields, background, chrome, dialog, fonts, wide,
 };
 
 const CLASS: PCWSTR = w!("WimdAppearance");
@@ -51,6 +52,8 @@ const BG_OPACITY: usize = 419;
 const BG_NAME: usize = 420;
 const BG_AMOUNT: usize = 421;
 const BG_UNIT: usize = 422;
+const EDITOR_SAMPLE: usize = 423;
+const PREVIEW_SAMPLE: usize = 424;
 const FIRST_PAGE: usize = 430;
 const PAGES: [PCWSTR; 3] = [w!("主题"), w!("字体"), w!("预览背景")];
 const FIRST_CARD: usize = 450;
@@ -95,6 +98,7 @@ struct State {
     scroll: [i32; 3],
     background: background::Edit,
     syncing: bool,
+    samples: [Font; 2],
 }
 
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
@@ -143,7 +147,7 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
         let _ = GetWindowRect(owner, &mut anchor);
         let centered = GetMonitorInfoW(monitor, &mut info).as_bool();
         let mut width = px(728, dpi);
-        let mut height = px(442, dpi);
+        let mut height = px(466, dpi);
         let (x, y) = if centered {
             let work = info.rcWork;
             width = width.min(work.right - work.left);
@@ -221,21 +225,35 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 )?;
                 appearance::watch_button(item);
             }
-            for (face, size) in [(EDITOR_FONT, EDITOR_SIZE), (PREVIEW_FONT, PREVIEW_SIZE)] {
+            for id in [EDITOR_FONT, PREVIEW_FONT, EDITOR_SIZE, PREVIEW_SIZE] {
+                let numeric = matches!(id, EDITOR_SIZE | PREVIEW_SIZE);
                 let combo = child(
                     w!("COMBOBOX"),
                     PCWSTR::null(),
-                    face,
-                    WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32),
+                    id,
+                    WS_TABSTOP
+                        | WS_VSCROLL
+                        | WS_CLIPCHILDREN
+                        | WINDOW_STYLE(
+                            (CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS)
+                                as u32,
+                        ),
                 )?;
-                SendMessageW(combo, CB_LIMITTEXT, Some(WPARAM(128)), None);
-                let input = child(
-                    w!("EDIT"),
-                    PCWSTR::null(),
-                    size,
-                    WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_NUMBER | ES_RIGHT) as u32),
-                )?;
-                SendMessageW(input, EM_SETLIMITTEXT, Some(WPARAM(2)), None);
+                appearance_fields::style(combo, numeric);
+                if numeric {
+                    for points in 8..=48 {
+                        let value = wide(OsStr::new(&points.to_string()));
+                        SendMessageW(
+                            combo,
+                            CB_ADDSTRING,
+                            None,
+                            Some(LPARAM(value.as_ptr() as isize)),
+                        );
+                    }
+                }
+            }
+            for id in [EDITOR_SAMPLE, PREVIEW_SAMPLE] {
+                child(w!("STATIC"), PCWSTR::null(), id, crate::SS_OWNERDRAW)?;
             }
             for (id, title) in [
                 (LICENSE, w!("字体许可")),
@@ -279,6 +297,7 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 scroll: [0; 3],
                 background: background::Edit::Keep,
                 syncing: false,
+                samples: [draft.editor.clone(), draft.preview.clone()],
             })
         });
         apply_fonts(window);
@@ -347,7 +366,7 @@ fn set_theme(window: HWND, theme: Theme) {
 
 fn apply_fonts(window: HWND) {
     let normal = chrome::font(window, false);
-    let strong = chrome::font(window, true);
+    let theme_label = chrome::theme_label_font(window);
     for id in FIELDS
         .into_iter()
         .chain([
@@ -364,9 +383,16 @@ fn apply_fonts(window: HWND) {
         .chain(FIRST_CARD..FIRST_CARD + Theme::ALL.len())
     {
         if let Some(control) = item(window, id) {
-            let font = if card(id).is_some() { strong } else { normal };
+            let font = if card(id).is_some() {
+                theme_label
+            } else {
+                normal
+            };
             unsafe {
                 SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+            }
+            if matches!(id, EDITOR_FONT | PREVIEW_FONT | EDITOR_SIZE | PREVIEW_SIZE) {
+                appearance_fields::set_heights(control);
             }
         }
     }
@@ -391,9 +417,15 @@ fn layout(window: HWND) {
     let columns = columns(area.right, dpi) as i32;
     let card_width = ((width - 2 * margin - (columns - 1) * gap) / columns).max(100);
     let rows = (Theme::ALL.len() as i32 + columns - 1) / columns;
+    let samples_stacked = width < 540;
+    let license_y = if samples_stacked { 447 } else { 308 };
     let Some((page, offset, footer, height)) = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
-        let minimum = if state.page == 0 { 84 + rows * 66 } else { 221 };
+        let minimum = match state.page {
+            0 => 84 + rows * 66,
+            1 => license_y + 32,
+            _ => 221,
+        };
         let footer = (area.bottom * 96 / dpi - 48).max(minimum + 28);
         let height = px(footer + 48, dpi);
         let scroll = &mut state.scroll[state.page];
@@ -449,13 +481,13 @@ fn layout(window: HWND) {
             page == 0,
         );
     }
-    let size_x = width - margin - 61;
+    let size_x = width - margin - 94;
     for (row, label, combo, size, unit) in [
         (0, EDITOR_LABEL, EDITOR_FONT, EDITOR_SIZE, EDITOR_UNIT),
         (1, PREVIEW_LABEL, PREVIEW_FONT, PREVIEW_SIZE, PREVIEW_UNIT),
     ] {
         let y = 76 + row * 50;
-        put(label, margin, y + 5, 62, 24, page == 1);
+        put(label, margin, y + 8, 62, 24, page == 1);
         put(
             combo,
             margin + 67,
@@ -476,10 +508,39 @@ fn layout(window: HWND) {
                 );
             }
         }
-        put(size, size_x, y, 42, 28, page == 1);
-        put(unit, size_x + 48, y + 5, 20, 23, page == 1);
+        put(size, size_x, y, 69, 213, page == 1);
+        put(unit, size_x + 76, y + 8, 20, 23, page == 1);
+        if page == 1 {
+            for id in [combo, size] {
+                if let Some(control) = item(window, id) {
+                    appearance_fields::fit_edit(control);
+                    appearance_fields::reset_edit_selection(control);
+                }
+            }
+        }
     }
-    put(LICENSE, margin + 67, 178, 92, 32, page == 1);
+    let sample_width = if samples_stacked {
+        width - 2 * margin
+    } else {
+        (width - 2 * margin - gap) / 2
+    };
+    for (index, id) in [EDITOR_SAMPLE, PREVIEW_SAMPLE].into_iter().enumerate() {
+        let index = index as i32;
+        put(
+            id,
+            margin
+                + if samples_stacked {
+                    0
+                } else {
+                    index * (sample_width + gap)
+                },
+            173 + if samples_stacked { index * 139 } else { 0 },
+            sample_width,
+            129,
+            page == 1,
+        );
+    }
+    put(LICENSE, margin, license_y, 92, 32, page == 1);
     put(
         BG_NAME,
         margin,
@@ -583,6 +644,7 @@ fn sync(window: HWND, draft: &Appearance) {
     STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
             state.background = background::Edit::Keep;
+            state.samples = [draft.editor.clone(), draft.preview.clone()];
         }
     });
     if let Some(label) = item(window, BG_NAME) {
@@ -603,7 +665,15 @@ fn sync(window: HWND, draft: &Appearance) {
         (PREVIEW_SIZE, draft.preview.points),
     ] {
         if let Some(control) = item(window, id) {
-            text(control, &value.to_string());
+            unsafe {
+                SendMessageW(
+                    control,
+                    CB_SETCURSEL,
+                    Some(WPARAM(value.clamp(8, 48) as usize - 8)),
+                    None,
+                )
+            };
+            appearance_fields::reset_edit_selection(control);
         }
     }
     for (id, font) in [(EDITOR_FONT, &draft.editor), (PREVIEW_FONT, &draft.preview)] {
@@ -623,6 +693,8 @@ fn sync(window: HWND, draft: &Appearance) {
         });
         update_combo(window, id, "", selection);
     }
+    refresh_sample(window, EDITOR_SAMPLE);
+    refresh_sample(window, PREVIEW_SAMPLE);
 }
 
 fn system_fonts() -> Result<Vec<FontChoice>> {
@@ -734,6 +806,7 @@ fn update_combo(window: HWND, id: usize, query: &str, choice: Option<usize>) {
         }
         if let Some(index) = selected {
             SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
+            appearance_fields::reset_edit_selection(combo);
         } else {
             if open {
                 SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
@@ -772,6 +845,42 @@ fn read_text(control: HWND) -> String {
     String::from_utf16_lossy(&buffer[..count])
 }
 
+fn font_points(control: HWND) -> Option<u16> {
+    read_text(control)
+        .parse::<u16>()
+        .ok()
+        .filter(|pt| (8..=48).contains(pt))
+}
+
+fn refresh_sample(window: HWND, id: usize) {
+    if let Some(control) = item(window, id) {
+        let _ = unsafe { InvalidateRect(Some(control), None, false) };
+    }
+}
+
+fn paint_sample(window: HWND, draw: &DRAWITEMSTRUCT, editor: bool) -> LRESULT {
+    let (family, points) = if editor {
+        (EDITOR_FONT, EDITOR_SIZE)
+    } else {
+        (PREVIEW_FONT, PREVIEW_SIZE)
+    };
+    let family = selected_font(window, family);
+    let points = item(window, points).and_then(font_points);
+    let font = STATE.with_borrow_mut(|slot| {
+        let sample = &mut slot.as_mut()?.samples[usize::from(!editor)];
+        if let Some(family) = family {
+            sample.family = family;
+        }
+        if let Some(points) = points {
+            sample.points = points;
+        }
+        Some(sample.clone())
+    });
+    font.map_or(LRESULT(0), |font| {
+        appearance_fields::sample(draw, &font, editor)
+    })
+}
+
 fn submit(window: HWND, close: bool) {
     let theme = STATE.with_borrow(|slot| {
         slot.as_ref()
@@ -800,11 +909,7 @@ fn submit(window: HWND, close: bool) {
         let Some(control) = item(window, size) else {
             return;
         };
-        let points = read_text(control)
-            .parse::<u16>()
-            .ok()
-            .filter(|pt| (8..=48).contains(pt));
-        let Some(points) = points else {
+        let Some(points) = font_points(control) else {
             select_page(window, 1);
             status(window, "请输入 8 到 48 之间的整数字号。");
             let _ = unsafe { SetFocus(Some(control)) };
@@ -992,6 +1097,12 @@ unsafe extern "system" fn procedure(
                     return LRESULT(0);
                 }
                 let draw = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if draw.CtlType == ODT_COMBOBOX {
+                    return appearance_fields::list_item(draw);
+                }
+                if matches!(draw.CtlID as usize, EDITOR_SAMPLE | PREVIEW_SAMPLE) {
+                    return paint_sample(window, draw, draw.CtlID as usize == EDITOR_SAMPLE);
+                }
                 if let Some(theme) = card(draw.CtlID as usize) {
                     let selected = STATE.with_borrow(|slot| {
                         slot.as_ref().is_some_and(|state| state.theme == theme)
@@ -1060,8 +1171,9 @@ unsafe extern "system" fn procedure(
             ),
             WM_COMMAND => {
                 let id = wparam.0 & 0xffff;
+                let notification = (wparam.0 >> 16) as u32;
                 if matches!(id, EDITOR_FONT | PREVIEW_FONT)
-                    && (wparam.0 >> 16) as u32 == CBN_EDITCHANGE
+                    && notification == CBN_EDITCHANGE
                     && let Some(combo) = item(window, id)
                 {
                     let mut info = COMBOBOXINFO {
@@ -1072,6 +1184,26 @@ unsafe extern "system" fn procedure(
                         || !crate::editor::composing(info.hwndItem)
                     {
                         update_combo(window, id, &read_text(combo), None);
+                    }
+                } else if matches!(id, EDITOR_FONT | PREVIEW_FONT | EDITOR_SIZE | PREVIEW_SIZE) {
+                    if matches!(
+                        notification,
+                        CBN_SELCHANGE | CBN_SELENDOK | CBN_EDITCHANGE | CBN_CLOSEUP
+                    ) {
+                        refresh_sample(
+                            window,
+                            if matches!(id, EDITOR_FONT | EDITOR_SIZE) {
+                                EDITOR_SAMPLE
+                            } else {
+                                PREVIEW_SAMPLE
+                            },
+                        );
+                    }
+                    if let Some(control) = item(window, id) {
+                        if matches!(notification, CBN_KILLFOCUS | CBN_CLOSEUP) {
+                            appearance_fields::reset_edit_selection(control);
+                        }
+                        let _ = InvalidateRect(Some(control), None, false);
                     }
                 } else if let Some(theme) = card(id) {
                     set_theme(window, theme);

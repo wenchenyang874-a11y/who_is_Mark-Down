@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -27,12 +28,12 @@ use crate::{
     dialog,
     document::{Failure, FileVersion},
     editing, editor, find_bar, images, layout,
-    preview::{Frame, Interaction, Preview},
+    preview::{CodeHover, CodeRail, Frame, Interaction, Preview},
     preview_actions,
     preview_assets::Assets,
     preview_selection::{self, Position, Selection},
     search,
-    settings::{Mode, Settings, SidebarMode},
+    settings::{Mode, PictureWindow, Settings, SidebarMode},
     sidebar, viewer, wide,
     worker::{Response, Worker},
 };
@@ -42,6 +43,8 @@ thread_local! {
 }
 
 pub const PREVIEW_SCROLL_STEPS: usize = 64;
+pub const CODE_HOVER_TIMER: usize = 1;
+pub const CODE_COPY_TIMER: usize = 2;
 
 pub struct App {
     pub window: Window,
@@ -83,12 +86,16 @@ pub struct App {
     picture_copy: Option<(u64, u64)>,
     pub image_revision: u64,
     pub code_offsets: HashMap<usize, f32>,
+    pub code_hover: CodeHover,
+    pub code_copied: HashMap<usize, Instant>,
+    pub code_drag: Option<(CodeRail, f32)>,
     pub preview_selection: Option<Selection>,
     pub preview_keyboard: Option<usize>,
     preview_drag: Option<(Position, f32, f32)>,
     image_epoch: u64,
     options_origin: Settings,
     options_touched: bool,
+    picture_window_touched: bool,
     root: Option<PathBuf>,
     saved: Option<FileVersion>,
     pending_fragment: Option<String>,
@@ -183,12 +190,16 @@ impl App {
             picture_copy: None,
             image_revision: 0,
             code_offsets: HashMap::new(),
+            code_hover: CodeHover::default(),
+            code_copied: HashMap::new(),
+            code_drag: None,
             preview_selection: None,
             preview_keyboard: None,
             preview_drag: None,
             image_epoch: 0,
             options_origin: Settings::default(),
             options_touched: false,
+            picture_window_touched: false,
             root,
             saved: None,
             pending_fragment: None,
@@ -757,6 +768,9 @@ fn apply_text(
         app.folded.clear();
         app.details.clear();
         app.code_offsets.clear();
+        app.code_hover = CodeHover::default();
+        app.code_copied.clear();
+        app.code_drag = None;
         app.preview_selection = None;
         app.preview_keyboard = None;
         app.preview_drag = None;
@@ -870,6 +884,9 @@ pub fn receive_work() {
                     app.folded.retain(|anchor| layout.heading_for_anchor(anchor).is_some());
                     app.details.retain(|row| app.layout.blocks().get(*row).zip(layout.blocks().get(*row)).is_some_and(|(old, new)| old == new));
                     app.code_offsets.retain(|row, _| app.layout.blocks().get(*row).zip(layout.blocks().get(*row)).is_some_and(|(old, new)| old == new));
+                    app.code_hover = CodeHover::default();
+                    app.code_copied.clear();
+                    app.code_drag = None;
                     app.parsed_revision = Some(revision);
                     app.preview_selection = None;
                     app.preview_keyboard = None;
@@ -938,10 +955,16 @@ pub fn receive_work() {
                         if fallback {
                             app.diagnostics.log.event("settings_fallback", json!({}));
                         }
+                        if !app.picture_window_touched {
+                            app.settings.picture_window = value.picture_window;
+                        }
                         if app.options_touched || app.closing {
                             return None;
                         }
-                        app.settings = value;
+                        app.settings = Settings {
+                            picture_window: app.settings.picture_window,
+                            ..value
+                        };
                         Some(app.window.host)
                     });
                     if let Some(host) = apply {
@@ -1207,6 +1230,9 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
 fn close() {
     cancel_open();
     cancel_pdf();
+    if let Some(placement) = viewer::placement() {
+        remember_picture_window(placement);
+    }
     let pending = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let host = app.window.host;
@@ -1813,6 +1839,7 @@ fn open_picture(graphic: Graphic) {
         let operation = app.operation();
         Some((
             app.window.host,
+            app.settings.picture_window,
             viewer::Request {
                 operation,
                 graphic,
@@ -1821,12 +1848,26 @@ fn open_picture(graphic: Graphic) {
             },
         ))
     });
-    if let Some((owner, request)) = request
-        && let Err(error) = viewer::show(owner, request)
+    if let Some((owner, placement, request)) = request
+        && let Err(error) = viewer::show(owner, request, placement)
     {
         log_event("picture_window_failed", json!({"hresult": error.code().0}));
         status("无法打开图片查看器。");
     }
+}
+
+pub fn remember_picture_window(placement: PictureWindow) {
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut() && !app.closing
+            && app.settings.picture_window != placement
+        {
+            app.settings.picture_window = placement;
+            app.picture_window_touched = true;
+            app.diagnostics.log.event("picture_window_placement_remembered", json!({
+                "width": placement.width, "height": placement.height, "maximized": placement.maximized,
+            }));
+        }
+    });
 }
 
 pub fn start_picture_load(request: viewer::Request) -> bool {
@@ -1911,17 +1952,6 @@ fn apply_preview_action(action: Option<Interaction>) {
             queue_images();
         }
         Some(Interaction::CopyCode(row)) => copy_preview_code(row),
-        Some(Interaction::CodeOffset(row, offset)) => {
-            APP.with_borrow_mut(|slot| {
-                if let Some(app) = slot.as_mut() {
-                    app.code_offsets.insert(row, offset);
-                    app.diagnostics
-                        .log
-                        .event("preview_code_scroll", json!({"row": row, "offset": offset}));
-                }
-            });
-            invalidate_preview();
-        }
         None => (),
     }
 }
@@ -1936,6 +1966,12 @@ pub fn preview_begin_selection(x: f32, y: f32) -> bool {
         }
         app.preview_keyboard = None;
         app.preview_selection = None;
+        if let Some(rail) = app.preview_frame.code_rail_at(x, y) {
+            let grab = rail.grab(x);
+            app.code_offsets.insert(rail.row, rail.offset(x, grab));
+            app.code_drag = Some((rail, grab));
+            return true;
+        }
         app.preview_drag = if app.preview_frame.picture_at(x, y).is_some() {
             None
         } else {
@@ -1954,6 +1990,10 @@ pub fn preview_move_selection(x: f32, y: f32) {
         let Some(app) = slot.as_mut() else {
             return false;
         };
+        if let Some((rail, grab)) = app.code_drag {
+            let offset = rail.offset(x, grab);
+            return app.code_offsets.insert(rail.row, offset) != Some(offset);
+        }
         let Some((anchor, down_x, down_y)) = app.preview_drag else {
             return false;
         };
@@ -1980,6 +2020,15 @@ pub fn preview_end_selection(x: f32, y: f32) -> bool {
         let Some(app) = slot.as_mut() else {
             return false;
         };
+        if let Some((rail, _)) = app.code_drag.take() {
+            app.diagnostics.log.event(
+                "preview_code_scroll",
+                json!({
+                    "row": rail.row, "offset": app.code_offsets.get(&rail.row)
+                }),
+            );
+            return true;
+        }
         app.preview_drag.take().is_some() && app.preview_selection.is_some()
     })
 }
@@ -1988,8 +2037,54 @@ pub fn clear_preview_capture() {
     APP.with_borrow_mut(|slot| {
         if let Some(app) = slot.as_mut() {
             app.preview_drag = None;
+            app.code_drag = None;
         }
     });
+    invalidate_preview();
+}
+
+pub fn preview_code_hover(point: Option<(f32, f32)>) {
+    let changed = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let control = point
+            .filter(|_| app.parsed_revision == Some(app.revision))
+            .and_then(|(x, y)| app.preview_frame.code_control_at(x, y));
+        app.code_hover.set(control).then_some(app.window.preview)
+    });
+    if let Some(window) = changed {
+        unsafe { SetTimer(Some(window), CODE_HOVER_TIMER, 16, None) };
+        invalidate_preview();
+    }
+}
+
+pub fn preview_code_timer(window: HWND, timer: usize) {
+    let (changed, next) = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return (false, None);
+        };
+        if timer == CODE_HOVER_TIMER {
+            return (true, app.code_hover.animating().then_some(16));
+        }
+        let now = Instant::now();
+        let count = app.code_copied.len();
+        app.code_copied.retain(|_, deadline| *deadline > now);
+        let next = app
+            .code_copied
+            .values()
+            .min()
+            .map(|deadline| (deadline.duration_since(now).as_millis() as u32 + 1).min(3_000));
+        (app.code_copied.len() != count, next)
+    });
+    unsafe {
+        if let Some(delay) = next {
+            SetTimer(Some(window), timer, delay, None);
+        } else {
+            let _ = KillTimer(Some(window), timer);
+        }
+    }
+    if changed {
+        invalidate_preview();
+    }
 }
 
 pub fn preview_traverse(backwards: bool) {
@@ -2138,13 +2233,20 @@ fn copy_preview_code(row: usize) {
         return;
     };
     let result = preview_actions::copy_text(owner, &code);
-    APP.with_borrow(|slot| {
-        if let Some(app) = slot.as_ref() {
+    let feedback = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
             app.diagnostics.log.event("preview_code_copy", json!({
                 "success": result.is_ok(), "bytes": code.len(), "hresult": result.as_ref().err().map(|error| error.code().0),
             }));
+        if result.is_ok() {
+            app.code_copied.insert(row, Instant::now() + Duration::from_secs(3));
         }
+        result.is_ok().then_some(app.window.preview)
     });
+    if let Some(window) = feedback {
+        preview_code_timer(window, CODE_COPY_TIMER);
+        invalidate_preview();
+    }
     status(if result.is_ok() {
         "代码已复制。"
     } else {

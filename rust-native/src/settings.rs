@@ -64,6 +64,35 @@ pub struct Settings {
     pub sidebar: SidebarMode,
     pub sidebar_visible: bool,
     pub sidebar_width: i32,
+    pub picture_window: PictureWindow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureWindow {
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+impl Default for PictureWindow {
+    fn default() -> Self {
+        Self {
+            width: 820,
+            height: 630,
+            maximized: false,
+        }
+    }
+}
+
+impl PictureWindow {
+    pub const MIN_WIDTH: i32 = 500;
+    pub const MIN_HEIGHT: i32 = 250;
+    const MAX_SIZE: i32 = 8192;
+
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.width = width.clamp(Self::MIN_WIDTH, Self::MAX_SIZE);
+        self.height = height.clamp(Self::MIN_HEIGHT, Self::MAX_SIZE);
+    }
 }
 
 pub const SIDEBAR_MIN: i32 = 204;
@@ -80,6 +109,7 @@ impl Default for Settings {
             sidebar: SidebarMode::Recent,
             sidebar_visible: true,
             sidebar_width: SIDEBAR_DEFAULT,
+            picture_window: PictureWindow::default(),
         }
     }
 }
@@ -148,6 +178,19 @@ pub fn safe_entry(path: &Path) -> io::Result<()> {
 fn decode(bytes: &[u8]) -> Option<Settings> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let number = |name: &str, fallback: i64| value[name].as_i64().unwrap_or(fallback);
+    let picture = &value["picture_window"];
+    let mut picture_window = PictureWindow::default();
+    let dimension = |key: &str, fallback: i32| {
+        picture[key]
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .unwrap_or(fallback)
+    };
+    picture_window.resize(
+        dimension("width", picture_window.width),
+        dimension("height", picture_window.height),
+    );
+    picture_window.maximized = picture["maximized"].as_bool().unwrap_or(false);
     Some(Settings {
         mode: match value["mode"].as_str() {
             Some("editor") => Mode::Editor,
@@ -165,6 +208,7 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
         sidebar_visible: value["sidebar_visible"].as_bool().unwrap_or(true),
         sidebar_width: number("sidebar_width", i64::from(SIDEBAR_DEFAULT))
             .clamp(i64::from(SIDEBAR_MIN), i64::from(SIDEBAR_MAX)) as i32,
+        picture_window,
     })
 }
 
@@ -209,9 +253,15 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.sidebar_width != previous.sidebar_width {
         combined.sidebar_width = changed.sidebar_width;
     }
+    if changed.picture_window != previous.picture_window {
+        combined.picture_window = changed.picture_window;
+    }
+    let picture = combined.picture_window;
     let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
         "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
-        "sidebar_width": combined.sidebar_width}).to_string();
+        "sidebar_width": combined.sidebar_width, "picture_window": {
+            "width": picture.width, "height": picture.height, "maximized": picture.maximized,
+        }}).to_string();
     document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})
 }
 

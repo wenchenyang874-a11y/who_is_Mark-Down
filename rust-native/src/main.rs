@@ -2,6 +2,7 @@
 
 mod app;
 mod appearance;
+mod appearance_fields;
 mod appearance_window;
 mod background;
 mod chrome;
@@ -14,6 +15,7 @@ mod engines;
 mod find_bar;
 mod fonts;
 mod images;
+mod math_spacing;
 mod navigation;
 mod pdf;
 mod preview;
@@ -48,10 +50,12 @@ use windows::{
                 DRAWITEMSTRUCT, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
                 NM_CUSTOMDRAW, NMHDR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES,
                 TVS_INFOTIP, TVS_LINESATROOT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+                WM_MOUSELEAVE,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
-                GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+                GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+                TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::*,
         },
@@ -271,15 +275,10 @@ unsafe fn run(
             WS_TABSTOP | WS_CLIPSIBLINGS,
             0,
         )?;
-        let left_label = child(
-            w!("STATIC"),
-            w!("Markdown 源文"),
-            WINDOW_STYLE::default(),
-            0,
-        )?;
-        let right_label = child(w!("STATIC"), w!("预览"), WINDOW_STYLE::default(), 0)?;
+        let left_label = child(w!("STATIC"), w!("Markdown 源文"), WS_CLIPSIBLINGS, 0)?;
+        let right_label = child(w!("STATIC"), w!("预览"), WS_CLIPSIBLINGS, 0)?;
         let status = child(w!("STATIC"), w!("就绪"), WS_VISIBLE, 0)?;
-        let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP, 0)?;
+        let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP | WS_CLIPSIBLINGS, 0)?;
         let sidebar_splitter = child(
             classes[4].0,
             w!("调整侧栏宽度"),
@@ -789,6 +788,10 @@ impl Geometry {
 }
 
 fn layout(host: HWND) {
+    layout_window(host, false);
+}
+
+fn layout_window(host: HWND, split_only: bool) {
     let Some(area) = Geometry::of(host) else {
         return;
     };
@@ -814,6 +817,9 @@ fn layout(host: HWND) {
             mode == Mode::Editor || mode == Mode::Split && (!narrow || !app.narrow_preview);
         app.show_preview =
             mode == Mode::Preview || mode == Mode::Split && (!narrow || app.narrow_preview);
+        if split_only && !(app.show_editor && app.show_preview) {
+            return None;
+        }
         app.suppress_scroll = true;
         Some((
             app.window,
@@ -841,15 +847,23 @@ fn layout(host: HWND) {
         let side_width = sidebar::width(&area, side_width);
         let overlay_drawn = overlay && area.width < area.scale(900);
         let side_drawn = overlay_drawn || side_visible && area.width >= area.scale(900);
-        let dock = sidebar::arrange(
-            window.sidebar,
-            &area,
-            toolbar,
-            footer,
-            side_mode,
-            side_drawn,
-            side_width,
-        );
+        let dock = if split_only {
+            if side_drawn && !overlay_drawn {
+                side_width + area.scale(4)
+            } else {
+                0
+            }
+        } else {
+            sidebar::arrange(
+                window.sidebar,
+                &area,
+                toolbar,
+                footer,
+                side_mode,
+                side_drawn,
+                side_width,
+            )
+        };
         let header_start = if overlay_drawn {
             side_width
         } else if dock == 0 {
@@ -862,7 +876,8 @@ fn layout(host: HWND) {
         let split_width = if both { area.scale(8) } else { 0 };
         let usable = (area.width - dock - split_width - inset * 2).max(0);
         let left_width = if both {
-            (usable * ratio as i32 / 1000).clamp(area.scale(230), usable - area.scale(230))
+            let minimum = area.scale(230).min(usable / 2);
+            (usable * ratio as i32 / 1000).clamp(minimum, usable - minimum)
         } else if show_editor {
             usable
         } else {
@@ -872,75 +887,143 @@ fn layout(host: HWND) {
         let right_width = (area.width - right_left - inset).max(0);
         let rail_width = area.scale(scrollbar::WIDTH);
         let pane_height = (area.height - footer - top - area.scale(7)).max(0);
-        let find_height = find_controls.map_or(0, |controls| {
-            controls.arrange(
-                &area,
-                dock + inset,
-                top,
-                left_width,
-                find_mode.filter(|_| show_editor),
-            )
-        });
+        let find_height = find_controls
+            .filter(|_| !split_only || find_mode.is_some())
+            .map_or(0, |controls| {
+                controls.arrange(
+                    &area,
+                    dock + inset,
+                    top,
+                    left_width,
+                    find_mode.filter(|_| show_editor),
+                )
+            });
         let position = |control, x, y, width, height, visible| {
             let _ = MoveWindow(control, x, y, width, height, true);
             let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         };
-        position(
-            window.editor,
-            dock + inset,
-            top + find_height,
-            (left_width - rail_width).max(0),
-            (pane_height - find_height).max(0),
-            show_editor,
-        );
-        position(
-            window.preview,
-            right_left,
-            top,
-            (right_width - rail_width).max(0),
-            pane_height,
-            show_preview,
-        );
-        position(
-            window.editor_scroll,
-            dock + inset + left_width - rail_width,
-            top + find_height,
-            rail_width,
-            (pane_height - find_height).max(0),
-            show_editor,
-        );
-        position(
-            window.preview_scroll,
-            right_left + right_width - rail_width,
-            top,
-            rail_width,
-            pane_height,
-            show_preview,
-        );
-        position(
-            window.left_label,
-            header_start + inset,
-            toolbar + area.scale(13),
-            (dock + left_width - header_start - inset).max(0),
-            area.scale(24),
-            show_editor,
-        );
-        position(
-            window.right_label,
-            right_left.max(header_start) + area.scale(3),
-            toolbar + area.scale(13),
-            (area.width - right_left.max(header_start) - inset).max(0),
-            area.scale(24),
-            show_preview,
-        );
-        position(
-            window.splitter,
-            dock + inset + left_width,
-            top,
-            split_width,
-            pane_height,
-            both,
-        );
+        let position_chrome = |control, x, y, width, height, visible| {
+            let _ = SetWindowPos(
+                control,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE
+                    | SWP_NOZORDER
+                    | SWP_NOCOPYBITS
+                    | if visible {
+                        SWP_SHOWWINDOW
+                    } else {
+                        SWP_HIDEWINDOW
+                    },
+            );
+        };
+        let toolbar_button = |control, x, width, visible| {
+            position_chrome(
+                control,
+                x,
+                area.scale(10),
+                area.scale(width),
+                area.scale(34),
+                visible,
+            );
+        };
+        let panes = [
+            (
+                window.editor,
+                dock + inset,
+                top + find_height,
+                (left_width - rail_width).max(0),
+                (pane_height - find_height).max(0),
+                show_editor,
+            ),
+            (
+                window.preview,
+                right_left,
+                top,
+                (right_width - rail_width).max(0),
+                pane_height,
+                show_preview,
+            ),
+            (
+                window.editor_scroll,
+                dock + inset + left_width - rail_width,
+                top + find_height,
+                rail_width,
+                (pane_height - find_height).max(0),
+                show_editor,
+            ),
+            (
+                window.preview_scroll,
+                right_left + right_width - rail_width,
+                top,
+                rail_width,
+                pane_height,
+                show_preview,
+            ),
+            (
+                window.splitter,
+                dock + inset + left_width,
+                top,
+                split_width,
+                pane_height,
+                both,
+            ),
+            (
+                window.left_label,
+                header_start + inset,
+                toolbar + area.scale(13),
+                (dock + left_width - header_start - inset).clamp(0, area.scale(180)),
+                area.scale(24),
+                show_editor,
+            ),
+            (
+                window.right_label,
+                right_left.max(header_start) + area.scale(3),
+                toolbar + area.scale(13),
+                (area.width - right_left.max(header_start) - inset).clamp(0, area.scale(110)),
+                area.scale(24),
+                show_preview,
+            ),
+        ];
+        if split_only {
+            // A split drag leaves the toolbar, sidebar and footer in place. Commit
+            // the pane geometry together and repaint the host and moved children.
+            move_split_panes(&panes);
+            let repaint = RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW;
+            for dirty in [
+                RECT {
+                    left: header_start,
+                    top: toolbar + area.scale(13),
+                    right: area.width,
+                    bottom: top,
+                },
+                RECT {
+                    left: dock,
+                    top,
+                    right: area.width,
+                    bottom: top + pane_height,
+                },
+            ] {
+                let _ = RedrawWindow(Some(host), Some(&dirty), None, repaint | RDW_NOCHILDREN);
+            }
+            for (control, _, _, _, _, visible) in panes {
+                if visible {
+                    let _ = RedrawWindow(Some(control), None, None, repaint);
+                }
+            }
+            finish_pane_layout(window);
+            return;
+        }
+        for (control, x, y, width, height, visible) in panes {
+            if control == window.left_label || control == window.right_label {
+                position_chrome(control, x, y, width, height, visible);
+            } else {
+                position(control, x, y, width, height, visible);
+            }
+        }
         let controls_compact = area.width < area.scale(745);
         for (button, x, width, visible) in [
             (window.menu_button, 10, 72, true),
@@ -948,20 +1031,12 @@ fn layout(host: HWND) {
             (window.save_button, 173, 76, !controls_compact),
             (window.find_button, 254, 76, !controls_compact),
         ] {
-            position(
-                button,
-                area.scale(x),
-                area.scale(10),
-                area.scale(width),
-                area.scale(34),
-                visible,
-            );
+            toolbar_button(button, area.scale(x), width, visible);
         }
-        let modes = if area.width >= area.scale(900) {
-            area.width / 2 - area.scale(96)
-        } else {
-            (area.width - area.scale(300)).max(area.scale(176))
-        };
+        let appearance_x = area.width - area.scale(90);
+        let first_mode = area.scale(if controls_compact { 176 } else { 338 });
+        let last_mode = (appearance_x - area.scale(188)).max(first_mode);
+        let modes = (area.width / 2 - area.scale(90)).clamp(first_mode, last_mode);
         for (index, (button, active)) in [
             (window.editor_tab, show_editor && !show_preview),
             (window.split_tab, show_editor && show_preview),
@@ -970,23 +1045,20 @@ fn layout(host: HWND) {
         .into_iter()
         .enumerate()
         {
-            position(
-                button,
-                modes + area.scale(index as i32 * 61),
-                area.scale(10),
-                area.scale(57),
-                area.scale(34),
-                true,
-            );
+            toolbar_button(button, modes + area.scale(index as i32 * 61), 57, true);
             appearance::set_tab(button, active);
         }
-        position(
-            window.appearance_button,
-            (area.width - area.scale(90)).max(0),
-            area.scale(10),
-            area.scale(79),
-            area.scale(34),
-            true,
+        toolbar_button(window.appearance_button, appearance_x, 79, true);
+        let _ = RedrawWindow(
+            Some(host),
+            Some(&RECT {
+                left: 0,
+                top: 0,
+                right: area.width,
+                bottom: top,
+            }),
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
         position(
             window.status,
@@ -1067,6 +1139,35 @@ fn layout(host: HWND) {
             let _ = SetFocus(Some(target));
         }
     }
+    finish_pane_layout(window);
+    if editor_reappeared {
+        find_bar::request(search::Action::Count, true);
+    }
+}
+
+type PanePosition = (HWND, i32, i32, i32, i32, bool);
+
+fn move_split_panes(panes: &[PanePosition]) {
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS;
+    let batch = || unsafe {
+        let mut batch = BeginDeferWindowPos(panes.len() as i32)?;
+        for &(control, x, y, width, height, _) in panes {
+            batch = DeferWindowPos(batch, control, None, x, y, width, height, flags)?;
+        }
+        EndDeferWindowPos(batch)
+    };
+    if let Err(error) = batch() {
+        app::log_event(
+            "split_pane_batch_failed",
+            json!({"hresult": error.code().0}),
+        );
+        for &(control, x, y, width, height, _) in panes {
+            let _ = unsafe { SetWindowPos(control, None, x, y, width, height, flags) };
+        }
+    }
+}
+
+fn finish_pane_layout(window: Window) {
     let line = editor::first_source_line(window.editor);
     APP.with_borrow_mut(|slot| {
         if let Some(app) = slot.as_mut() {
@@ -1074,9 +1175,6 @@ fn layout(host: HWND) {
             app.editor_line = line;
         }
     });
-    if editor_reappeared {
-        find_bar::request(search::Action::Count, true);
-    }
 }
 
 fn normal_dimensions(host: HWND) -> Option<(i32, i32)> {
@@ -1183,14 +1281,19 @@ unsafe extern "system" fn main_proc(
             WM_SIZE => {
                 layout(window);
                 app::publish_outline();
+                viewer::owner_position_changed(window);
             }
+            WM_MOVE => viewer::owner_position_changed(window),
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(window).max(96) as i32;
                 info.ptMinTrackSize.x = 500 * dpi / 96;
                 info.ptMinTrackSize.y = 360 * dpi / 96;
             }
-            WM_EXITSIZEMOVE => app::mark_layout_changed(),
+            WM_EXITSIZEMOVE => {
+                app::mark_layout_changed();
+                viewer::owner_position_changed(window);
+            }
             WM_DPICHANGED => {
                 let rect = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -1206,6 +1309,7 @@ unsafe extern "system" fn main_proc(
                     apply_chrome_fonts(windows);
                 }
                 layout(window);
+                viewer::owner_position_changed(window);
             }
             WM_COMMAND if (wparam.0 >> 16) & 0xffff == editor::SCEN_CHANGE && lparam.0 != 0 => {
                 match wparam.0 & 0xffff {
@@ -1352,6 +1456,74 @@ fn apply_chrome_fonts(window: Window) {
     }
 }
 
+const SPLIT_DRAG_TIMER: usize = 1;
+const LEFT_BUTTON_HELD: usize = 1;
+
+#[derive(Clone, Copy)]
+struct SplitDrag {
+    grab: i32,
+    pending: Option<(HWND, u32)>,
+    moves: usize,
+    layouts: usize,
+}
+
+thread_local! {
+    static SPLIT_DRAG: std::cell::Cell<Option<SplitDrag>> = const { std::cell::Cell::new(None) };
+}
+
+fn queue_split_drag(host: HWND, splitter: HWND, area: &Geometry, x: i32) {
+    let Some(mut drag) = SPLIT_DRAG.get() else {
+        return;
+    };
+    let dock = APP.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|app| app.settings.sidebar_visible && area.width >= area.scale(900))
+            .map_or(0, |app| {
+                sidebar::width(area, app.settings.sidebar_width) + area.scale(4)
+            })
+    });
+    let usable = (area.width - dock - 2 * area.scale(10) - area.scale(8)).max(1);
+    let left = x - dock - area.scale(10) - drag.grab;
+    let ratio = ((left * 1000 + usable / 2) / usable).clamp(180, 820) as u32;
+    let already_pending = drag.pending.replace((host, ratio)).is_some();
+    drag.moves += 1;
+    SPLIT_DRAG.set(Some(drag));
+    if !already_pending && unsafe { SetTimer(Some(splitter), SPLIT_DRAG_TIMER, 16, None) } == 0 {
+        flush_split_drag(splitter);
+    }
+}
+
+fn flush_split_drag(splitter: HWND) {
+    let _ = unsafe { KillTimer(Some(splitter), SPLIT_DRAG_TIMER) };
+    if let Some(mut drag) = SPLIT_DRAG.get()
+        && let Some((host, ratio)) = drag.pending.take()
+    {
+        SPLIT_DRAG.set(Some(drag));
+        if change_ratio(host, ratio)
+            && let Some(mut active) = SPLIT_DRAG.get()
+        {
+            active.layouts += 1;
+            SPLIT_DRAG.set(Some(active));
+        }
+    }
+}
+
+fn finish_split_drag(splitter: HWND, released: bool) {
+    if released {
+        flush_split_drag(splitter);
+    } else {
+        let _ = unsafe { KillTimer(Some(splitter), SPLIT_DRAG_TIMER) };
+    }
+    if let Some(drag) = SPLIT_DRAG.take() {
+        app::log_event(
+            "splitter_drag",
+            json!({
+                "released": released, "mouse_moves": drag.moves, "layouts": drag.layouts,
+            }),
+        );
+    }
+}
+
 unsafe extern "system" fn splitter_proc(
     window: HWND,
     message: u32,
@@ -1363,21 +1535,38 @@ unsafe extern "system" fn splitter_proc(
         match message {
             WM_LBUTTONDOWN => {
                 SetCapture(window);
+                if !is_sidebar {
+                    SPLIT_DRAG.set(Some(SplitDrag {
+                        grab: i32::from(lparam.0 as i16),
+                        pending: None,
+                        moves: 0,
+                        layouts: 0,
+                    }));
+                }
                 let _ = SetFocus(Some(window));
                 let _ = InvalidateRect(Some(window), None, false);
             }
             WM_LBUTTONUP | WM_CANCELMODE => {
-                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window {
+                if !is_sidebar {
+                    finish_split_drag(window, message == WM_LBUTTONUP);
+                }
+                if GetCapture() == window {
                     let _ = ReleaseCapture();
                 }
                 let _ = InvalidateRect(Some(window), None, false);
             }
-            WM_SIZE | WM_CAPTURECHANGED => {
-                // Resizing a child can preserve old pixels around the former
-                // center. Repaint the full rail whenever the center moves.
+            WM_TIMER if !is_sidebar && wparam.0 == SPLIT_DRAG_TIMER => flush_split_drag(window),
+            WM_CAPTURECHANGED => {
+                if !is_sidebar {
+                    finish_split_drag(window, false);
+                }
                 let _ = InvalidateRect(Some(window), None, false);
             }
-            WM_MOUSEMOVE if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window => {
+            WM_SIZE => {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_MOUSEMOVE if GetCapture() == window && wparam.0 & LEFT_BUTTON_HELD != 0 => {
                 let Some(host) = App::host() else {
                     return LRESULT(0);
                 };
@@ -1397,23 +1586,7 @@ unsafe extern "system" fn splitter_proc(
                         );
                         return LRESULT(0);
                     }
-                    let dock = APP.with_borrow(|slot| {
-                        slot.as_ref()
-                            .filter(|app| {
-                                app.settings.sidebar_visible
-                                    && geometry.width >= geometry.scale(900)
-                            })
-                            .map_or(0, |app| {
-                                sidebar::width(&geometry, app.settings.sidebar_width)
-                                    + geometry.scale(4)
-                            })
-                    });
-                    change_ratio(
-                        host,
-                        ((cursor.x - dock - geometry.scale(14)) * 1000
-                            / (geometry.width - dock - geometry.scale(28)).max(1))
-                        .clamp(180, 820) as u32,
-                    );
+                    queue_split_drag(host, window, &geometry, cursor.x);
                 }
             }
             WM_KEYDOWN if wparam.0 == 0x25 || wparam.0 == 0x27 => {
@@ -1487,14 +1660,22 @@ unsafe extern "system" fn splitter_proc(
     LRESULT(0)
 }
 
-fn change_ratio(host: HWND, ratio: u32) {
-    APP.with_borrow_mut(|slot| {
-        if let Some(app) = slot.as_mut() {
-            app.settings.ratio = ratio;
+fn change_ratio(host: HWND, ratio: u32) -> bool {
+    let changed = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return false;
+        };
+        if app.settings.ratio == ratio || !app.show_editor || !app.show_preview {
+            return false;
         }
+        app.settings.ratio = ratio;
+        true
     });
-    app::mark_layout_changed();
-    layout(host);
+    if changed {
+        app::mark_layout_changed();
+        layout_window(host, true);
+    }
+    changed
 }
 
 unsafe extern "system" fn preview_proc(
@@ -1551,6 +1732,8 @@ unsafe extern "system" fn preview_proc(
                             layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start, offset: app.preview_offset,
                             folded: &app.folded, details: &app.details, images: &app.assets.ready, image_revision: app.image_revision,
                             code_offsets: &app.code_offsets,
+                            code_hover: &app.code_hover, code_copied: &app.code_copied,
+                            code_drag_row: app.code_drag.map(|(rail, _)| rail.row),
                             selection: app.preview_selection, keyboard_index: app.preview_keyboard,
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
@@ -1611,7 +1794,10 @@ unsafe extern "system" fn preview_proc(
                     app::queue_images();
                 }
             }
-            WM_MOUSEWHEEL => app::wheel((wparam.0 >> 16) as i16),
+            WM_MOUSEWHEEL => {
+                app::preview_code_hover(None);
+                app::wheel((wparam.0 >> 16) as i16);
+            }
             WM_LBUTTONDOWN => {
                 let _ = SetFocus(Some(window));
                 let (x, y) = preview_point(window, lparam);
@@ -1619,9 +1805,22 @@ unsafe extern "system" fn preview_proc(
                     SetCapture(window);
                 }
             }
-            WM_MOUSEMOVE if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window => {
+            WM_MOUSEMOVE => {
                 let (x, y) = preview_point(window, lparam);
-                app::preview_move_selection(x, y);
+                if GetCapture() == window {
+                    app::preview_move_selection(x, y);
+                }
+                app::preview_code_hover(Some((x, y)));
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    dwHoverTime: 0,
+                });
+            }
+            WM_MOUSELEAVE => app::preview_code_hover(None),
+            WM_TIMER if matches!(wparam.0, app::CODE_HOVER_TIMER | app::CODE_COPY_TIMER) => {
+                app::preview_code_timer(window, wparam.0);
             }
             WM_CAPTURECHANGED => app::clear_preview_capture(),
             WM_CONTEXTMENU if lparam.0 != -1 => {

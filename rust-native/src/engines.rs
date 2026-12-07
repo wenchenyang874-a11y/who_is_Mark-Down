@@ -31,8 +31,8 @@ impl Engines {
         }
         let input = scratch.join("math.typ");
         let output = scratch.join("math.svg");
-        let expression = literal(latex);
-        let points = if display { 14 } else { 12 };
+        let expression = literal(&crate::math_spacing::normalize(latex));
+        let points = if display { 19 } else { 14 };
         fs::write(&input, format!("{MATH_IMPORT}#set page(width: auto, height: auto, margin: 1pt, fill: none)\n#set text(size: {points}pt)\n#mimath({expression}, block: {display})\n"))
             .map_err(|error| Failure::at("math_input", error))?;
         let mut command = self.typst_command(scratch);

@@ -738,9 +738,13 @@ pub fn set_tab(window: HWND, active: bool) {
 }
 
 pub fn ui_font(dpi: i32, bold: bool) -> HFONT {
+    interface_font(dpi, 14, bold)
+}
+
+pub fn interface_font(dpi: i32, height: i32, bold: bool) -> HFONT {
     unsafe {
         CreateFontW(
-            -14 * dpi / 96,
+            -height * dpi / 96,
             0,
             0,
             0,
@@ -859,12 +863,23 @@ fn toolbar_icon(dc: HDC, id: usize, origin: POINT, dpi: i32, color: Color) {
                 let _ = Ellipse(dc, a.x, a.y, b.x, b.y);
                 stroke(&[(9, 9), (14, 14)]);
             }
-            APPEARANCE => {
-                for (y, x) in [(4, 5), (8, 10), (12, 7)] {
-                    stroke(&[(2, y), (14, y)]);
-                    stroke(&[(x, y - 1), (x, y + 1)]);
-                }
-            }
+            APPEARANCE => stroke(&[
+                (5, 2),
+                (6, 2),
+                (7, 4),
+                (9, 4),
+                (10, 2),
+                (11, 2),
+                (15, 5),
+                (13, 8),
+                (11, 7),
+                (11, 14),
+                (5, 14),
+                (5, 7),
+                (3, 8),
+                (1, 5),
+                (5, 2),
+            ]),
             _ => (),
         }
         let _ = RestoreDC(dc, saved);

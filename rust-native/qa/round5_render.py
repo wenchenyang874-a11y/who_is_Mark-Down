@@ -2,7 +2,6 @@
 
 import argparse
 import ctypes as ct
-from ctypes import wintypes as w
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,7 +14,7 @@ import pypdfium2 as pdfium
 from capture_hwnd import capture
 from round2 import command, event, message, spawn, terminal
 from round2_dialogs import file_dialog
-from round4_render import repaint
+from round4_render import light_code_rail, preview_picture, repaint
 from smoke import USER32, matching_window, records, wait_until
 
 
@@ -112,11 +111,11 @@ def input_and_links(exe, output):
         message(preview, 0x0202, 0, coords(110, 94))
         repaint(preview)
         assert capture(host, output / "多段选区与代码滚动.png")
-        pane = w.RECT()
-        assert USER32.GetClientRect(preview, ct.byref(pane))
-        width = pane.right / scale
-        margin = max(24.0, (width - 740.0) / 2.0)
-        message(preview, 0x0202, 0, coords(width - margin - 75, 155))
+        image = preview_picture(host, preview, output / "多段选区与代码滚动.png")
+        _, track, y = light_code_rail(image, scale)
+        at_track = (y << 16) | track
+        message(preview, 0x0201, 1, at_track)
+        message(preview, 0x0202, 0, at_track)
         wait_until(lambda: event(log, "preview_code_scroll"), child)
         command(host, 128)
         reader = wait_until(lambda: matching_window(child.pid, "WimdAccessiblePreview"), child)

@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
+    time::{Duration, Instant},
 };
 use wimd_markdown::{
     BlockContent, BlockStyle, Graphic, Highlight, Layout, RichText, RowAlignment, ViewportFlow,
@@ -49,8 +50,6 @@ struct Typography {
     headings: [IDWriteTextFormat; 6],
     caption: IDWriteTextFormat,
     fold_markers: [IDWriteTextLayout; 2],
-    copy_label: IDWriteTextLayout,
-    code_arrows: [IDWriteTextLayout; 2],
     asset_labels: [IDWriteTextLayout; 6],
 }
 
@@ -67,6 +66,7 @@ struct Surface {
     link: ID2D1SolidColorBrush,
     code_background: ID2D1SolidColorBrush,
     selection: ID2D1SolidColorBrush,
+    code_control: ID2D1SolidColorBrush,
     bitmaps: RefCell<HashMap<Graphic, PreviewBitmap>>,
     backdrop: RefCell<Option<(u64, Option<ID2D1Bitmap>)>>,
     code_colors: RefCell<HashMap<[u8; 3], ID2D1SolidColorBrush>>,
@@ -84,6 +84,9 @@ pub struct Scene<'a> {
     pub images: &'a HashMap<Graphic, Option<Pixels>>,
     pub image_revision: u64,
     pub code_offsets: &'a HashMap<usize, f32>,
+    pub code_hover: &'a CodeHover,
+    pub code_copied: &'a HashMap<usize, Instant>,
+    pub code_drag_row: Option<usize>,
     pub selection: Option<Selection>,
     pub keyboard_index: Option<usize>,
 }
@@ -96,7 +99,94 @@ pub enum Interaction {
     Picture(Graphic),
     CopyCode(usize),
     Details(usize),
-    CodeOffset(usize, f32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum CodeControl {
+    Copy(usize),
+    Scroll(usize),
+}
+
+#[derive(Default)]
+pub struct CodeHover {
+    active: Option<CodeControl>,
+    previous: Option<CodeControl>,
+    since: Option<Instant>,
+    active_start: f32,
+    previous_start: f32,
+}
+
+impl CodeHover {
+    const TIME: Duration = Duration::from_millis(120);
+
+    pub fn set(&mut self, control: Option<CodeControl>) -> bool {
+        if self.active == control {
+            return false;
+        }
+        let active_start = control.map_or(0.0, |control| self.strength(control));
+        self.previous_start = self.active.map_or(0.0, |control| self.strength(control));
+        self.active_start = active_start;
+        self.previous = std::mem::replace(&mut self.active, control);
+        self.since = Some(Instant::now());
+        true
+    }
+
+    pub fn animating(&self) -> bool {
+        self.since.is_some_and(|since| since.elapsed() < Self::TIME)
+    }
+
+    fn strength(&self, control: CodeControl) -> f32 {
+        let progress = self.since.map_or(1.0, |since| {
+            (since.elapsed().as_secs_f32() / Self::TIME.as_secs_f32()).min(1.0)
+        });
+        if self.active == Some(control) {
+            self.active_start + (1.0 - self.active_start) * progress
+        } else if self.previous == Some(control) {
+            self.previous_start * (1.0 - progress)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CodeRail {
+    pub row: usize,
+    bounds: D2D_RECT_F,
+    thumb_width: f32,
+    thumb_left: f32,
+    maximum: f32,
+}
+
+impl CodeRail {
+    fn new(row: usize, bounds: D2D_RECT_F, maximum: f32, offset: f32) -> Self {
+        let width = bounds.right - bounds.left;
+        let thumb_width = (width * width / (width + maximum)).clamp(20.0_f32.min(width), width);
+        let thumb_left = bounds.left + (width - thumb_width) * offset / maximum;
+        Self {
+            row,
+            bounds,
+            thumb_width,
+            thumb_left,
+            maximum,
+        }
+    }
+
+    pub fn grab(self, x: f32) -> f32 {
+        if x >= self.thumb_left && x <= self.thumb_left + self.thumb_width {
+            x - self.thumb_left
+        } else {
+            self.thumb_width / 2.0
+        }
+    }
+
+    pub fn offset(self, x: f32, grab: f32) -> f32 {
+        let travel = self.bounds.right - self.bounds.left - self.thumb_width;
+        if travel <= f32::EPSILON {
+            return 0.0;
+        }
+        ((x - self.bounds.left - grab) / travel).clamp(0.0, 1.0) * self.maximum
+    }
 }
 
 struct Hit {
@@ -131,11 +221,39 @@ pub struct Frame {
     hits: Vec<Hit>,
     text_hits: Vec<TextHit>,
     pictures: Vec<PictureHit>,
+    code_rails: Vec<CodeRail>,
     selection: Option<Selection>,
     keyboard: Vec<Hit>,
 }
 
+fn contains(bounds: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
+}
+
 impl Frame {
+    pub fn code_rail_at(&self, x: f32, y: f32) -> Option<CodeRail> {
+        self.code_rails
+            .iter()
+            .copied()
+            .find(|rail| contains(&rail.bounds, x, y))
+    }
+
+    pub fn code_control_at(&self, x: f32, y: f32) -> Option<CodeControl> {
+        if let Some(rail) = self.code_rail_at(x, y) {
+            Some(CodeControl::Scroll(rail.row))
+        } else {
+            self.hits.iter().find_map(|hit| {
+                if let Interaction::CopyCode(row) = hit.target
+                    && contains(&hit.bounds, x, y)
+                {
+                    Some(CodeControl::Copy(row))
+                } else {
+                    None
+                }
+            })
+        }
+    }
+
     pub fn picture_at(&self, x: f32, y: f32) -> Option<&PictureHit> {
         self.pictures.iter().find(|hit| {
             let b = hit.bounds;
@@ -144,9 +262,7 @@ impl Frame {
     }
 
     pub fn interaction_at(&self, x: f32, y: f32) -> Option<Interaction> {
-        let inside = |bounds: &D2D_RECT_F| {
-            x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
-        };
+        let inside = |bounds: &D2D_RECT_F| contains(bounds, x, y);
         if let Some(hit) = self.hits.iter().find(|hit| inside(&hit.bounds)) {
             return Some(hit.target.clone());
         }
@@ -536,8 +652,6 @@ impl Typography {
                 text_factory.CreateTextLayout(&text, &controls, width, 32.0)
             };
             let fold_markers = [label("▾", 20.0)?, label("▸", 20.0)?];
-            let copy_label = label("复制", 44.0)?;
-            let code_arrows = [label("‹", 14.0)?, label("›", 14.0)?];
             let asset_labels = [
                 label("公式加载中…", 152.0)?,
                 label("图片加载中…", 152.0)?,
@@ -554,8 +668,6 @@ impl Typography {
                 headings,
                 caption,
                 fold_markers,
-                copy_label,
-                code_arrows,
                 asset_labels,
             })
         }
@@ -631,6 +743,7 @@ impl Preview {
                 let link = target.CreateSolidColorBrush(&palette.link.d2d(1.0), None)?;
                 let code_background = target.CreateSolidColorBrush(&palette.code.d2d(1.0), None)?;
                 let selection = target.CreateSolidColorBrush(&palette.selection.d2d(0.62), None)?;
+                let code_control = target.CreateSolidColorBrush(&palette.muted.d2d(1.0), None)?;
                 self.surface = Some(Surface {
                     target,
                     size,
@@ -644,6 +757,7 @@ impl Preview {
                     link,
                     code_background,
                     selection,
+                    code_control,
                     bitmaps: RefCell::new(HashMap::new()),
                     backdrop: RefCell::new(None),
                     code_colors: RefCell::new(HashMap::new()),
@@ -704,13 +818,15 @@ impl Preview {
                 {
                     0.0
                 }
-                (_, Some(next)) if matches!(next.style, BlockStyle::Heading(1 | 2)) => 20.0,
+                (_, Some(next)) if matches!(next.style, BlockStyle::Heading(1 | 2)) => 32.0,
+                (_, Some(next)) if matches!(next.style, BlockStyle::Heading(_)) => 24.0,
                 (BlockContent::Task { .. }, Some(next))
                     if matches!(next.content, BlockContent::Task { .. }) =>
                 {
                     7.0
                 }
-                (_, _) if matches!(block.style, BlockStyle::Heading(_)) => 9.0,
+                (_, _) if matches!(block.style, BlockStyle::Heading(1 | 2)) => 18.0,
+                (_, _) if matches!(block.style, BlockStyle::Heading(_)) => 15.0,
                 _ => 14.0,
             };
             let Some((x, y, width)) = flow.position(block.indent) else {
@@ -974,7 +1090,10 @@ impl Preview {
                         scene.images,
                     )?;
                     let text_top = y + 41.0;
-                    let height = text_top - y + measured.height.max(18.0) + padding;
+                    let text_bottom = text_top + measured.height.max(18.0);
+                    let maximum = (measured.width - content_width).max(0.0);
+                    let scrollable = maximum > 0.5 && content_width >= 24.0;
+                    let height = text_bottom - y + padding + if scrollable { 12.0 } else { 0.0 };
                     let panel = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: x,
@@ -986,16 +1105,10 @@ impl Preview {
                         radiusY: 8.0,
                     };
                     let content_right = x + width - padding;
-                    let maximum = (measured.width - content_width).max(0.0);
-                    let arrow_width = (content_width / 4.0).min(24.0);
-                    let copy_width = if maximum > 0.0 {
-                        (content_width - 2.0 * arrow_width - 4.0).clamp(1.0, 50.0)
-                    } else {
-                        content_width.min(50.0)
-                    };
+                    let copy_width = content_width.min(30.0);
                     let bounds = D2D_RECT_F {
                         left: content_right - copy_width,
-                        top: y + 8.0,
+                        top: y + 7.0,
                         right: content_right,
                         bottom: y + 33.0,
                     };
@@ -1006,26 +1119,12 @@ impl Preview {
                         surface
                             .target
                             .DrawRoundedRectangle(&panel, &surface.border, 1.0, None);
-                        surface.target.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: bounds,
-                                radiusX: 5.0,
-                                radiusY: 5.0,
-                            },
-                            &surface.border,
-                            1.0,
-                            None,
-                        );
-                        surface.target.DrawTextLayout(
-                            Vector2 {
-                                X: bounds.left + (copy_width - 32.0).max(0.0) / 2.0,
-                                Y: bounds.top + 2.0,
-                            },
-                            &typography.copy_label,
-                            &surface.link,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        );
                     }
+                    surface.draw_code_copy(
+                        bounds,
+                        scene.code_hover.strength(CodeControl::Copy(row)),
+                        scene.code_copied.contains_key(&row),
+                    );
                     surface.horizontal_line(x + padding, content_right, y + 37.5);
                     frame.hits.push(Hit {
                         bounds,
@@ -1037,7 +1136,7 @@ impl Preview {
                         .copied()
                         .unwrap_or_default()
                         .min(maximum);
-                    let caption_right = bounds.left - if maximum > 0.0 { 52.0 } else { 8.0 };
+                    let caption_right = bounds.left - 8.0;
                     let caption_width = caption_right - (x + padding);
                     if caption_width >= 40.0
                         && let Some(language) =
@@ -1076,49 +1175,33 @@ impl Preview {
                             surface.target.PopAxisAlignedClip();
                         }
                     }
-                    if maximum > 0.0 && arrow_width >= 8.0 {
-                        for (index, target) in [
-                            (offset - content_width * 0.7).max(0.0),
-                            (offset + content_width * 0.7).min(maximum),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            if target == offset {
-                                continue;
-                            }
-                            let left = bounds.left - 2.0 - (2 - index) as f32 * arrow_width;
-                            let rect = D2D_RECT_F {
-                                left,
-                                top: bounds.top,
-                                right: left + arrow_width - 2.0,
-                                bottom: bounds.bottom,
-                            };
-                            unsafe {
-                                surface
-                                    .target
-                                    .DrawRectangle(&rect, &surface.border, 1.0, None);
-                                surface.target.DrawTextLayout(
-                                    Vector2 {
-                                        X: left + (arrow_width - 10.0).max(0.0) / 2.0,
-                                        Y: rect.top + 2.0,
-                                    },
-                                    &typography.code_arrows[index],
-                                    &surface.link,
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                );
-                            }
-                            frame.hits.push(Hit {
-                                bounds: rect,
-                                target: Interaction::CodeOffset(row, target),
-                            });
-                        }
+                    if scrollable {
+                        let rail = CodeRail::new(
+                            row,
+                            D2D_RECT_F {
+                                left: x + padding,
+                                right: content_right,
+                                top: text_bottom + 4.0,
+                                bottom: text_bottom + 16.0,
+                            },
+                            maximum,
+                            offset,
+                        );
+                        surface.draw_code_rail(
+                            rail,
+                            if scene.code_drag_row == Some(row) {
+                                1.0
+                            } else {
+                                scene.code_hover.strength(CodeControl::Scroll(row))
+                            },
+                        );
+                        frame.code_rails.push(rail);
                     }
                     let clip = D2D_RECT_F {
                         left: x + padding,
                         right: content_right,
                         top: text_top,
-                        bottom: y + height,
+                        bottom: text_bottom,
                     };
                     unsafe {
                         surface
@@ -1132,8 +1215,10 @@ impl Preview {
                         text_top,
                         content_width + offset,
                     );
-                    if let Some(hit) = frame.text_hits.last_mut() {
-                        hit.bounds.left = clip.left;
+                    if let Some(hit) = frame.text_hits.last_mut()
+                        && hit.text.key == measured.key
+                    {
+                        hit.bounds = clip;
                     }
                     unsafe {
                         surface.target.PopAxisAlignedClip();
@@ -1195,7 +1280,12 @@ impl Preview {
                         surface.draw_quote(x, y, width, height);
                     }
                     surface.draw_text(&mut frame, &layout, x + padding, y + inset, text_width);
-                    flow.advance_with_gap(height, gap);
+                    let divider = matches!(block.style, BlockStyle::Heading(_))
+                        && !next.is_some_and(|next| matches!(next.content, BlockContent::Rule));
+                    if divider {
+                        surface.horizontal_line(x, x + width, y + height + 9.5);
+                    }
+                    flow.advance_with_gap(height + if divider { 10.0 } else { 0.0 }, gap);
                 }
             }
             frame.row_extents.push((row, flow.cursor() - y));
@@ -1491,6 +1581,113 @@ impl Surface {
             self.target.FillRoundedRectangle(&tile, &self.soft_panel);
             self.target
                 .DrawRoundedRectangle(&tile, &self.border, 1.0, None);
+        }
+    }
+
+    fn draw_code_copy(&self, bounds: D2D_RECT_F, hover: f32, copied: bool) {
+        let palette = self.palette;
+        let weight = (hover * 100.0) as u16;
+        let button = D2D1_ROUNDED_RECT {
+            rect: bounds,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        let x = (bounds.left + bounds.right) / 2.0;
+        let y = (bounds.top + bounds.bottom) / 2.0;
+        let brush = &self.code_control;
+        unsafe {
+            brush.SetColor(&palette.code.mix(palette.selection, weight).d2d(1.0));
+            self.target.FillRoundedRectangle(&button, brush);
+            brush.SetColor(&palette.border.mix(palette.accent, weight).d2d(1.0));
+            self.target.DrawRoundedRectangle(&button, brush, 1.0, None);
+            let icon = if copied && !palette.high_contrast() {
+                let brightness: u16 = palette.code.0.into_iter().map(u16::from).sum();
+                if brightness < 384 {
+                    Color::hex(0x71DF91)
+                } else {
+                    Color::hex(0x16743C)
+                }
+            } else {
+                palette.muted.mix(palette.ink, weight)
+            };
+            brush.SetColor(&icon.d2d(1.0));
+            let line = |ax, ay, bx, by, width| {
+                self.target.DrawLine(
+                    Vector2 {
+                        X: x + ax,
+                        Y: y + ay,
+                    },
+                    Vector2 {
+                        X: x + bx,
+                        Y: y + by,
+                    },
+                    brush,
+                    width,
+                    None,
+                );
+            };
+            if copied {
+                line(-6.0, 0.0, -2.0, 4.0, 2.0);
+                line(-2.0, 4.0, 6.0, -4.0, 2.0);
+            } else {
+                line(-6.0, 2.0, -6.0, -7.0, 1.4);
+                line(-6.0, -7.0, 2.0, -7.0, 1.4);
+                self.target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x - 3.0,
+                            top: y - 4.0,
+                            right: x + 6.0,
+                            bottom: y + 7.0,
+                        },
+                        radiusX: 1.8,
+                        radiusY: 1.8,
+                    },
+                    brush,
+                    1.4,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_code_rail(&self, rail: CodeRail, hover: f32) {
+        let center = (rail.bounds.top + rail.bounds.bottom) / 2.0;
+        let brush = &self.code_control;
+        let rounded = |left, right, half| D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top: center - half,
+                right,
+                bottom: center + half,
+            },
+            radiusX: half,
+            radiusY: half,
+        };
+        let palette = self.palette;
+        unsafe {
+            brush.SetColor(
+                &palette
+                    .code
+                    .mix(palette.muted, 13 + (hover * 12.0) as u16)
+                    .d2d(1.0),
+            );
+            self.target
+                .FillRoundedRectangle(&rounded(rail.bounds.left, rail.bounds.right, 2.0), brush);
+            brush.SetColor(
+                &palette
+                    .muted
+                    .mix(palette.accent, (hover * 100.0) as u16)
+                    .d2d(1.0),
+            );
+            self.target.FillRoundedRectangle(
+                &rounded(
+                    rail.thumb_left,
+                    rail.thumb_left + rail.thumb_width,
+                    2.0 + 1.5 * hover,
+                ),
+                brush,
+            );
         }
     }
 
