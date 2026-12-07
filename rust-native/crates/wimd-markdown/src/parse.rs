@@ -150,9 +150,14 @@ impl Document {
                 - 1,
             bytes,
         };
+        let (input, display_math) = if profile.math {
+            protect_display_math(source, &starts, options)
+        } else {
+            (std::borrow::Cow::Borrowed(source), Vec::new())
+        };
         let mut document = Self::default();
         let mut stack = Vec::<Node>::new();
-        for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(&input, options).into_offset_iter() {
             let node = match event {
                 Event::Start(tag) => {
                     stack.push(Node {
@@ -166,7 +171,19 @@ impl Document {
                     .pop()
                     .expect("pulldown-cmark emits balanced containers"),
                 event => {
-                    let Some(kind) = leaf(event) else { continue };
+                    let Some(mut kind) = leaf(event) else {
+                        continue;
+                    };
+                    if let NodeKind::Inline(InlineKind::Math {
+                        display: true,
+                        source: math,
+                    }) = &mut kind
+                        && let Ok(index) =
+                            display_math.binary_search_by_key(&range.start, |span| span.start)
+                        && display_math[index] == range
+                    {
+                        *math = source[range.start + 2..range.end - 2].trim().to_owned();
+                    }
                     Node {
                         kind,
                         source: span(range),
@@ -188,6 +205,78 @@ impl Document {
         );
         document
     }
+}
+
+/// A standalone display fence owns its body before CommonMark interprets
+/// block syntax such as a line of '=' as a Setext heading underline.
+/// The parser sees a placeholder with identical byte offsets. The math node
+/// reads the original text, including its internal line breaks.
+fn protect_display_math<'a>(
+    source: &'a str,
+    starts: &[usize],
+    options: Options,
+) -> (std::borrow::Cow<'a, str>, Vec<Range<usize>>) {
+    use std::borrow::Cow;
+    let delimiters: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &start)| {
+            let end = starts.get(index + 1).copied().unwrap_or(source.len());
+            let line = &source[start..end];
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            (indent <= 3 && trimmed.trim_end_matches([' ', '\t', '\r', '\n']) == "$$")
+                .then_some(start + indent)
+        })
+        .collect();
+    if delimiters.len() < 2 {
+        return (Cow::Borrowed(source), Vec::new());
+    }
+    let mut excluded: Vec<_> = Parser::new_ext(source, options)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(
+                event,
+                Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_))
+                    | Event::Code(_)
+            )
+            .then_some(range)
+        })
+        .collect();
+    excluded.sort_unstable_by_key(|span| span.start);
+    let mut spans = Vec::new();
+    let mut opening = None;
+    let mut barriers = excluded.into_iter().peekable();
+    let mut blocked_until = 0;
+    for fence in delimiters {
+        while barriers.peek().is_some_and(|span| span.start <= fence) {
+            blocked_until = blocked_until.max(barriers.next().unwrap().end);
+            opening = None;
+        }
+        if fence < blocked_until {
+            continue;
+        }
+        if let Some(start) = opening.take() {
+            if !source[start + 2..fence].trim().is_empty() {
+                spans.push(start..fence + 2);
+            }
+        } else {
+            opening = Some(fence);
+        }
+    }
+    if spans.is_empty() {
+        return (Cow::Borrowed(source), spans);
+    }
+    let mut input = source.as_bytes().to_vec();
+    for span in &spans {
+        let body = &mut input[span.start + 2..span.end - 2];
+        body.fill(b' ');
+        body[0] = b'x';
+    }
+    (
+        Cow::Owned(String::from_utf8(input).expect("only whole UTF-8 spans were replaced")),
+        spans,
+    )
 }
 
 fn container(tag: Tag<'_>) -> NodeKind {

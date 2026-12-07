@@ -35,10 +35,16 @@ impl Engines {
         let points = if display { 14 } else { 12 };
         fs::write(&input, format!("{MATH_IMPORT}#set page(width: auto, height: auto, margin: 1pt)\n#set text(size: {points}pt)\n#mimath({expression}, block: {display})\n"))
             .map_err(|error| Failure::at("math_input", error))?;
-        self.typst(
+        let mut command = self.typst_command(scratch);
+        // Typst includes its default math and Latin fonts. Non-ASCII input
+        // may need system fallback fonts, for example for text inside LaTeX.
+        if latex.is_ascii() {
+            command.arg("--ignore-system-fonts");
+        }
+        command.arg(input).arg(&output);
+        run(
+            command,
             scratch,
-            &input,
-            &output,
             Duration::from_secs(6),
             "math_typeset",
             None,
@@ -74,6 +80,12 @@ impl Engines {
         stage: &'static str,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), Failure> {
+        let mut command = self.typst_command(scratch);
+        command.arg(input).arg(output);
+        run(command, scratch, timeout, stage, cancel)
+    }
+
+    fn typst_command(&self, scratch: &Path) -> Command {
         let mut command = Command::new(self.directory.join("typst.exe"));
         command
             .arg("compile")
@@ -83,10 +95,8 @@ impl Engines {
             .arg(self.directory.join("packages"))
             .arg("--package-cache-path")
             .arg(scratch.join("packages"))
-            .args([OsStr::new("--jobs"), OsStr::new("2")])
-            .arg(input)
-            .arg(output);
-        run(command, scratch, timeout, stage, cancel)
+            .args([OsStr::new("--jobs"), OsStr::new("2")]);
+        command
     }
 }
 

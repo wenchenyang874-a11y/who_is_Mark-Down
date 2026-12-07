@@ -43,6 +43,10 @@ const SCI_DOCLINEFROMVISIBLE: u32 = 2221;
 const SCI_VISIBLEFROMDOCLINE: u32 = 2220;
 const SCI_SETFIRSTVISIBLELINE: u32 = 2613;
 const SCI_LINESONSCREEN: u32 = 2370;
+const SCI_GETLINECOUNT: u32 = 2154;
+const SCI_WRAPCOUNT: u32 = 2235;
+const SCI_SETVSCROLLBAR: u32 = 2280;
+const SCI_SETHSCROLLBAR: u32 = 2130;
 const SCI_SETTARGETRANGE: u32 = 2686;
 const SCI_REPLACETARGET: u32 = 2194;
 const SCI_BEGINUNDOACTION: u32 = 2078;
@@ -75,6 +79,27 @@ pub fn configure(editor: HWND) {
     call(editor, SCI_SETMARGINTYPEN, 0, 1);
     call(editor, SCI_SETMARGINWIDTHN, 0, 45);
     call(editor, SCI_SETWRAPMODE, 1, 0);
+    call(editor, SCI_SETVSCROLLBAR, 0, 0);
+    call(editor, SCI_SETHSCROLLBAR, 0, 0);
+}
+
+pub fn scroll_state(editor: HWND) -> (usize, usize, usize) {
+    let start = call(editor, SCI_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let page = call(editor, SCI_LINESONSCREEN, 0, 0).max(1) as usize;
+    let last = call(editor, SCI_GETLINECOUNT, 0, 0)
+        .saturating_sub(1)
+        .max(0) as usize;
+    let display = call(editor, SCI_VISIBLEFROMDOCLINE, last, 0).max(0) as usize;
+    let wrapped = call(editor, SCI_WRAPCOUNT, last, 0).max(1) as usize;
+    (
+        start,
+        display.saturating_add(wrapped).saturating_sub(page),
+        page,
+    )
+}
+
+pub fn scroll_display(editor: HWND, line: usize) {
+    call(editor, SCI_SETFIRSTVISIBLELINE, line, 0);
 }
 
 pub fn set_font(editor: HWND, font: &Font) {

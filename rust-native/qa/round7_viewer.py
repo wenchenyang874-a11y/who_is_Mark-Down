@@ -96,9 +96,8 @@ def exercise(exe, output):
         assert USER32.PostMessageW(host, 0x0100, 0x0D, 1)
         window = wait_until(lambda: matching_window(child.pid, VIEWER), child)
         assert USER32.GetWindow(window, 4) == host
-        canvas = USER32.GetDlgItem(window, 308)
-        status = USER32.GetDlgItem(window, 307)
-        assert canvas and status
+        canvas = wait_until(lambda: USER32.GetDlgItem(window, 308), child)
+        status = wait_until(lambda: USER32.GetDlgItem(window, 307), child)
         def status_text():
             buffer = ct.create_unicode_buffer(256)
             message(status, 0x000D, len(buffer), ct.addressof(buffer))
@@ -152,6 +151,27 @@ def exercise(exe, output):
         message(canvas, 0x020A, 120 << 16, screen_point(canvas, (60, 60)))
         wait_until(lambda: "125%" in status_text(), child)
         evidence["drag_and_wheel_zoom"] = True
+        repaint(canvas)
+        zoomed = preview_picture(window, canvas, output / "image-navigator.png")
+        scale = USER32.GetDpiForWindow(canvas) / 96
+        accent = {(83, 86, 189), (174, 184, 255)}
+
+        def navigator_box(image):
+            points = [(x, y)
+                      for x in range(image.width - round(175 * scale), image.width - round(10 * scale))
+                      for y in range(image.height - round(120 * scale), image.height - round(10 * scale))
+                      if image.getpixel((x, y)) in accent]
+            assert len(points) > 20, "navigator viewport outline is missing"
+            return min(x for x, _ in points), min(y for _, y in points), max(x for x, _ in points), max(y for _, y in points)
+
+        assert navigator_box(actual) != navigator_box(zoomed)
+        message(canvas, 0x0201, 1, pack(50, 50))
+        message(canvas, 0x0200, 1, pack(190, 98))
+        message(canvas, 0x0202, 0, pack(190, 98))
+        repaint(canvas)
+        navigator_panned = preview_picture(window, canvas, output / "image-navigator-panned.png")
+        assert navigator_box(zoomed) != navigator_box(navigator_panned)
+        evidence["navigator_tracks_pan_and_zoom"] = True
 
         for id, target in [(305, output / "副本.png"), (306, output / "透明 PNG.png")]:
             previous = event(log, "picture_save_finished")

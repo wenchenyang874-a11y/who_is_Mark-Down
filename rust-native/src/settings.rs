@@ -63,7 +63,12 @@ pub struct Settings {
     pub height: i32,
     pub sidebar: SidebarMode,
     pub sidebar_visible: bool,
+    pub sidebar_width: i32,
 }
+
+pub const SIDEBAR_MIN: i32 = 204;
+pub const SIDEBAR_MAX: i32 = 440;
+pub const SIDEBAR_DEFAULT: i32 = 232;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -74,6 +79,7 @@ impl Default for Settings {
             height: 730,
             sidebar: SidebarMode::Recent,
             sidebar_visible: true,
+            sidebar_width: SIDEBAR_DEFAULT,
         }
     }
 }
@@ -157,6 +163,8 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
             _ => SidebarMode::Recent,
         },
         sidebar_visible: value["sidebar_visible"].as_bool().unwrap_or(true),
+        sidebar_width: number("sidebar_width", i64::from(SIDEBAR_DEFAULT))
+            .clamp(i64::from(SIDEBAR_MIN), i64::from(SIDEBAR_MAX)) as i32,
     })
 }
 
@@ -198,8 +206,12 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.sidebar_visible != previous.sidebar_visible {
         combined.sidebar_visible = changed.sidebar_visible;
     }
+    if changed.sidebar_width != previous.sidebar_width {
+        combined.sidebar_width = changed.sidebar_width;
+    }
     let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
-        "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible}).to_string();
+        "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
+        "sidebar_width": combined.sidebar_width}).to_string();
     document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})
 }
 

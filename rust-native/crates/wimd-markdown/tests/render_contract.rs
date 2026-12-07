@@ -218,6 +218,33 @@ fn graphics_stay_typed_in_paragraphs_and_fenced_blocks() {
 }
 
 #[test]
+fn multiline_display_math_takes_precedence_over_setext() {
+    use wimd_markdown::Graphic;
+    let equation =
+        "g_{k,\\mathrm{opt}}\r\n=\r\n\\frac{\\mathbb{E}[d_ku_k^*]}\r\n{\\mathbb{E}[|u_k|^2]}";
+    let input = format!(
+        "# 前言\r\n\r\n$$\r\n{equation}\r\n$$\r\n\r\n后文\r\n\r\n```tex\r\n$$\r\n=\r\n$$\r\n```\r\n\r\n标题\r\n="
+    );
+    let model = Layout::from_document(&Document::parse(&input));
+    assert_eq!(
+        model
+            .headings()
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["前言", "标题"]
+    );
+    let math = &model.blocks()[1];
+    assert_eq!((math.source.start_line, math.source.end_line), (2, 7));
+    assert!(matches!(&math.content, BlockContent::Graphic {
+        graphic: Graphic::Math { source, display: true }, ..
+    } if source.as_ref() == equation));
+    assert!(
+        matches!(&model.blocks()[3].content, BlockContent::Code { text, .. } if text.contains("$$\n=\n$$"))
+    );
+}
+
+#[test]
 fn static_html_details_cells_and_footnotes_share_source_navigation() {
     use std::collections::HashSet;
     let input = concat!(

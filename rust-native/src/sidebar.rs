@@ -7,16 +7,22 @@ use crate::{
     wide,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Component, Path, PathBuf, Prefix},
+    time::{Duration, Instant},
 };
 use wimd_markdown::Heading;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::Gdi::ScreenToClient,
-        UI::{Controls::*, Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::*},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::*,
+        UI::{
+            Controls::*,
+            Input::KeyboardAndMouse::{GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
     },
     core::{PWSTR, w},
 };
@@ -32,11 +38,24 @@ pub const WORKSPACE_TREE: usize = 154;
 pub const RECENT_TREE: usize = 155;
 pub const OUTLINE_TREE: usize = 156;
 pub const PANEL: usize = 157;
-pub const WIDTH: i32 = 232;
+
+pub fn width(area: &Geometry, value: i32) -> i32 {
+    let minimum_content = if area.width >= area.scale(900) {
+        500
+    } else {
+        120
+    };
+    area.scale(value)
+        .min(area.width - area.scale(minimum_content))
+        .max(0)
+}
 
 thread_local! {
     static STATE: RefCell<Option<Sidebar>> = const { RefCell::new(None) };
+    static HOT_ROW: Cell<Option<(HWND, HTREEITEM, Instant)>> = const { Cell::new(None) };
 }
+const HOVER_TIMER: usize = 0x5749;
+const HOVER_DURATION: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 pub struct Controls {
@@ -98,6 +117,9 @@ pub fn initialize(controls: Controls) {
             TVS_EX_DOUBLEBUFFER as isize,
         );
         handle(tree, CCM_SETVERSION, 5, 0);
+        unsafe {
+            let _ = SetWindowSubclass(tree, Some(row_hover), 1, 0);
+        }
     }
     let mut sidebar = Sidebar {
         controls,
@@ -130,17 +152,11 @@ pub fn arrange(
     toolbar: i32,
     footer: i32,
     mode: SidebarMode,
-    visible: bool,
-    overlay: bool,
+    drawn: bool,
+    width: i32,
 ) -> i32 {
-    let canonical_width = area.scale(WIDTH);
     let narrow = area.width < area.scale(900);
-    let drawn = if narrow { overlay } else { visible };
-    let width = if drawn {
-        canonical_width.min(area.width)
-    } else {
-        0
-    };
+    let width = if drawn { width } else { 0 };
     let bar = area.scale(42);
     let toggle_width = area.scale(68);
     let put = |control, x, y, width, height, display| unsafe {
@@ -270,12 +286,208 @@ pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
     let item = unsafe { &mut *pointer.cast::<NMTVCUSTOMDRAW>() };
     match item.nmcd.dwDrawStage {
         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-        CDDS_ITEMPREPAINT if item.nmcd.uItemState.0 & CDIS_SELECTED.0 != 0 => {
-            item.clrText = palette.ink.rgb();
-            item.clrTextBk = palette.navigation().mix(palette.accent, 22).rgb();
-            CDRF_NEWFONT
+        CDDS_ITEMPREPAINT => {
+            let tree = item.nmcd.hdr.hwndFrom;
+            let row = HTREEITEM(item.nmcd.dwItemSpec as isize);
+            let selected = item.nmcd.uItemState.0 & CDIS_SELECTED.0 != 0;
+            let hover = HOT_ROW
+                .with(Cell::get)
+                .filter(|&(hwnd, item, _)| hwnd == tree && item == row);
+            let strength = hover.map_or(0, |(_, _, since)| {
+                (since.elapsed().as_millis().min(HOVER_DURATION.as_millis()) * 9
+                    / HOVER_DURATION.as_millis()) as u16
+            });
+            if (selected || hover.is_some())
+                && paint_row(tree, row, item.nmcd.hdc, palette, selected, strength)
+            {
+                CDRF_SKIPDEFAULT
+            } else {
+                CDRF_DODEFAULT
+            }
         }
         _ => CDRF_DODEFAULT,
+    }
+}
+
+fn paint_row(
+    tree: HWND,
+    row: HTREEITEM,
+    dc: HDC,
+    palette: appearance::Palette,
+    selected: bool,
+    strength: u16,
+) -> bool {
+    let mut label = [0u16; 1024];
+    let mut item = TVITEMW {
+        mask: TVIF_HANDLE | TVIF_TEXT | TVIF_STATE | TVIF_IMAGE | TVIF_CHILDREN,
+        hItem: row,
+        stateMask: TREE_VIEW_ITEM_STATE_FLAGS(TVIS_BOLD.0 | TVIS_EXPANDED.0),
+        pszText: PWSTR(label.as_mut_ptr()),
+        cchTextMax: label.len() as i32,
+        ..Default::default()
+    };
+    let mut rect = RECT::default();
+    unsafe {
+        std::ptr::addr_of_mut!(rect)
+            .cast::<HTREEITEM>()
+            .write_unaligned(row);
+    }
+    if handle(
+        tree,
+        TVM_GETITEMW,
+        0,
+        std::ptr::from_mut(&mut item) as isize,
+    ) == 0
+        || handle(
+            tree,
+            TVM_GETITEMRECT,
+            1,
+            std::ptr::from_mut(&mut rect) as isize,
+        ) == 0
+    {
+        return false;
+    }
+    let Some(area) = Geometry::of(tree) else {
+        return false;
+    };
+    let bounds = RECT {
+        left: area.scale(2),
+        top: rect.top + area.scale(2),
+        right: area.width - area.scale(3),
+        bottom: rect.bottom - area.scale(2),
+    };
+    let background = palette
+        .navigation()
+        .mix(palette.accent, if selected { 21 } else { strength });
+    let outline = (selected && unsafe { GetFocus() } == tree).then_some(palette.accent);
+    appearance::round(dc, &bounds, area.scale(9), background, outline);
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return false;
+        }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, palette.ink.rgb());
+        let font = crate::chrome::font(tree, item.state.0 & TVIS_BOLD.0 != 0);
+        SelectObject(dc, font);
+        let images = HIMAGELIST(handle(tree, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0));
+        let mut icon_left = rect.left;
+        if item.iImage >= 0 && !images.is_invalid() {
+            let mut width = 0;
+            let mut height = 0;
+            if ImageList_GetIconSize(images, Some(&mut width), Some(&mut height)).as_bool() {
+                icon_left -= width + area.scale(2);
+                let _ = ImageList_Draw(
+                    images,
+                    item.iImage,
+                    dc,
+                    icon_left,
+                    (rect.top + rect.bottom - height) / 2,
+                    ILD_TRANSPARENT,
+                );
+            }
+        }
+        if item.cChildren.0 != 0 {
+            let x = icon_left - area.scale(10);
+            let y = (rect.top + rect.bottom) / 2;
+            let extent = area.scale(3);
+            let pen = CreatePen(PS_SOLID, 1, palette.muted.rgb());
+            let old = SelectObject(dc, pen.into());
+            let delta = if item.state.0 & TVIS_EXPANDED.0 != 0 {
+                [(x - extent, y - 1), (x, y + 2), (x + extent, y - 1)]
+            } else {
+                [(x - 1, y - extent), (x + 2, y), (x - 1, y + extent)]
+            };
+            let _ = Polyline(dc, &delta.map(|(x, y)| POINT { x, y }));
+            SelectObject(dc, old);
+            let _ = DeleteObject(pen.into());
+        }
+        rect.right = rect.right.max(rect.left + 1);
+        let len = label
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(label.len());
+        DrawTextW(
+            dc,
+            &mut label[..len],
+            &mut rect,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let _ = RestoreDC(dc, saved);
+    }
+    true
+}
+
+unsafe extern "system" fn row_hover(
+    tree: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                let pt = POINT {
+                    x: i32::from(lparam.0 as i16),
+                    y: i32::from((lparam.0 >> 16) as i16),
+                };
+                let mut hit = TVHITTESTINFO {
+                    pt,
+                    ..Default::default()
+                };
+                handle(tree, TVM_HITTEST, 0, std::ptr::from_mut(&mut hit) as isize);
+                let row = (hit.hItem.0 != 0).then_some((tree, hit.hItem));
+                let changed = HOT_ROW.with(|current| {
+                    let previous = current.get().map(|(hwnd, item, _)| (hwnd, item));
+                    if previous == row {
+                        return false;
+                    }
+                    current.set(row.map(|(hwnd, item)| (hwnd, item, Instant::now())));
+                    true
+                });
+                if changed {
+                    let _ = InvalidateRect(Some(tree), None, false);
+                    if row.is_some() {
+                        SetTimer(Some(tree), HOVER_TIMER, 16, None);
+                    }
+                }
+                if changed && hovered(tree) {
+                    let mut tracking = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: tree,
+                        ..Default::default()
+                    };
+                    let _ = TrackMouseEvent(&mut tracking);
+                }
+            }
+            WM_TIMER if wparam.0 == HOVER_TIMER => {
+                let _ = InvalidateRect(Some(tree), None, false);
+                if HOT_ROW.with(Cell::get).is_none_or(|(owner, _, started)| {
+                    owner != tree || started.elapsed() >= HOVER_DURATION
+                }) {
+                    let _ = KillTimer(Some(tree), HOVER_TIMER);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE | WM_NCDESTROY => {
+                let _ = KillTimer(Some(tree), HOVER_TIMER);
+                HOT_ROW.with(|state| {
+                    if state.get().is_some_and(|(window, _, _)| window == tree) {
+                        state.set(None);
+                    }
+                });
+                if msg == WM_NCDESTROY {
+                    let _ = RemoveWindowSubclass(tree, Some(row_hover), 1);
+                } else {
+                    let _ = InvalidateRect(Some(tree), None, false);
+                }
+            }
+            _ => {}
+        }
+        DefSubclassProc(tree, msg, wparam, lparam)
     }
 }
 
@@ -716,6 +928,14 @@ enum Action {
 
 pub unsafe fn notification(raw: *mut NMHDR) {
     let header = unsafe { raw.read() };
+    if header.code == TVN_SELCHANGEDW
+        && matches!(header.idFrom, WORKSPACE_TREE | RECENT_TREE | OUTLINE_TREE)
+    {
+        unsafe {
+            let _ = InvalidateRect(Some(header.hwndFrom), None, false);
+        }
+        return;
+    }
     let action = STATE.with(|state| {
         // Tree-view messages can synchronously reenter the host. UI updates
         // performed while replacing model data must never become user actions.

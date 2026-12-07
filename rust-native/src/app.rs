@@ -29,6 +29,7 @@ use crate::{
     editing, editor, find_bar, images, layout,
     preview::{Frame, Interaction, Preview},
     preview_actions,
+    preview_assets::Assets,
     preview_selection::{self, Position, Selection},
     search,
     settings::{Mode, Settings, SidebarMode},
@@ -65,12 +66,13 @@ pub struct App {
     pub sidebar_overlay: bool,
     pub drawn_blocks: usize,
     pub drawn_graphics: usize,
+    pub drawn_pending: usize,
     pub show_editor: bool,
     pub show_preview: bool,
     pub suppress_scroll: bool,
     pub editor_line: usize,
     pub wheel_remainder: i32,
-    pub images: HashMap<Graphic, Option<crate::images::Pixels>>,
+    pub assets: Assets,
     originals: images::Originals,
     picture_copy: Option<(u64, u64)>,
     pub image_revision: u64,
@@ -79,7 +81,6 @@ pub struct App {
     pub preview_keyboard: Option<usize>,
     preview_drag: Option<(Position, f32, f32)>,
     image_epoch: u64,
-    image_loading: bool,
     options_origin: Settings,
     options_touched: bool,
     root: Option<PathBuf>,
@@ -161,12 +162,13 @@ impl App {
             sidebar_overlay: false,
             drawn_blocks: 0,
             drawn_graphics: 0,
+            drawn_pending: 0,
             show_editor: true,
             show_preview: true,
             suppress_scroll: false,
             editor_line: 0,
             wheel_remainder: 0,
-            images: HashMap::new(),
+            assets: Assets::default(),
             originals: images::Originals::default(),
             picture_copy: None,
             image_revision: 0,
@@ -175,7 +177,6 @@ impl App {
             preview_keyboard: None,
             preview_drag: None,
             image_epoch: 0,
-            image_loading: false,
             options_origin: Settings::default(),
             options_touched: false,
             root,
@@ -220,6 +221,7 @@ impl App {
             .layout
             .visible_rows_with_details(&self.folded, &self.details);
         self.preview_start = self.visible_anchor(self.preview_start);
+        self.assets.replan();
         self.preview_frame = Frame::default();
         self.preview_keyboard = None;
     }
@@ -297,6 +299,7 @@ pub fn set_mode(mode: Mode) {
     if let Some(host) = host {
         layout(host);
         submit_preview();
+        queue_images();
     }
 }
 
@@ -345,6 +348,23 @@ pub fn toggle_sidebar() {
         layout(host);
         publish_outline();
         submit_preview();
+    }
+}
+
+pub fn resize_sidebar(host: HWND, width: i32) {
+    let changed = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return false;
+        };
+        if app.settings.sidebar_width == width {
+            return false;
+        }
+        app.settings.sidebar_width = width;
+        app.options_touched = true;
+        true
+    });
+    if changed {
+        layout(host);
     }
 }
 
@@ -635,7 +655,7 @@ fn apply_text(
         app.external_reported = false;
         app.image_epoch += 1;
         app.image_revision += 1;
-        app.images.clear();
+        app.assets.reset();
         app.originals.clear();
         if let Some(renderer) = app.renderer.as_mut() {
             renderer.drop_images();
@@ -932,13 +952,13 @@ pub fn receive_work() {
                 }
                 close_when_idle();
             }
-            Response::GraphicReady(epoch, graphic, image, finished) => {
+            Response::GraphicReady(epoch, graphic, image) => {
                 let redraw = APP.with_borrow_mut(|slot| {
                     let Some(app) = slot.as_mut() else {
                         return false;
                     };
-                    if finished { app.image_loading = false; }
                     if epoch != app.image_epoch {
+                        app.assets.finish(epoch, graphic, None, false);
                         return false;
                     }
                     if matches!(graphic, Graphic::Image(_)) {
@@ -950,16 +970,14 @@ pub fn receive_work() {
                         }
                         asset.pixels
                     });
-                    app.images.insert(graphic, pixels);
+                    let visible = app.assets.finish(epoch, graphic, pixels, true);
                     app.image_revision += 1;
-                    app.show_preview
+                    app.show_preview && visible
                 });
                 if redraw {
                     invalidate_preview();
                 }
-                if finished {
-                    queue_images();
-                }
+                queue_images();
             }
             Response::PictureLoaded(operation, result) => viewer::loaded(operation, result),
             Response::PictureCopied(operation, result) => complete_picture_copy(operation, result),
@@ -1061,7 +1079,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
         if app.saved.as_ref().and_then(|old| old.path.parent()) != version.path.parent() {
             app.image_epoch += 1;
             app.image_revision += 1;
-            app.images.clear();
+            app.assets.reset();
             app.originals.clear();
             if let Some(renderer) = app.renderer.as_mut() {
                 renderer.drop_images();
@@ -1473,22 +1491,27 @@ fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
 }
 
 pub fn wheel(delta: i16) {
-    let target = APP.with_borrow_mut(|slot| {
-        let app = slot.as_mut()?;
+    let ticks = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else { return 0 };
         app.wheel_remainder += i32::from(delta);
         let ticks = app.wheel_remainder / 120;
         app.wheel_remainder %= 120;
-        if ticks == 0 {
-            return None;
-        }
+        ticks
+    });
+    if ticks != 0 {
+        scroll_preview(|origin| origin.saturating_add_signed(-3 * ticks as isize));
+    }
+}
+
+pub fn scroll_preview(position: impl FnOnce(usize) -> usize) {
+    let target = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
         let maximum = app.visible_rows.len().checked_sub(1)?;
         let origin = app
             .visible_rows
             .partition_point(|row| *row < app.preview_start)
             .min(maximum);
-        let position = origin
-            .saturating_add_signed(-3 * ticks as isize)
-            .min(maximum);
+        let position = position(origin).min(maximum);
         let row = app.visible_rows[position];
         if row == app.preview_start {
             return None;
@@ -2010,14 +2033,10 @@ fn copy_preview_code(row: usize) {
     });
 }
 
-fn queue_images() {
+pub fn queue_images() {
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else { return };
-        if app.image_loading
-            || !app.show_preview
-            || app.closing
-            || app.parsed_revision != Some(app.revision)
-        {
+        if !app.show_preview || app.closing || app.parsed_revision != Some(app.revision) {
             return;
         }
         let root = app
@@ -2025,36 +2044,16 @@ fn queue_images() {
             .as_ref()
             .and_then(|saved| saved.path.parent())
             .map(|root| root.to_owned());
-        let mut visible = Vec::new();
-        let start = app
-            .visible_rows
-            .partition_point(|row| *row < app.preview_start);
-        for graphic in app
-            .visible_rows
-            .iter()
-            .skip(start)
-            .take(18)
-            .flat_map(|&row| app.layout.blocks()[row].content.graphics())
-        {
-            if !visible.contains(graphic) {
-                visible.push(graphic.clone());
-                if visible.len() == 12 {
-                    break;
-                }
-            }
+        app.assets.plan(
+            &app.layout,
+            &app.visible_rows,
+            app.preview_start,
+            app.drawn_blocks,
+        );
+        for (graphic, visible) in app.assets.request(app.image_epoch) {
+            app.worker
+                .load_image(app.image_epoch, root.clone(), graphic, visible);
         }
-        let previous = app.images.len();
-        app.images.retain(|key, _| visible.contains(key));
-        if previous != app.images.len() {
-            app.image_revision += 1;
-        }
-        visible.retain(|key| !app.images.contains_key(key));
-        visible.truncate(4);
-        if visible.is_empty() {
-            return;
-        }
-        app.image_loading = true;
-        app.worker.load_images(app.image_epoch, root, visible);
     });
 }
 

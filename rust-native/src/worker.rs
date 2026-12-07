@@ -45,7 +45,7 @@ pub enum Response {
         crate::search::Action,
         Result<crate::search::Outcome, &'static str>,
     ),
-    GraphicReady(u64, Graphic, Option<PreviewImage>, bool),
+    GraphicReady(u64, Graphic, Option<PreviewImage>),
     PictureLoaded(u64, Result<Arc<Picture>, Failure>),
     PictureSaved(u64, Result<(), Failure>),
     PictureCopied(u64, Result<(Vec<u8>, bool), Failure>),
@@ -295,7 +295,7 @@ impl Worker {
         });
     }
 
-    pub fn load_images(&self, epoch: u64, root: Option<PathBuf>, items: Vec<Graphic>) {
+    pub fn load_image(&self, epoch: u64, root: Option<PathBuf>, item: Graphic, visible: bool) {
         let completion = self.completion.clone();
         let log = self.log.clone();
         thread::spawn(move || {
@@ -304,32 +304,22 @@ impl Worker {
                 crate::images::Loader::new(root.as_deref(), temp.path())
                     .map_err(|error| error.phase)
             });
-            let count = items.len();
-            for (index, item) in items.into_iter().enumerate() {
-                let started = Instant::now();
-                let resolved = loader
-                    .as_ref()
-                    .map_err(|phase| (*phase, None))
-                    .and_then(|loader| {
-                        loader
-                            .load_preview(&item)
-                            .map_err(|error| (error.phase, error.error.raw_os_error()))
-                    });
-                let kind = match item {
-                    Graphic::Image(_) => "image",
-                    Graphic::Math { .. } => "math",
-                    Graphic::Mermaid(_) => "mermaid",
-                };
-                log.event("graphic_resolved", json!({"epoch": epoch, "kind": kind, "result": resolved.as_ref().err(), "ms": started.elapsed().as_secs_f64() * 1000.0}));
-                if !completion.send(Response::GraphicReady(
-                    epoch,
-                    item,
-                    resolved.ok(),
-                    index + 1 == count,
-                )) {
-                    return;
-                }
-            }
+            let started = Instant::now();
+            let resolved = loader
+                .as_ref()
+                .map_err(|phase| (*phase, None))
+                .and_then(|loader| {
+                    loader
+                        .load_preview(&item)
+                        .map_err(|error| (error.phase, error.error.raw_os_error()))
+                });
+            let kind = match item {
+                Graphic::Image(_) => "image",
+                Graphic::Math { .. } => "math",
+                Graphic::Mermaid(_) => "mermaid",
+            };
+            log.event("graphic_resolved", json!({"epoch": epoch, "kind": kind, "visible": visible, "result": resolved.as_ref().err(), "ms": started.elapsed().as_secs_f64() * 1000.0}));
+            completion.send(Response::GraphicReady(epoch, item, resolved.ok()));
         });
     }
 

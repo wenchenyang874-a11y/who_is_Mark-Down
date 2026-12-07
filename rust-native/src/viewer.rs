@@ -91,6 +91,8 @@ struct Surface {
     size: D2D_SIZE_U,
     bitmap: Option<ID2D1Bitmap>,
     matte: ID2D1SolidColorBrush,
+    navigator: ID2D1SolidColorBrush,
+    viewport_edge: ID2D1SolidColorBrush,
     palette: Palette,
 }
 
@@ -147,6 +149,52 @@ impl Viewport {
             bottom: y + image.1 * self.scale,
         }
     }
+}
+
+fn navigator_bounds(
+    image: (f32, f32),
+    displayed: D2D_RECT_F,
+    area: (f32, f32),
+    dpi_scale: f32,
+) -> (D2D_RECT_F, D2D_RECT_F) {
+    let scale = (154.0 * dpi_scale / image.0).min(100.0 * dpi_scale / image.1);
+    let right = area.0 - 16.0 * dpi_scale;
+    let bottom = area.1 - 16.0 * dpi_scale;
+    let left = right - image.0 * scale;
+    let top = bottom - image.1 * scale;
+    let project = |edge: f32, origin: f32, displayed: f32, full: f32| {
+        ((edge - origin) / displayed).clamp(0.0, 1.0) * full
+    };
+    let x = |edge| {
+        left + project(
+            edge,
+            displayed.left,
+            displayed.right - displayed.left,
+            right - left,
+        )
+    };
+    let y = |edge| {
+        top + project(
+            edge,
+            displayed.top,
+            displayed.bottom - displayed.top,
+            bottom - top,
+        )
+    };
+    (
+        D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        D2D_RECT_F {
+            left: x(0.0),
+            top: y(0.0),
+            right: x(area.0),
+            bottom: y(area.1),
+        },
+    )
 }
 
 fn dimensions(picture: &Picture) -> (f32, f32) {
@@ -894,6 +942,8 @@ impl Viewer {
             let palette = appearance::current();
             if palette != surface.palette {
                 surface.matte.SetColor(&palette.matte.d2d(1.0));
+                surface.navigator.SetColor(&palette.chrome.d2d(0.94));
+                surface.viewport_edge.SetColor(&palette.accent.d2d(1.0));
                 surface.palette = palette;
             }
             if surface.size.width != size.width || surface.size.height != size.height {
@@ -918,6 +968,43 @@ impl Viewer {
                 surface
                     .target
                     .DrawBitmap(bitmap, Some(&bounds), 1.0, interpolation, None);
+                let scale = GetDpiForWindow(self.canvas).max(96) as f32 / 96.0;
+                let area = (size.width as f32, size.height as f32);
+                if area.0 >= 240.0 * scale && area.1 >= 150.0 * scale {
+                    let (mini, visible) =
+                        navigator_bounds(dimensions(picture), bounds, area, scale);
+                    let padding = 5.0 * scale;
+                    let panel = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: mini.left - padding,
+                            top: mini.top - padding,
+                            right: mini.right + padding,
+                            bottom: mini.bottom + padding,
+                        },
+                        radiusX: 6.0 * scale,
+                        radiusY: 6.0 * scale,
+                    };
+                    surface
+                        .target
+                        .FillRoundedRectangle(&panel, &surface.navigator);
+                    surface.target.FillRectangle(&mini, &surface.matte);
+                    surface.target.DrawBitmap(
+                        bitmap,
+                        Some(&mini),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                    surface
+                        .target
+                        .DrawRectangle(&visible, &surface.navigator, 4.0 * scale, None);
+                    surface.target.DrawRectangle(
+                        &visible,
+                        &surface.viewport_edge,
+                        2.0 * scale,
+                        None,
+                    );
+                }
             }
             surface.target.EndDraw(None, None)
         }
@@ -943,11 +1030,15 @@ impl Surface {
             let target = factory.CreateHwndRenderTarget(&properties, &hint)?;
             let palette = appearance::current();
             let matte = target.CreateSolidColorBrush(&palette.matte.d2d(1.0), None)?;
+            let navigator = target.CreateSolidColorBrush(&palette.chrome.d2d(0.94), None)?;
+            let viewport_edge = target.CreateSolidColorBrush(&palette.accent.d2d(1.0), None)?;
             Ok(Self {
                 target,
                 size,
                 bitmap: None,
                 matte,
+                navigator,
+                viewport_edge,
                 palette,
             })
         }
@@ -977,5 +1068,22 @@ mod tests {
         view.zoom(image, area, cursor, 2.0);
         assert!((before.0 - (cursor.0 - view.x) / view.scale).abs() < 0.001);
         assert!((before.1 - (cursor.1 - view.y) / view.scale).abs() < 0.001);
+    }
+
+    #[test]
+    fn navigator_projects_pan_and_zoom_onto_the_full_image() {
+        let mut view = Viewport::default();
+        let image = (2400.0, 1200.0);
+        let area = (800.0, 500.0);
+        view.reset(image, area);
+        let (map, visible) = navigator_bounds(image, view.bounds(image), area, 1.0);
+        assert_eq!(map, visible);
+        view.zoom(image, area, (400.0, 250.0), 1.0);
+        let (map, center) = navigator_bounds(image, view.bounds(image), area, 1.0);
+        view.x = 0.0;
+        let (_, left) = navigator_bounds(image, view.bounds(image), area, 1.0);
+        assert!(center.left > left.left && center.right < map.right);
+        assert_eq!(left.left, map.left);
+        assert!((center.right - center.left - (map.right - map.left) / 3.0).abs() < 0.001);
     }
 }

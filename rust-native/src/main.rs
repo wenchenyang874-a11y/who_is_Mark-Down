@@ -18,9 +18,11 @@ mod navigation;
 mod pdf;
 mod preview;
 mod preview_actions;
+mod preview_assets;
 mod preview_selection;
 mod reader;
 mod remote_image;
+mod scrollbar;
 mod search;
 mod settings;
 mod sidebar;
@@ -94,6 +96,7 @@ const HEADING_TWO: usize = 177;
 const HEADING_THREE: usize = 178;
 const COMMAND_MENU: usize = 190;
 const TOOLBAR_HEIGHT: i32 = 56;
+const SIDEBAR_SPLITTER: usize = 158;
 const SS_OWNERDRAW: WINDOW_STYLE = WINDOW_STYLE(0x000d);
 
 #[derive(Clone, Copy)]
@@ -113,6 +116,9 @@ pub struct Window {
     find_button: HWND,
     appearance_button: HWND,
     splitter: HWND,
+    sidebar_splitter: HWND,
+    editor_scroll: HWND,
+    preview_scroll: HWND,
     status: HWND,
     sidebar: sidebar::Controls,
 }
@@ -206,10 +212,12 @@ unsafe fn run(
             LR_LOADFROMFILE | LR_DEFAULTSIZE,
         )
         .map_or_else(|_| HICON::default(), |icon| HICON(icon.0));
-        let classes: [(PCWSTR, WNDPROC, PCWSTR); 3] = [
+        let classes: [(PCWSTR, WNDPROC, PCWSTR); 5] = [
             (w!("WimdNativeProbe"), Some(main_proc), IDC_ARROW),
             (w!("WimdNativeProbePreview"), Some(preview_proc), IDC_ARROW),
             (w!("WimdNativeSplitter"), Some(splitter_proc), IDC_SIZEWE),
+            (w!("WimdScrollRail"), Some(scrollbar::proc), IDC_ARROW),
+            (w!("WimdSidebarSplitter"), Some(splitter_proc), IDC_SIZEWE),
         ];
         for (class, proc, cursor) in classes {
             if RegisterClassW(&WNDCLASSW {
@@ -256,12 +264,7 @@ unsafe fn run(
                 None,
             )
         };
-        let editor = child(
-            w!("Scintilla"),
-            w!("源文"),
-            WS_TABSTOP | WS_VSCROLL | WS_CLIPSIBLINGS,
-            0,
-        )?;
+        let editor = child(w!("Scintilla"), w!("源文"), WS_TABSTOP | WS_CLIPSIBLINGS, 0)?;
         let preview = child(
             classes[1].0,
             w!("实时预览"),
@@ -277,6 +280,24 @@ unsafe fn run(
         let right_label = child(w!("STATIC"), w!("预览"), WINDOW_STYLE::default(), 0)?;
         let status = child(w!("STATIC"), w!("就绪"), WS_VISIBLE, 0)?;
         let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP, 0)?;
+        let sidebar_splitter = child(
+            classes[4].0,
+            w!("调整侧栏宽度"),
+            WS_TABSTOP | WS_CLIPSIBLINGS,
+            SIDEBAR_SPLITTER,
+        )?;
+        let editor_scroll = child(
+            classes[3].0,
+            w!("编辑区滚动条"),
+            WS_TABSTOP | WS_CLIPSIBLINGS,
+            scrollbar::EDITOR,
+        )?;
+        let preview_scroll = child(
+            classes[3].0,
+            w!("预览区滚动条"),
+            WS_TABSTOP | WS_CLIPSIBLINGS,
+            scrollbar::PREVIEW,
+        )?;
         let editor_tab = child(w!("BUTTON"), w!("编辑"), appearance::BUTTON, NARROW_EDITOR)?;
         let preview_tab = child(w!("BUTTON"), w!("预览"), appearance::BUTTON, NARROW_PREVIEW)?;
         let split_tab = child(w!("BUTTON"), w!("分栏"), appearance::BUTTON, SPLIT)?;
@@ -383,6 +404,9 @@ unsafe fn run(
             find_button,
             appearance_button,
             splitter,
+            sidebar_splitter,
+            editor_scroll,
+            preview_scroll,
             status,
             sidebar: side,
         };
@@ -768,6 +792,7 @@ fn layout(host: HWND) {
         show_preview,
         side_mode,
         side_visible,
+        side_width,
         overlay,
         find_controls,
         find_mode,
@@ -790,6 +815,7 @@ fn layout(host: HWND) {
             app.show_preview,
             app.settings.sidebar,
             app.settings.sidebar_visible,
+            app.settings.sidebar_width,
             app.sidebar_overlay,
             app.find.controls,
             app.find.mode,
@@ -804,18 +830,20 @@ fn layout(host: HWND) {
         let both = show_editor && show_preview;
         let footer = area.scale(30);
         let toolbar = area.scale(TOOLBAR_HEIGHT);
+        let side_width = sidebar::width(&area, side_width);
+        let overlay_drawn = overlay && area.width < area.scale(900);
+        let side_drawn = overlay_drawn || side_visible && area.width >= area.scale(900);
         let dock = sidebar::arrange(
             window.sidebar,
             &area,
             toolbar,
             footer,
             side_mode,
-            side_visible,
-            overlay,
+            side_drawn,
+            side_width,
         );
-        let overlay_drawn = overlay && area.width < area.scale(900);
         let header_start = if overlay_drawn {
-            area.scale(sidebar::WIDTH)
+            side_width
         } else if dock == 0 {
             area.scale(72)
         } else {
@@ -834,6 +862,7 @@ fn layout(host: HWND) {
         };
         let right_left = dock + inset + left_width + split_width;
         let right_width = (area.width - right_left - inset).max(0);
+        let rail_width = area.scale(scrollbar::WIDTH);
         let pane_height = (area.height - footer - top - area.scale(7)).max(0);
         let find_height = find_controls.map_or(0, |controls| {
             controls.arrange(
@@ -852,7 +881,7 @@ fn layout(host: HWND) {
             window.editor,
             dock + inset,
             top + find_height,
-            left_width,
+            (left_width - rail_width).max(0),
             (pane_height - find_height).max(0),
             show_editor,
         );
@@ -860,7 +889,23 @@ fn layout(host: HWND) {
             window.preview,
             right_left,
             top,
-            right_width,
+            (right_width - rail_width).max(0),
+            pane_height,
+            show_preview,
+        );
+        position(
+            window.editor_scroll,
+            dock + inset + left_width - rail_width,
+            top + find_height,
+            rail_width,
+            (pane_height - find_height).max(0),
+            show_editor,
+        );
+        position(
+            window.preview_scroll,
+            right_left + right_width - rail_width,
+            top,
+            rail_width,
             pane_height,
             show_preview,
         );
@@ -945,6 +990,25 @@ fn layout(host: HWND) {
         );
         if dock != 0 || overlay_drawn {
             sidebar::raise_panel(window.sidebar);
+        }
+        position(
+            window.sidebar_splitter,
+            side_width - area.scale(3),
+            toolbar + 1,
+            area.scale(7),
+            (area.height - toolbar - footer - 1).max(0),
+            dock != 0 || overlay_drawn,
+        );
+        if dock != 0 || overlay_drawn {
+            let _ = SetWindowPos(
+                window.sidebar_splitter,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
         }
         CheckMenuRadioItem(
             GetSubMenu(window.menu, 2),
@@ -1146,6 +1210,11 @@ unsafe extern "system" fn main_proc(
                 let notification = lparam.0 as *mut NMHDR;
                 if (*notification).code == editor::SCN_UPDATEUI {
                     app::editor_scrolled();
+                    if let Some(window) =
+                        APP.with_borrow(|slot| slot.as_ref().map(|app| app.window))
+                    {
+                        scrollbar::refresh(window.editor_scroll);
+                    }
                 } else if (*notification).code == NM_CUSTOMDRAW {
                     return LRESULT(sidebar::custom_draw(notification) as isize);
                 } else {
@@ -1273,33 +1342,55 @@ unsafe extern "system" fn splitter_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        let is_sidebar = GetDlgCtrlID(window) == SIDEBAR_SPLITTER as i32;
         match message {
             WM_LBUTTONDOWN => {
                 SetCapture(window);
                 let _ = SetFocus(Some(window));
+                let _ = InvalidateRect(Some(window), None, false);
             }
-            WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
+            WM_LBUTTONUP | WM_CANCELMODE => {
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window {
+                    let _ = ReleaseCapture();
+                }
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            WM_SIZE | WM_CAPTURECHANGED => {
+                // Resizing a child can preserve old pixels around the former
+                // center. Repaint the full rail whenever the center moves.
                 let _ = InvalidateRect(Some(window), None, false);
             }
             WM_MOUSEMOVE if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window => {
                 let Some(host) = App::host() else {
                     return LRESULT(0);
                 };
-                let mut cursor = Default::default();
-                if GetCursorPos(&mut cursor).is_ok()
+                let mut cursor = POINT {
+                    x: i32::from(lparam.0 as i16),
+                    y: i32::from((lparam.0 >> 16) as i16),
+                };
+                if ClientToScreen(window, &mut cursor).as_bool()
                     && ScreenToClient(host, &mut cursor).as_bool()
                     && let Some(geometry) = Geometry::of(host)
                 {
-                    let visible = APP.with_borrow(|slot| {
+                    if is_sidebar {
+                        app::resize_sidebar(
+                            host,
+                            (cursor.x * 96 / geometry.dpi)
+                                .clamp(settings::SIDEBAR_MIN, settings::SIDEBAR_MAX),
+                        );
+                        return LRESULT(0);
+                    }
+                    let dock = APP.with_borrow(|slot| {
                         slot.as_ref()
-                            .is_some_and(|app| app.settings.sidebar_visible)
+                            .filter(|app| {
+                                app.settings.sidebar_visible
+                                    && geometry.width >= geometry.scale(900)
+                            })
+                            .map_or(0, |app| {
+                                sidebar::width(&geometry, app.settings.sidebar_width)
+                                    + geometry.scale(4)
+                            })
                     });
-                    let dock = if visible && geometry.width >= geometry.scale(900) {
-                        geometry.scale(236)
-                    } else {
-                        0
-                    };
                     change_ratio(
                         host,
                         ((cursor.x - dock - geometry.scale(14)) * 1000
@@ -1310,12 +1401,24 @@ unsafe extern "system" fn splitter_proc(
             }
             WM_KEYDOWN if wparam.0 == 0x25 || wparam.0 == 0x27 => {
                 let current = APP.with_borrow(|slot| {
-                    slot.as_ref()
-                        .map(|app| (app.window.host, app.settings.ratio))
+                    slot.as_ref().map(|app| {
+                        (
+                            app.window.host,
+                            app.settings.ratio,
+                            app.settings.sidebar_width,
+                        )
+                    })
                 });
-                if let Some((host, ratio)) = current {
+                if let Some((host, ratio, width)) = current {
                     let increment = if wparam.0 == 0x25 { -25 } else { 25 };
-                    change_ratio(host, ratio.saturating_add_signed(increment).clamp(180, 820));
+                    if is_sidebar {
+                        app::resize_sidebar(
+                            host,
+                            (width + increment).clamp(settings::SIDEBAR_MIN, settings::SIDEBAR_MAX),
+                        );
+                    } else {
+                        change_ratio(host, ratio.saturating_add_signed(increment).clamp(180, 820));
+                    }
                 }
             }
             WM_PAINT => {
@@ -1325,8 +1428,8 @@ unsafe extern "system" fn splitter_proc(
                 if GetClientRect(window, &mut area).is_ok() {
                     FillRect(dc, &paint.rcPaint, appearance::brush(false));
                     let middle = area.right / 2;
-                    let active = GetFocus() == window
-                        || windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window;
+                    let active =
+                        windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window;
                     let line = RECT {
                         left: middle,
                         right: middle + 1 + i32::from(active),
@@ -1360,9 +1463,6 @@ unsafe extern "system" fn splitter_proc(
                     );
                 }
                 let _ = EndPaint(window, &paint);
-            }
-            WM_SETFOCUS | WM_KILLFOCUS => {
-                let _ = InvalidateRect(Some(window), None, false);
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
@@ -1400,6 +1500,7 @@ unsafe extern "system" fn preview_proc(
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut paint);
+                let mut viewport_changed = false;
                 if let Some(area) = Geometry::of(window) {
                     let size = D2D_SIZE_U {
                         width: area.width.max(0) as u32,
@@ -1430,7 +1531,7 @@ unsafe extern "system" fn preview_proc(
                         let scene = preview::Scene {
                             background: app.background_image.as_ref().map(|image| (app.background_revision, image, app.appearance.background.opacity)),
                             layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start,
-                            folded: &app.folded, details: &app.details, images: &app.images, image_revision: app.image_revision,
+                            folded: &app.folded, details: &app.details, images: &app.assets.ready, image_revision: app.image_revision,
                             code_offsets: &app.code_offsets,
                             selection: app.preview_selection, keyboard_index: app.preview_keyboard,
                         };
@@ -1445,7 +1546,12 @@ unsafe extern "system" fn preview_proc(
                                 if let Some(error) = frame.background_error {
                                     app.diagnostics.log.event("appearance_background_upload_failed", json!({"hresult": error}));
                                 }
+                                viewport_changed = app.drawn_blocks != frame.count;
                                 app.drawn_blocks = frame.count;
+                                if app.drawn_pending != frame.assets_pending {
+                                    app.drawn_pending = frame.assets_pending;
+                                    app.diagnostics.log.event("preview_assets_pending", json!({"count": frame.assets_pending, "row": app.preview_start}));
+                                }
                                 if app.drawn_graphics != frame.graphics_drawn {
                                     app.drawn_graphics = frame.graphics_drawn;
                                     app.diagnostics.log.event("preview_graphics_drawn", json!({"count": frame.graphics_drawn}));
@@ -1465,6 +1571,7 @@ unsafe extern "system" fn preview_proc(
                                     }));
                                 }
                                 app.preview_frame = frame;
+                                scrollbar::refresh(app.window.preview_scroll);
                                 true
                             }
                             Err(error) => {
@@ -1479,6 +1586,9 @@ unsafe extern "system" fn preview_proc(
                     }
                 }
                 let _ = EndPaint(window, &paint);
+                if viewport_changed {
+                    app::queue_images();
+                }
             }
             WM_MOUSEWHEEL => app::wheel((wparam.0 >> 16) as i16),
             WM_LBUTTONDOWN => {
@@ -1509,6 +1619,9 @@ unsafe extern "system" fn preview_proc(
                 }
             }
             WM_KEYDOWN if wparam.0 == 0x09 => app::preview_traverse(GetKeyState(0x10) < 0),
+            WM_KEYDOWN if matches!(wparam.0, 0x21..=0x24 | 0x26 | 0x28) => {
+                scrollbar::key(true, wparam.0)
+            }
             WM_KEYDOWN if matches!(wparam.0, 0x0d | 0x20) => app::preview_activate(),
             WM_KEYDOWN if wparam.0 == 0x43 && GetKeyState(0x11) < 0 => {
                 app::copy_preview_selection()
