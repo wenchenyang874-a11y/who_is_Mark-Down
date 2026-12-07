@@ -285,7 +285,13 @@ pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
     }
     let item = unsafe { &mut *pointer.cast::<NMTVCUSTOMDRAW>() };
     match item.nmcd.dwDrawStage {
-        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
+        CDDS_PREPAINT => {
+            let mut bounds = RECT::default();
+            if unsafe { GetClientRect(item.nmcd.hdr.hwndFrom, &mut bounds) }.is_ok() {
+                appearance::fill(item.nmcd.hdc, &bounds, palette.navigation());
+            }
+            CDRF_NOTIFYITEMDRAW
+        }
         CDDS_ITEMPREPAINT => {
             let tree = item.nmcd.hdr.hwndFrom;
             let row = HTREEITEM(item.nmcd.dwItemSpec as isize);
@@ -297,9 +303,7 @@ pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
                 (since.elapsed().as_millis().min(HOVER_DURATION.as_millis()) * 9
                     / HOVER_DURATION.as_millis()) as u16
             });
-            if (selected || hover.is_some())
-                && paint_row(tree, row, item.nmcd.hdc, palette, selected, strength)
-            {
+            if paint_row(tree, row, item.nmcd.hdc, palette, selected, strength) {
                 CDRF_SKIPDEFAULT
             } else {
                 CDRF_DODEFAULT
@@ -360,12 +364,25 @@ fn paint_row(
         .navigation()
         .mix(palette.accent, if selected { 21 } else { strength });
     let outline = (selected && unsafe { GetFocus() } == tree).then_some(palette.accent);
-    appearance::round(dc, &bounds, area.scale(9), background, outline);
     unsafe {
         let saved = SaveDC(dc);
         if saved == 0 {
             return false;
         }
+        appearance::fill(
+            dc,
+            &RECT {
+                left: 0,
+                top: rect.top,
+                right: area.width,
+                bottom: rect.bottom,
+            },
+            palette.navigation(),
+        );
+        if selected || strength > 0 {
+            appearance::round(dc, &bounds, area.scale(9), background, outline);
+        }
+        let _ = IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, palette.ink.rgb());
         let font = crate::chrome::font(tree, item.state.0 & TVIS_BOLD.0 != 0);
@@ -402,17 +419,20 @@ fn paint_row(
             SelectObject(dc, old);
             let _ = DeleteObject(pen.into());
         }
-        rect.right = rect.right.max(rect.left + 1);
+        rect.right = bounds.right - area.scale(7);
+        rect.left = rect.left.max(bounds.left + area.scale(3));
         let len = label
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(label.len());
-        DrawTextW(
-            dc,
-            &mut label[..len],
-            &mut rect,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
+        if rect.left < rect.right {
+            DrawTextW(
+                dc,
+                &mut label[..len],
+                &mut rect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
         let _ = RestoreDC(dc, saved);
     }
     true
@@ -433,11 +453,7 @@ unsafe extern "system" fn row_hover(
                     x: i32::from(lparam.0 as i16),
                     y: i32::from((lparam.0 >> 16) as i16),
                 };
-                let mut hit = TVHITTESTINFO {
-                    pt,
-                    ..Default::default()
-                };
-                handle(tree, TVM_HITTEST, 0, std::ptr::from_mut(&mut hit) as isize);
+                let hit = pointer_hit(tree, pt);
                 let row = (hit.hItem.0 != 0).then_some((tree, hit.hItem));
                 let changed = HOT_ROW.with(|current| {
                     let previous = current.get().map(|(hwnd, item, _)| (hwnd, item));
@@ -461,6 +477,30 @@ unsafe extern "system" fn row_hover(
                         ..Default::default()
                     };
                     let _ = TrackMouseEvent(&mut tracking);
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let pt = POINT {
+                    x: i32::from(lparam.0 as i16),
+                    y: i32::from((lparam.0 >> 16) as i16),
+                };
+                let hit = pointer_hit(tree, pt);
+                if id(hit.hItem) != 0 && (hit.flags & (TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT)).0 != 0
+                {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(tree));
+                    handle(tree, TVM_SELECTITEM, TVGN_CARET as usize, hit.hItem.0);
+                    let code = if msg == WM_LBUTTONDOWN {
+                        NM_CLICK
+                    } else {
+                        NM_DBLCLK
+                    };
+                    let action = STATE
+                        .with_borrow(|state| row_action(state.as_ref()?, tree, hit.hItem, code));
+                    if action.is_none() && msg == WM_LBUTTONDBLCLK {
+                        handle(tree, TVM_EXPAND, TVE_TOGGLE.0 as usize, hit.hItem.0);
+                    }
+                    perform_action(action);
+                    return LRESULT(0);
                 }
             }
             WM_TIMER if wparam.0 == HOVER_TIMER => {
@@ -487,7 +527,14 @@ unsafe extern "system" fn row_hover(
             }
             _ => {}
         }
-        DefSubclassProc(tree, msg, wparam, lparam)
+        let result = DefSubclassProc(tree, msg, wparam, lparam);
+        if msg == WM_PAINT
+            && IsWindowVisible(tree).as_bool()
+            && let Ok(host) = GetParent(tree)
+        {
+            crate::scrollbar::sync_sidebar(host, Some(tree), false);
+        }
+        result
     }
 }
 
@@ -945,6 +992,14 @@ pub unsafe fn notification(raw: *mut NMHDR) {
         if header.code == TVN_GETINFOTIPW {
             let tip = unsafe { &mut *raw.cast::<NMTVGETINFOTIPW>() };
             let item = id(tip.hItem);
+            if tree == state.controls.outline {
+                if let Some((heading, _)) =
+                    state.outline.iter().find(|(_, handle)| id(*handle) == item)
+                {
+                    fill_tip(tip, &wide(heading.title.as_ref()));
+                }
+                return None;
+            }
             let path = if tree == state.controls.recent {
                 state.recent_nodes.get(&item)
             } else if tree == state.controls.workspace {
@@ -952,10 +1007,7 @@ pub unsafe fn notification(raw: *mut NMHDR) {
             } else {
                 None
             };
-            if let Some(path) = path
-                && !tip.pszText.is_null()
-                && tip.cchTextMax > 0
-            {
+            if let Some(path) = path {
                 let mut units = wide(path.as_os_str());
                 let path = match path.components().next() {
                     Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -968,19 +1020,7 @@ pub unsafe fn notification(raw: *mut NMHDR) {
                     },
                     _ => &units[..],
                 };
-                let count = path
-                    .len()
-                    .saturating_sub(1)
-                    .min(tip.cchTextMax as usize - 1);
-                let count = if count > 0 && (0xd800..=0xdbff).contains(&path[count - 1]) {
-                    count - 1
-                } else {
-                    count
-                };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(path.as_ptr(), tip.pszText.0, count);
-                    tip.pszText.0.add(count).write(0);
-                }
+                fill_tip(tip, path);
             }
             return None;
         }
@@ -1015,33 +1055,41 @@ pub unsafe fn notification(raw: *mut NMHDR) {
         if id(item) == 0 {
             return None;
         }
-        if tree == state.controls.outline && header.code != NM_RCLICK && header.code != NM_DBLCLK {
-            let (heading, _) = state.outline.iter().find(|(_, handle)| *handle == item)?;
-            return Some(Action::Jump(state.revision?, heading.source.start_line));
-        }
-        if tree == state.controls.recent && header.code != NM_DBLCLK {
-            let path = state.recent_nodes.get(&id(item))?.clone();
-            return Some(if header.code == NM_RCLICK {
-                Action::Context(path, None)
-            } else {
-                Action::Open(path, None)
-            });
-        }
-        if tree == state.controls.workspace && header.code != NM_CLICK {
-            let item = state.workspace_nodes.get(&id(item))?;
-            if item.directory {
-                return None;
-            }
-            let path = item.path.clone();
-            let root = state.root.clone();
-            return Some(if header.code == NM_RCLICK {
-                Action::Context(path, root)
-            } else {
-                Action::Open(path, root)
-            });
-        }
-        None
+        row_action(state, tree, item, header.code)
     });
+    perform_action(action);
+}
+
+fn row_action(state: &Sidebar, tree: HWND, item: HTREEITEM, code: u32) -> Option<Action> {
+    if tree == state.controls.outline && code != NM_RCLICK && code != NM_DBLCLK {
+        let (heading, _) = state.outline.iter().find(|(_, handle)| *handle == item)?;
+        return Some(Action::Jump(state.revision?, heading.source.start_line));
+    }
+    if tree == state.controls.recent && code != NM_DBLCLK {
+        let path = state.recent_nodes.get(&id(item))?.clone();
+        return Some(if code == NM_RCLICK {
+            Action::Context(path, None)
+        } else {
+            Action::Open(path, None)
+        });
+    }
+    if tree == state.controls.workspace && code != NM_CLICK {
+        let item = state.workspace_nodes.get(&id(item))?;
+        if item.directory {
+            return None;
+        }
+        let path = item.path.clone();
+        let root = state.root.clone();
+        return Some(if code == NM_RCLICK {
+            Action::Context(path, root)
+        } else {
+            Action::Open(path, root)
+        });
+    }
+    None
+}
+
+fn perform_action(action: Option<Action>) {
     match action {
         Some(Action::Expand(directory, epoch, item, path)) => {
             app::scan_workspace(directory, epoch, Some((item, path)))
@@ -1089,18 +1137,115 @@ fn message_position() -> POINT {
 }
 
 fn hit(tree: HWND) -> HTREEITEM {
-    let mut hit = TVHITTESTINFO {
-        pt: message_position(),
-        ..Default::default()
-    };
-    if !unsafe { ScreenToClient(tree, &mut hit.pt).as_bool() } {
+    let mut pt = message_position();
+    if !unsafe { ScreenToClient(tree, &mut pt).as_bool() } {
         return HTREEITEM::default();
     }
-    handle(tree, TVM_HITTEST, 0, std::ptr::from_mut(&mut hit) as isize);
-    if (hit.flags & (TVHT_ONITEMLABEL | TVHT_ONITEMICON | TVHT_ONITEMSTATEICON)).0 != 0 {
+    let hit = pointer_hit(tree, pt);
+    if (hit.flags
+        & (TVHT_ONITEMLABEL
+            | TVHT_ONITEMICON
+            | TVHT_ONITEMSTATEICON
+            | TVHT_ONITEMRIGHT
+            | TVHT_ONITEMINDENT))
+        .0
+        != 0
+    {
         hit.hItem
     } else {
         HTREEITEM::default()
+    }
+}
+
+fn pointer_hit(tree: HWND, pt: POINT) -> TVHITTESTINFO {
+    let mut hit = TVHITTESTINFO {
+        pt,
+        ..Default::default()
+    };
+    handle(tree, TVM_HITTEST, 0, std::ptr::from_mut(&mut hit) as isize);
+    hit
+}
+
+fn fill_tip(tip: &mut NMTVGETINFOTIPW, text: &[u16]) {
+    if tip.pszText.is_null() || tip.cchTextMax <= 0 {
+        return;
+    }
+    let count = text
+        .len()
+        .saturating_sub(1)
+        .min(tip.cchTextMax as usize - 1);
+    let count = if count > 0 && (0xd800..=0xdbff).contains(&text[count - 1]) {
+        count - 1
+    } else {
+        count
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), tip.pszText.0, count);
+        tip.pszText.0.add(count).write(0);
+    }
+}
+
+fn native_scroll(tree: HWND) -> SCROLLINFO {
+    let mut state = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetScrollInfo(tree, SB_VERT, &mut state);
+    }
+    state
+}
+
+pub fn scroll_state(tree: HWND) -> (usize, usize, usize) {
+    let state = native_scroll(tree);
+    let count = (state.nMax - state.nMin + 1).max(0) as usize;
+    let page = (state.nPage as usize).max(1);
+    (
+        (state.nPos - state.nMin).max(0) as usize,
+        count.saturating_sub(page),
+        page,
+    )
+}
+
+pub fn scroll_display(tree: HWND, position: usize) {
+    let (start, maximum, _) = scroll_state(tree);
+    let target = position.min(maximum);
+    if start == target {
+        return;
+    }
+    let state = native_scroll(tree);
+    let value = target + state.nMin.max(0) as usize;
+    if target == 0 || target == maximum || value <= u16::MAX as usize {
+        let command = if target == 0 {
+            SB_TOP.0 as usize
+        } else if target == maximum {
+            SB_BOTTOM.0 as usize
+        } else {
+            SB_THUMBPOSITION.0 as usize | (value << 16)
+        };
+        handle(tree, WM_VSCROLL, command, 0);
+    }
+    // Tree-view messages carry only 16 bits for a thumb position. Use the
+    // first visible item for larger ranges or a control that ignored the message.
+    let (actual, _, _) = scroll_state(tree);
+    if actual != target {
+        let mut row = next(tree, TVGN_FIRSTVISIBLE, HTREEITEM::default());
+        let relation = if target < actual {
+            TVGN_PREVIOUSVISIBLE
+        } else {
+            TVGN_NEXTVISIBLE
+        };
+        for _ in 0..target.abs_diff(actual) {
+            let adjacent = next(tree, relation, row);
+            if id(adjacent) == 0 {
+                break;
+            }
+            row = adjacent;
+        }
+        if id(row) != 0 {
+            handle(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, row.0);
+        }
     }
 }
 

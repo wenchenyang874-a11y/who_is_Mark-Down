@@ -172,6 +172,15 @@ def exercise(exe, output):
         navigator_panned = preview_picture(window, canvas, output / "image-navigator-panned.png")
         assert navigator_box(zoomed) != navigator_box(navigator_panned)
         evidence["navigator_tracks_pan_and_zoom"] = True
+        jump_x = navigator_panned.width - round(151 * scale)
+        jump_y = navigator_panned.height - round(94 * scale)
+        message(canvas, 0x0201, 1, pack(jump_x, jump_y))
+        message(canvas, 0x0202, 0, pack(jump_x, jump_y))
+        repaint(canvas)
+        jumped = preview_picture(window, canvas, output / "image-navigator-click.png")
+        assert navigator_box(jumped) != navigator_box(navigator_panned)
+        assert "125%" in status_text()
+        evidence["navigator_click_jumps_without_changing_zoom"] = True
 
         for id, target in [(305, output / "副本.png"), (306, output / "透明 PNG.png")]:
             previous = event(log, "picture_save_finished")

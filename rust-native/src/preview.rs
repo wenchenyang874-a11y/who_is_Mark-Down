@@ -66,7 +66,7 @@ struct Surface {
     link: ID2D1SolidColorBrush,
     code_background: ID2D1SolidColorBrush,
     selection: ID2D1SolidColorBrush,
-    bitmaps: RefCell<HashMap<Graphic, ID2D1Bitmap>>,
+    bitmaps: RefCell<HashMap<Graphic, PreviewBitmap>>,
     backdrop: RefCell<Option<(u64, Option<ID2D1Bitmap>)>>,
     code_colors: RefCell<HashMap<[u8; 3], ID2D1SolidColorBrush>>,
 }
@@ -295,9 +295,15 @@ struct MeasuredText {
 
 struct InlineGraphic {
     bounds: D2D_RECT_F,
-    bitmap: Option<ID2D1Bitmap>,
+    bitmap: Option<PreviewBitmap>,
     pending: bool,
     picture: Option<(Graphic, Option<String>)>,
+}
+
+#[derive(Clone)]
+struct PreviewBitmap {
+    bitmap: ID2D1Bitmap,
+    theme_ink: bool,
 }
 
 /// DirectWrite reserves the inline space. Direct2D draws the bitmap with the
@@ -1600,13 +1606,7 @@ impl Surface {
                     frame.assets_pending += usize::from(graphic.pending);
                     continue;
                 };
-                self.target.DrawBitmap(
-                    bitmap,
-                    Some(&bounds),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
+                self.draw_bitmap(bitmap, &bounds);
                 if let Some((graphic, link)) = &graphic.picture {
                     frame.pictures.push(PictureHit {
                         bounds,
@@ -1642,12 +1642,50 @@ impl Surface {
         Ok(brush)
     }
 
-    fn bitmap(&self, key: &Graphic, pixels: &Pixels) -> Result<ID2D1Bitmap> {
+    fn bitmap(&self, key: &Graphic, pixels: &Pixels) -> Result<PreviewBitmap> {
         let mut bitmaps = self.bitmaps.borrow_mut();
         if !bitmaps.contains_key(key) {
-            bitmaps.insert(key.to_owned(), create_bitmap(&self.target, pixels)?);
+            // Keep explicit formula colors. Plain black glyphs use the theme's
+            // text brush through their existing alpha channel.
+            let theme_ink = matches!(key, Graphic::Math { .. })
+                && pixels
+                    .values
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[..3] == [0, 0, 0]);
+            bitmaps.insert(
+                key.to_owned(),
+                PreviewBitmap {
+                    bitmap: create_bitmap(&self.target, pixels)?,
+                    theme_ink,
+                },
+            );
         }
         Ok(bitmaps[key].clone())
+    }
+
+    fn draw_bitmap(&self, asset: &PreviewBitmap, bounds: &D2D_RECT_F) {
+        unsafe {
+            if asset.theme_ink {
+                let previous = self.target.GetAntialiasMode();
+                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                self.target.FillOpacityMask(
+                    &asset.bitmap,
+                    &self.ink,
+                    D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                    Some(bounds),
+                    None,
+                );
+                self.target.SetAntialiasMode(previous);
+            } else {
+                self.target.DrawBitmap(
+                    &asset.bitmap,
+                    Some(bounds),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
     }
 
     fn image(
@@ -1667,15 +1705,7 @@ impl Surface {
             right: x + width,
             bottom: y + height,
         };
-        unsafe {
-            self.target.DrawBitmap(
-                &bitmap,
-                Some(&bounds),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-        }
+        self.draw_bitmap(&bitmap, &bounds);
         Ok(bounds)
     }
 }

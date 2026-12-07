@@ -1,10 +1,18 @@
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::*,
     UI::{
-        Input::KeyboardAndMouse::{GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus},
+        Controls::WM_MOUSELEAVE,
+        Input::KeyboardAndMouse::{
+            GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+            TrackMouseEvent,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -12,15 +20,73 @@ use windows::Win32::{
 use crate::{
     Geometry,
     app::{self, APP},
-    appearance, editor,
+    appearance, editor, sidebar,
 };
 
 pub const EDITOR: usize = 185;
 pub const PREVIEW: usize = 186;
+pub const SIDEBAR: usize = 187;
 pub const WIDTH: i32 = 12;
 
+const APPLY_DRAG: u32 = WM_APP + 20;
+const HOVER_TIMER: usize = 1;
+const HOVER_TIME: Duration = Duration::from_millis(110);
+
+#[derive(Clone, Copy)]
+enum Source {
+    Editor(HWND),
+    Preview,
+    Sidebar(HWND),
+}
+
+#[derive(Clone, Copy)]
+struct Thumb {
+    top: i32,
+    size: i32,
+    travel: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    window: HWND,
+    source: Source,
+    inset: i32,
+    grab: i32,
+    maximum: usize,
+    thumb: Thumb,
+    applied: usize,
+    posted: bool,
+}
+
+impl Drag {
+    fn move_to(&mut self, y: i32) {
+        self.thumb.top = (y - self.grab).clamp(self.inset, self.inset + self.thumb.travel);
+    }
+
+    fn position(self) -> usize {
+        let travel = self.thumb.travel as u64;
+        (((self.thumb.top - self.inset) as u64 * self.maximum as u64 + travel / 2) / travel)
+            as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hover {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Hover {
+    fn value(self) -> f32 {
+        let step = (self.start.elapsed().as_secs_f32() / HOVER_TIME.as_secs_f32()).min(1.0);
+        self.from + (self.to - self.from) * step
+    }
+}
+
 thread_local! {
-    static DRAG: Cell<Option<(HWND, i32, i32, usize)>> = const { Cell::new(None) };
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+    static HOVER: RefCell<HashMap<usize, Hover>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Default)]
@@ -30,34 +96,54 @@ struct Range {
     page: usize,
 }
 
-fn range(preview: bool) -> Range {
-    APP.with(|slot| {
-        let Ok(slot) = slot.try_borrow() else {
-            return Range::default();
-        };
-        let Some(app) = slot.as_ref() else {
-            return Range::default();
-        };
-        let (start, max, page) = if preview {
-            let last = app.visible_rows.len().saturating_sub(1);
-            let start = app
-                .visible_rows
-                .partition_point(|&row| row < app.preview_start)
-                .min(last);
-            let page = app.drawn_blocks.max(1);
-            (
-                start,
-                if start == 0 && page > last { 0 } else { last },
-                page,
-            )
-        } else {
-            editor::scroll_state(app.window.editor)
-        };
-        Range { start, max, page }
-    })
+fn source(window: HWND) -> Option<Source> {
+    match unsafe { GetDlgCtrlID(window) } as usize {
+        PREVIEW => Some(Source::Preview),
+        SIDEBAR => {
+            let tree = HWND(unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut _);
+            unsafe { IsWindowVisible(tree) }
+                .as_bool()
+                .then_some(Source::Sidebar(tree))
+        }
+        _ => APP.with(|slot| {
+            slot.try_borrow()
+                .ok()?
+                .as_ref()
+                .map(|app| Source::Editor(app.window.editor))
+        }),
+    }
 }
 
-fn thumb(range: &Range, bounds: &Geometry) -> (i32, i32, i32) {
+fn range(source: Source) -> Range {
+    let (start, max, page) = match source {
+        Source::Preview => {
+            return APP.with(|slot| {
+                let Ok(slot) = slot.try_borrow() else {
+                    return Range::default();
+                };
+                let Some(app) = slot.as_ref() else {
+                    return Range::default();
+                };
+                let last = app.visible_rows.len().saturating_sub(1);
+                let start = app
+                    .visible_rows
+                    .partition_point(|&row| row < app.preview_start)
+                    .min(last);
+                let page = app.drawn_blocks.max(1);
+                Range {
+                    start,
+                    max: if start == 0 && page > last { 0 } else { last },
+                    page,
+                }
+            });
+        }
+        Source::Editor(editor) => editor::scroll_state(editor),
+        Source::Sidebar(tree) => sidebar::scroll_state(tree),
+    };
+    Range { start, max, page }
+}
+
+fn thumb(range: &Range, bounds: &Geometry) -> Thumb {
     let inset = bounds.scale(3);
     let extent = (bounds.height - inset * 2).max(0);
     let size = ((extent as u64 * range.page as u64 / (range.max + range.page).max(1) as u64)
@@ -67,18 +153,17 @@ fn thumb(range: &Range, bounds: &Geometry) -> (i32, i32, i32) {
     let travel = extent - size;
     let top = inset
         + (travel as u64 * range.start.min(range.max) as u64 / range.max.max(1) as u64) as i32;
-    (top, size, travel)
+    Thumb { top, size, travel }
 }
 
-fn set(preview: bool, position: usize) {
-    if preview {
-        app::scroll_preview(|_| position);
-    } else {
-        let editor = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor));
-        if let Some(editor) = editor {
+fn set(source: Source, position: usize) {
+    match source {
+        Source::Preview => app::scroll_preview(|_| position),
+        Source::Editor(editor) => {
             editor::scroll_display(editor, position);
             app::editor_scrolled();
         }
+        Source::Sidebar(tree) => sidebar::scroll_display(tree, position),
     }
 }
 
@@ -88,8 +173,8 @@ pub fn refresh(rail: HWND) {
     }
 }
 
-pub fn key(preview: bool, key: usize) {
-    let state = range(preview);
+fn scroll_key(source: Source, key: usize) {
+    let state = range(source);
     let next = match key {
         0x21 => state.start.saturating_sub(state.page),
         0x22 => state.start.saturating_add(state.page),
@@ -98,7 +183,165 @@ pub fn key(preview: bool, key: usize) {
         0x26 => state.start.saturating_sub(1),
         _ => state.start.saturating_add(1),
     };
-    set(preview, next.min(state.max));
+    set(source, next.min(state.max));
+}
+
+pub fn key(key: usize) {
+    scroll_key(Source::Preview, key);
+}
+
+// Keep the native tree's range and keyboard behavior. Cover just its
+// nonclient scrollbar with our rail, leaving the list's content width intact.
+pub fn sync_sidebar(host: HWND, tree: Option<HWND>, raise: bool) {
+    unsafe {
+        let Ok(rail) = GetDlgItem(Some(host), SIDEBAR as i32) else {
+            return;
+        };
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        let mut client = RECT::default();
+        let visible = tree.filter(|&tree| {
+            IsWindowVisible(tree).as_bool()
+                && GetWindowRect(tree, &mut rect).is_ok()
+                && GetClientRect(tree, &mut client).is_ok()
+                && ClientToScreen(tree, &mut origin).as_bool()
+                && rect.right > origin.x + client.right
+        });
+        let Some(tree) = visible else {
+            if IsWindowVisible(rail).as_bool() {
+                let _ = ShowWindow(rail, SW_HIDE);
+            }
+            return;
+        };
+        SetWindowLongPtrW(rail, GWLP_USERDATA, tree.0 as isize);
+        let height = rect.bottom - origin.y;
+        let width = rect.right - origin.x - client.right;
+        origin.x += client.right;
+        let mut current = RECT::default();
+        let _ = GetWindowRect(rail, &mut current);
+        let moved = raise
+            || !IsWindowVisible(rail).as_bool()
+            || current.left != origin.x
+            || current.top != origin.y
+            || current.right - current.left != width
+            || current.bottom - current.top != height;
+        if moved && ScreenToClient(host, &mut origin).as_bool() {
+            let _ = SetWindowPos(
+                rail,
+                Some(HWND_TOP),
+                origin.x,
+                origin.y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        refresh(rail);
+    }
+}
+
+fn hover(window: HWND, inside: bool) -> bool {
+    HOVER.with_borrow_mut(|states| {
+        let to = if inside { 1.0 } else { 0.0 };
+        let key = window.0 as usize;
+        let transition = states.get(&key).copied();
+        if transition.map_or(0.0, |hover| hover.to) != to {
+            states.insert(
+                key,
+                Hover {
+                    from: transition.map_or(0.0, Hover::value),
+                    to,
+                    start: Instant::now(),
+                },
+            );
+            unsafe {
+                SetTimer(Some(window), HOVER_TIMER, 16, None);
+            }
+            return true;
+        }
+        false
+    })
+}
+
+fn apply_drag(window: HWND) {
+    let next = DRAG.with(|cell| {
+        let mut drag = cell.get().filter(|drag| drag.window == window)?;
+        drag.posted = false;
+        let position = drag.position();
+        let next = (drag.applied != position).then_some((drag.source, position));
+        drag.applied = position;
+        cell.set(Some(drag));
+        next
+    });
+    if let Some((source, position)) = next {
+        set(source, position);
+    }
+}
+
+fn paint(window: HWND) {
+    unsafe {
+        let mut paint = PAINTSTRUCT::default();
+        let dc = BeginPaint(window, &mut paint);
+        if let Some(bounds) = Geometry::of(window) {
+            let colors = appearance::current();
+            let source = source(window);
+            let background = match source {
+                Some(Source::Preview) => colors.preview,
+                Some(Source::Sidebar(_)) => colors.navigation(),
+                _ => colors.editor,
+            };
+            appearance::fill(dc, &paint.rcPaint, background);
+            let drag = DRAG.with(Cell::get).filter(|drag| drag.window == window);
+            let grip = drag.map(|drag| drag.thumb).or_else(|| {
+                let state = range(source?);
+                (state.max > 0).then(|| thumb(&state, &bounds))
+            });
+            if let Some(grip) = grip {
+                let hover = HOVER.with_borrow(|states| {
+                    states
+                        .get(&(window.0 as usize))
+                        .map_or(0.0, |state| state.value())
+                });
+                let x = bounds.width / 2;
+                let shade = |percent: f32| colors.muted.mix(background, percent.round() as u16);
+                if hover > 0.0 && !colors.high_contrast() {
+                    appearance::round(
+                        dc,
+                        &RECT {
+                            left: x - bounds.scale(4),
+                            right: x + bounds.scale(4),
+                            top: bounds.scale(3),
+                            bottom: bounds.height - bounds.scale(3),
+                        },
+                        bounds.scale(7),
+                        shade(100.0 - 10.0 * hover),
+                        None,
+                    );
+                }
+                let width =
+                    (bounds.scale(5) as f32 + bounds.scale(3) as f32 * hover).round() as i32;
+                let color = if drag.is_some() || colors.high_contrast() {
+                    colors.accent
+                } else {
+                    shade(30.0 - 25.0 * hover)
+                };
+                let outline = (GetFocus() == window && drag.is_none()).then_some(colors.accent);
+                appearance::round(
+                    dc,
+                    &RECT {
+                        left: x - width / 2,
+                        right: x - width / 2 + width,
+                        top: grip.top,
+                        bottom: grip.top + grip.size,
+                    },
+                    bounds.scale(7),
+                    color,
+                    outline,
+                );
+            }
+        }
+        let _ = EndPaint(window, &paint);
+    }
 }
 
 pub unsafe extern "system" fn proc(
@@ -108,109 +351,134 @@ pub unsafe extern "system" fn proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        let preview = GetDlgCtrlID(window) == PREVIEW as i32;
         let y = i32::from((lparam.0 >> 16) as i16);
         match msg {
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let dc = BeginPaint(window, &mut paint);
-                if let Some(bounds) = Geometry::of(window) {
-                    let colors = appearance::current();
-                    let surface = if preview {
-                        colors.preview
-                    } else {
-                        colors.editor
+            WM_PAINT => paint(window),
+            WM_MOUSEMOVE => {
+                let mut cursor = POINT::default();
+                if hover(window, true)
+                    && GetCursorPos(&mut cursor).is_ok()
+                    && WindowFromPoint(cursor) == window
+                {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        ..Default::default()
                     };
-                    appearance::fill(dc, &paint.rcPaint, surface);
-                    let state = range(preview);
-                    if state.max > 0 {
-                        let (top, size, _) = thumb(&state, &bounds);
-                        let hot = GetCapture() == window;
-                        let focused = GetFocus() == window;
-                        let color = if hot || focused || colors.high_contrast() {
-                            colors.accent
-                        } else {
-                            colors.muted.mix(surface, 30)
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                if GetCapture() == window {
+                    let post = DRAG.with(|cell| {
+                        let Some(mut drag) = cell.get().filter(|drag| drag.window == window) else {
+                            return false;
                         };
-                        let half = bounds.scale(if hot || focused { 4 } else { 3 });
-                        let x = bounds.width / 2;
-                        appearance::round(
-                            dc,
-                            &RECT {
-                                left: x - half,
-                                right: x + half,
-                                top,
-                                bottom: top + size,
-                            },
-                            bounds.scale(6),
-                            color,
-                            None,
-                        );
+                        drag.move_to(y);
+                        let post = !drag.posted && drag.position() != drag.applied;
+                        drag.posted |= post;
+                        cell.set(Some(drag));
+                        post
+                    });
+                    refresh(window);
+                    let _ = UpdateWindow(window);
+                    if post && PostMessageW(Some(window), APPLY_DRAG, WPARAM(0), LPARAM(0)).is_err()
+                    {
+                        apply_drag(window);
                     }
                 }
-                let _ = EndPaint(window, &paint);
+            }
+            APPLY_DRAG => apply_drag(window),
+            WM_MOUSELEAVE => {
+                hover(window, false);
+            }
+            WM_TIMER if wparam.0 == HOVER_TIMER => {
+                let done = HOVER.with_borrow_mut(|states| {
+                    let key = window.0 as usize;
+                    let hover = states.get(&key).copied();
+                    let done = hover.is_none_or(|hover| hover.start.elapsed() >= HOVER_TIME);
+                    if done && hover.is_some_and(|hover| hover.to == 0.0) {
+                        states.remove(&key);
+                    }
+                    done
+                });
+                refresh(window);
+                if done {
+                    let _ = KillTimer(Some(window), HOVER_TIMER);
+                }
             }
             WM_LBUTTONDOWN => {
-                let Some(bounds) = Geometry::of(window) else {
+                let (Some(bounds), Some(source)) = (Geometry::of(window), source(window)) else {
                     return LRESULT(0);
                 };
-                let state = range(preview);
+                let state = range(source);
                 if state.max == 0 {
                     return LRESULT(0);
                 }
-                let (top, size, travel) = thumb(&state, &bounds);
+                let grip = thumb(&state, &bounds);
                 let _ = SetFocus(Some(window));
-                if y >= top && y < top + size && travel > 0 {
-                    DRAG.with(|drag| {
-                        drag.set(Some((window, y - top + bounds.scale(3), travel, state.max)))
+                if y >= grip.top && y < grip.top + grip.size && grip.travel > 0 {
+                    DRAG.with(|cell| {
+                        cell.set(Some(Drag {
+                            window,
+                            source,
+                            inset: bounds.scale(3),
+                            grab: y - grip.top,
+                            maximum: state.max,
+                            thumb: grip,
+                            applied: state.start,
+                            posted: false,
+                        }))
                     });
                     SetCapture(window);
                 } else {
-                    let next = if y < top {
+                    let next = if y < grip.top {
                         state.start.saturating_sub(state.page)
                     } else {
                         state.start.saturating_add(state.page).min(state.max)
                     };
-                    set(preview, next);
+                    set(source, next);
                 }
                 refresh(window);
             }
-            WM_MOUSEMOVE if GetCapture() == window => {
-                if let Some((_, grab, travel, max)) = DRAG.with(Cell::get) {
-                    let location = (y - grab).clamp(0, travel) as u64;
-                    set(
-                        preview,
-                        ((location * max as u64 + travel as u64 / 2) / travel as u64) as usize,
-                    );
-                    refresh(window);
+            WM_LBUTTONUP | WM_CANCELMODE if GetCapture() == window => {
+                if msg == WM_LBUTTONUP {
+                    DRAG.with(|cell| {
+                        if let Some(mut drag) = cell.get() {
+                            drag.move_to(y);
+                            cell.set(Some(drag));
+                        }
+                    });
+                    apply_drag(window);
                 }
-            }
-            WM_LBUTTONUP | WM_CANCELMODE => {
-                if GetCapture() == window {
-                    let _ = ReleaseCapture();
-                }
+                let _ = ReleaseCapture();
                 refresh(window);
             }
-            WM_CAPTURECHANGED => {
-                DRAG.with(|drag| {
-                    if drag.get().is_some_and(|entry| entry.0 == window) {
-                        drag.set(None);
+            WM_CAPTURECHANGED | WM_NCDESTROY => {
+                DRAG.with(|cell| {
+                    if cell.get().is_some_and(|drag| drag.window == window) {
+                        cell.set(None);
                     }
                 });
+                if msg == WM_NCDESTROY {
+                    let _ = KillTimer(Some(window), HOVER_TIMER);
+                    HOVER.with_borrow_mut(|states| {
+                        states.remove(&(window.0 as usize));
+                    });
+                    return DefWindowProcW(window, msg, wparam, lparam);
+                }
                 refresh(window);
             }
-            WM_MOUSEWHEEL => {
-                if preview {
-                    app::wheel((wparam.0 >> 16) as i16);
-                } else {
-                    let host = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor));
-                    if let Some(editor) = host {
-                        let _ = SendMessageW(editor, msg, Some(wparam), Some(lparam));
-                    }
+            WM_MOUSEWHEEL => match source(window) {
+                Some(Source::Preview) => app::wheel((wparam.0 >> 16) as i16),
+                Some(Source::Editor(target) | Source::Sidebar(target)) => {
+                    SendMessageW(target, msg, Some(wparam), Some(lparam));
                 }
-            }
+                None => {}
+            },
             WM_KEYDOWN if matches!(wparam.0, 0x21..=0x24 | 0x26 | 0x28) => {
-                key(preview, wparam.0);
+                if let Some(source) = source(window) {
+                    scroll_key(source, wparam.0);
+                }
                 refresh(window);
             }
             WM_SETFOCUS | WM_KILLFOCUS | WM_SIZE => refresh(window),

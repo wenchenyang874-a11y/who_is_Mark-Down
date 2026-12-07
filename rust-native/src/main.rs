@@ -47,7 +47,7 @@ use windows::{
             Controls::{
                 DRAWITEMSTRUCT, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
                 NM_CUSTOMDRAW, NMHDR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES,
-                TVS_INFOTIP, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+                TVS_INFOTIP, TVS_LINESATROOT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
@@ -298,6 +298,12 @@ unsafe fn run(
             WS_TABSTOP | WS_CLIPSIBLINGS,
             scrollbar::PREVIEW,
         )?;
+        child(
+            classes[3].0,
+            w!("侧栏滚动条"),
+            WS_TABSTOP | WS_CLIPSIBLINGS,
+            scrollbar::SIDEBAR,
+        )?;
         let editor_tab = child(w!("BUTTON"), w!("编辑"), appearance::BUTTON, NARROW_EDITOR)?;
         let preview_tab = child(w!("BUTTON"), w!("预览"), appearance::BUTTON, NARROW_PREVIEW)?;
         let split_tab = child(w!("BUTTON"), w!("分栏"), appearance::BUTTON, SPLIT)?;
@@ -308,12 +314,14 @@ unsafe fn run(
         let appearance_button = child(w!("BUTTON"), w!("外观"), appearance::BUTTON, APPEARANCE)?;
         let tab_flags = appearance::BUTTON;
         let tree_flags = WS_TABSTOP
+            | WS_CLIPSIBLINGS
             | WINDOW_STYLE(
                 TVS_HASBUTTONS
                     | TVS_HASLINES
                     | TVS_LINESATROOT
                     | TVS_SHOWSELALWAYS
-                    | TVS_DISABLEDRAGDROP,
+                    | TVS_DISABLEDRAGDROP
+                    | TVS_NOHSCROLL,
             );
         let side = sidebar::Controls {
             panel: child(
@@ -352,7 +360,7 @@ unsafe fn run(
             outline: child(
                 WC_TREEVIEWW,
                 w!("文档目录"),
-                tree_flags,
+                tree_flags | WINDOW_STYLE(TVS_INFOTIP),
                 sidebar::OUTLINE_TREE,
             )?,
         };
@@ -991,6 +999,15 @@ fn layout(host: HWND) {
         if dock != 0 || overlay_drawn {
             sidebar::raise_panel(window.sidebar);
         }
+        scrollbar::sync_sidebar(
+            host,
+            side_drawn.then_some(match side_mode {
+                SidebarMode::Workspace => window.sidebar.workspace,
+                SidebarMode::Recent => window.sidebar.recent,
+                SidebarMode::Outline => window.sidebar.outline,
+            }),
+            true,
+        );
         position(
             window.sidebar_splitter,
             side_width - area.scale(3),
@@ -1619,9 +1636,7 @@ unsafe extern "system" fn preview_proc(
                 }
             }
             WM_KEYDOWN if wparam.0 == 0x09 => app::preview_traverse(GetKeyState(0x10) < 0),
-            WM_KEYDOWN if matches!(wparam.0, 0x21..=0x24 | 0x26 | 0x28) => {
-                scrollbar::key(true, wparam.0)
-            }
+            WM_KEYDOWN if matches!(wparam.0, 0x21..=0x24 | 0x26 | 0x28) => scrollbar::key(wparam.0),
             WM_KEYDOWN if matches!(wparam.0, 0x0d | 0x20) => app::preview_activate(),
             WM_KEYDOWN if wparam.0 == 0x43 && GetKeyState(0x11) < 0 => {
                 app::copy_preview_selection()

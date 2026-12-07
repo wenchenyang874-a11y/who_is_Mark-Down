@@ -26,6 +26,15 @@ def click(button):
     assert USER32.PostMessageW(button, 0x00F5, 0, 0)
 
 
+def click_row_whitespace(tree, index):
+    pane = w.RECT()
+    assert USER32.GetClientRect(tree, ct.byref(pane))
+    height = message(tree, 0x111C)
+    coordinates = (index * height + height // 2) << 16 | (pane.right - 7)
+    message(tree, 0x0201, 1, coordinates)
+    message(tree, 0x0202, 0, coordinates)
+
+
 def shot(host, output):
     assert USER32.RedrawWindow(host, None, None, 0x0185)
     assert capture(host, output)
@@ -80,6 +89,8 @@ def exercise(exe, out):
         assert sum(marks) == 1
         original = listed[marks.index(True)]
         other = listed[marks.index(False)]
+        click_row_whitespace(workspace, 2 + 2 * marks.index(False))
+        wait_until(lambda: message(workspace, 0x110A, 9) == other, child)
         activate(workspace, other)
         wait_until(lambda: is_bold(workspace, other), child)
         assert not is_bold(workspace, original) and not message(editor, 2159)
@@ -93,7 +104,7 @@ def exercise(exe, out):
         recent_items = tree_children(recent, 0)
         active_index = [is_bold(recent, node) for node in recent_items].index(True)
         shot(host, out / "recent-light.png")
-        activate(recent, recent_items[1 - active_index])
+        click_row_whitespace(recent, 1 - active_index)
         wait_until(lambda: is_bold(recent, recent_items[1 - active_index]), child)
         assert tree_children(recent, 0) == recent_items
 
@@ -129,6 +140,7 @@ def exercise(exe, out):
                    row["details"] == {"overlay": True, "visible": False}), child)
         return {"native_folder_button": True, "lazy_tree_and_active_document": True,
                 "duplicate_name_and_recent_order": True, "icon_palette_switch": True,
+                "workspace_and_recent_click_in_blank_space": True,
                 "narrow_overlay_drawn_above_editor": True, "narrow_overlay_tab_and_escape": True}
     finally:
         close(child, host, out)

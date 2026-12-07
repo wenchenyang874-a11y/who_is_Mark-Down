@@ -149,6 +149,17 @@ impl Viewport {
             bottom: y + image.1 * self.scale,
         }
     }
+
+    fn center_on(&mut self, image: (f32, f32), area: (f32, f32), fraction: (f32, f32)) {
+        self.x = area.0 / 2.0 - fraction.0 * image.0 * self.scale;
+        self.y = area.1 / 2.0 - fraction.1 * image.1 * self.scale;
+        self.clamp(image, area);
+    }
+}
+
+fn navigator_scale(canvas: HWND, area: (f32, f32)) -> Option<f32> {
+    let scale = unsafe { GetDpiForWindow(canvas) }.max(96) as f32 / 96.0;
+    (area.0 >= 240.0 * scale && area.1 >= 150.0 * scale).then_some(scale)
 }
 
 fn navigator_bounds(
@@ -841,12 +852,29 @@ unsafe extern "system" fn canvas_proc(
             }),
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
             WM_LBUTTONDOWN => {
+                let at = point(lparam);
+                let fraction = VIEWER.with_borrow(|state| {
+                    let viewer = state.as_ref()?;
+                    let image = dimensions(viewer.picture.as_ref()?);
+                    let area = canvas_size(window);
+                    let scale = navigator_scale(window, area)?;
+                    let (map, _) =
+                        navigator_bounds(image, viewer.viewport.bounds(image), area, scale);
+                    let x = (at.x as f32 - map.left) / (map.right - map.left);
+                    let y = (at.y as f32 - map.top) / (map.bottom - map.top);
+                    ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+                });
+                if let Some(fraction) = fraction {
+                    let _ = SetFocus(Some(window));
+                    change_view(|view, image, area| view.center_on(image, area, fraction));
+                    return LRESULT(0);
+                }
                 let drag = VIEWER.with_borrow_mut(|state| {
                     let Some(viewer) = state.as_mut().filter(|viewer| viewer.picture.is_some())
                     else {
                         return false;
                     };
-                    viewer.drag = Some(point(lparam));
+                    viewer.drag = Some(at);
                     true
                 });
                 if drag {
@@ -968,9 +996,8 @@ impl Viewer {
                 surface
                     .target
                     .DrawBitmap(bitmap, Some(&bounds), 1.0, interpolation, None);
-                let scale = GetDpiForWindow(self.canvas).max(96) as f32 / 96.0;
                 let area = (size.width as f32, size.height as f32);
-                if area.0 >= 240.0 * scale && area.1 >= 150.0 * scale {
+                if let Some(scale) = navigator_scale(self.canvas, area) {
                     let (mini, visible) =
                         navigator_bounds(dimensions(picture), bounds, area, scale);
                     let padding = 5.0 * scale;
