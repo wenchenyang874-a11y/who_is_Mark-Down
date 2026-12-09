@@ -53,21 +53,31 @@ if (Test-Path -LiteralPath $destination) {
     throw 'Choose a new output directory for the portable build.'
 }
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+# Resolve CARGO_TARGET_DIR before building, against this script's directory.
+# Cargo resolves a relative value against its own working directory (this folder,
+# after Push-Location), while GetFullPath resolves against the PowerShell process
+# directory — wherever the caller happened to be. Assigning the absolute path back
+# makes the build and the copy below agree on one directory.
+$previousTarget = $env:CARGO_TARGET_DIR
+if ($previousTarget) {
+    $targetRoot = if ([IO.Path]::IsPathRooted($previousTarget)) {
+        [IO.Path]::GetFullPath($previousTarget)
+    } else {
+        [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $previousTarget))
+    }
+} else {
+    $targetRoot = Join-Path $PSScriptRoot 'target'
+}
+$env:CARGO_TARGET_DIR = $targetRoot
 Push-Location -LiteralPath $PSScriptRoot
 try {
     cargo build --release --offline --locked
     if ($LASTEXITCODE -ne 0) {
         throw 'The native probe did not build.'
     }
-    # The build honours CARGO_TARGET_DIR, so the copy has to look there too.
-    # Hard-coding .\target either fails once the variable is set (the project
-    # keeps its cache under 验证产物) or, worse, quietly packages a stale
-    # executable left in the repository.
-    $targetRoot = if ($env:CARGO_TARGET_DIR) {
-        [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
-    } else {
-        Join-Path $PSScriptRoot 'target'
-    }
+    # Same directory the build just used; hard-coding .\target either fails once
+    # the variable is set or, worse, quietly packages a stale executable left in
+    # the repository.
     $built = Join-Path $targetRoot 'release/wimd-native-probe.exe'
     if (-not (Test-Path -LiteralPath $built)) {
         throw "The release build did not produce $built"
@@ -128,4 +138,10 @@ try {
     Write-Output $destination
 } finally {
     Pop-Location
+    # Leave the caller's environment as we found it.
+    if ([string]::IsNullOrEmpty($previousTarget)) {
+        Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_TARGET_DIR = $previousTarget
+    }
 }
