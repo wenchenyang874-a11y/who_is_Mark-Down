@@ -334,19 +334,24 @@ pub fn restack() -> bool {
 }
 
 pub fn raise_panel(controls: Controls) {
+    // No `IsWindowVisible` filter: it reports false for every child while the
+    // host itself is still hidden, which is exactly when the first layout runs.
+    // Filtering there made the whole raise a no-op, and because the stacking key
+    // had already been recorded as handled it never ran again — leaving the
+    // background panel above the trees, hiding every row while it stayed
+    // clickable. Raising hidden siblings is harmless: their relative order is
+    // what matters once they are shown.
     for control in std::iter::once(controls.panel).chain(controls.focus_order()) {
         unsafe {
-            if IsWindowVisible(control).as_bool() {
-                let _ = SetWindowPos(
-                    control,
-                    Some(HWND_TOP),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
+            let _ = SetWindowPos(
+                control,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
         }
     }
 }

@@ -65,6 +65,10 @@ pub fn place(control: HWND, rect: RECT, visible: bool, redraw: bool) -> Option<R
             );
             let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         } else {
+            // Keep SWP_NOZORDER. `SetWindowPos` treats a null `hWndInsertAfter`
+            // as HWND_TOP, so dropping the flag would lift every control to the
+            // top of the z-order on each placement and silently scramble the
+            // sidebar stack.
             let _ = SetWindowPos(
                 control,
                 None,
