@@ -64,13 +64,14 @@ def screen_rect(window):
     return rect.left, rect.right
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    passed = False
 
     child, host, editor, preview, log = spawn(args.exe, output, FIXTURE, "split")
     try:
@@ -97,8 +98,8 @@ def main():
         overlap = left_editor[1] - left_preview[0]
         print(f"editor.right={left_editor[1]} preview.left={left_preview[0]} overlap={overlap}")
         print(f"splitter.left={left_splitter[0]} (expected at or after editor.right)")
-        verdict = "PASS" if overlap <= 0 and left_splitter[0] >= left_editor[1] - 1 else "FAIL"
-        print(f"verdict={verdict}")
+        passed = overlap <= 0 and left_splitter[0] >= left_editor[1] - 1
+        print(f"verdict={'PASS' if passed else 'FAIL'}")
     finally:
         USER32.PostMessageW(host, 0x0010, 0, 0)
         try:
@@ -106,7 +107,10 @@ def main():
         except Exception:
             child.terminate()
             child.wait(timeout=5)
+    # Cleanup must run even when the check fails, so the exit code is decided
+    # after the window is gone rather than from inside the try block.
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

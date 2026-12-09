@@ -59,6 +59,24 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw 'The native probe did not build.'
     }
+    # The build honours CARGO_TARGET_DIR, so the copy has to look there too.
+    # Hard-coding .\target either fails once the variable is set (the project
+    # keeps its cache under 验证产物) or, worse, quietly packages a stale
+    # executable left in the repository.
+    $targetRoot = if ($env:CARGO_TARGET_DIR) {
+        [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+    } else {
+        Join-Path $PSScriptRoot 'target'
+    }
+    $built = Join-Path $targetRoot 'release/wimd-native-probe.exe'
+    if (-not (Test-Path -LiteralPath $built)) {
+        throw "The release build did not produce $built"
+    }
+    $newestSource = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -File |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($newestSource.LastWriteTime -gt (Get-Item -LiteralPath $built).LastWriteTime) {
+        throw "The executable is older than $($newestSource.Name); the build did not refresh it."
+    }
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     New-Item -ItemType Directory -Path $destination | Out-Null
@@ -106,7 +124,7 @@ try {
     Copy-Item -LiteralPath $iconLicense -Destination (Join-Path $destination 'Fluent-Icons-LICENSE')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'assets/icons/README.md') -Destination (Join-Path $destination 'Fluent-Icons-README.md')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../assets/app.ico') -Destination $destination
-    Copy-Item -LiteralPath '.\target\release\wimd-native-probe.exe' -Destination $destination
+    Copy-Item -LiteralPath $built -Destination $destination
     Write-Output $destination
 } finally {
     Pop-Location

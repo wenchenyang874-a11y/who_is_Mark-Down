@@ -59,13 +59,14 @@ def panel_covers(host, tree, panel):
     return False
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    passed = False
 
     fixture = Path(__file__).resolve().parent.parent / "fixtures" / "首屏.md"
     state = output / "state"
@@ -114,8 +115,8 @@ def main():
 
         print(f"tree={tree} panel={panel} panel_above_tree={covered}")
         print(f"band_colours={colours}")
-        verdict = "PASS" if not covered and colours > 8 else "FAIL"
-        print(f"verdict={verdict}")
+        passed = not covered and colours > 8
+        print(f"verdict={'PASS' if passed else 'FAIL'}")
     finally:
         USER32.PostMessageW(host, 0x0010, 0, 0)
         try:
@@ -123,7 +124,10 @@ def main():
         except Exception:
             child.terminate()
             child.wait(timeout=5)
+    # The window cleanup above must still run on failure, so the exit code is
+    # decided here instead of exiting from inside the try block.
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
