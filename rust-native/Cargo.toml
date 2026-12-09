@@ -12,6 +12,8 @@ resolver = "3"
 base64 = "=0.22.1"
 regex = "=1.13.2"
 resvg = { version = "=0.49.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# Same version resvg already pins; used directly for shell decoration coverage.
+tiny-skia = "=0.12.0"
 tempfile = "=3.27.0"
 url = "=2.5.9"
 wimd-markdown = { path = "crates/wimd-markdown" }

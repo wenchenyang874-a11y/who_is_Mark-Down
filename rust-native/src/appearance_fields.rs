@@ -22,7 +22,7 @@ use windows::{
 
 use crate::{
     appearance::{self, Font},
-    chrome, fonts, wide,
+    chrome, chrome_paint, fonts, wide,
 };
 
 fn dpi(window: HWND) -> i32 {
@@ -127,10 +127,11 @@ fn field(combo: HWND, dc: HDC) {
             && ScreenToClient(combo, &mut point).as_bool()
             && PtInRect(&info.rcButton, point).as_bool();
         appearance::fill(dc, &rect, palette.chrome);
-        appearance::round(
+        chrome_paint::rounded(
             dc,
             &rect,
-            px(12),
+            appearance::BUTTON_RADIUS,
+            dpi,
             palette.editor,
             Some(if active || expanded || hover {
                 palette.accent
@@ -296,10 +297,11 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
             let _ = SetViewportOrgEx(dc, -rc.left, -rc.top, None);
         }
         appearance::fill(dc, &rc, palette.chrome);
-        appearance::round(
+        chrome_paint::rounded(
             dc,
             &rc,
-            px(16),
+            appearance::CARD_RADIUS,
+            dpi,
             if editor {
                 palette.editor
             } else {

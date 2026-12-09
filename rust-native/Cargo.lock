@@ -1301,6 +1301,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "url",
  "wimd-markdown",
  "windows",

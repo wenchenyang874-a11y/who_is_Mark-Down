@@ -25,6 +25,7 @@ use windows::{
 
 use crate::{
     background::{self, Background},
+    chrome_paint,
     document::{self, Failure},
     settings,
 };
@@ -687,6 +688,12 @@ pub fn control_color(dc: HDC, paper: bool) -> LRESULT {
 
 pub const BUTTON: WINDOW_STYLE = WINDOW_STYLE(BS_OWNERDRAW as u32 | WS_TABSTOP.0);
 
+/// Corner radius for toolbar buttons, tabs and field frames, in DIP.
+pub const BUTTON_RADIUS: f32 = 6.0;
+
+/// Corner radius for the appearance page's self-drawn cards, in DIP.
+pub const CARD_RADIUS: f32 = 8.0;
+
 pub fn watch_button(window: HWND) {
     unsafe {
         let _ = SetWindowSubclass(window, Some(button_mouse), 1, 0);
@@ -799,7 +806,10 @@ pub fn set_button_role(window: HWND, role: ButtonRole) {
     }
 }
 
-/// All app-drawn controls use the same rounded outline and theme colors.
+/// GDI fallback outline. The shell paints through `chrome_paint::rounded`,
+/// which rasterizes an anti-aliased outline; this path only runs for a frame
+/// in which the coverage mask or its scratch bitmap could not be created, so
+/// the control still draws completely instead of losing its shape.
 pub fn round(dc: HDC, bounds: &RECT, diameter: i32, fill: Color, outline: Option<Color>) {
     unsafe {
         let saved = SaveDC(dc);
@@ -824,67 +834,21 @@ pub fn round(dc: HDC, bounds: &RECT, diameter: i32, fill: Color, outline: Option
     }
 }
 
-fn toolbar_icon(dc: HDC, id: usize, origin: POINT, dpi: i32, color: Color) {
+/// Maps a toolbar command to its pinned Fluent asset. The old hand-drawn
+/// polylines could not follow the product icon language and had no
+/// anti-aliasing at all.
+fn toolbar_icon(id: usize) -> Option<chrome_paint::Icon> {
     use crate::{APPEARANCE, COMMAND_MENU, FIND, OPEN, SAVE, WORKSPACE, sidebar::SIDEBAR_TOGGLE};
-    let point = |x: i32, y: i32| POINT {
-        x: origin.x + x * dpi / 96,
-        y: origin.y + y * dpi / 96,
-    };
-    let stroke = |points: &[(i32, i32)]| {
-        let line: Vec<_> = points.iter().map(|&(x, y)| point(x, y)).collect();
-        let _ = unsafe { Polyline(dc, &line) };
-    };
-    unsafe {
-        let saved = SaveDC(dc);
-        let pen = CreatePen(PS_SOLID, (dpi / 96).max(1), color.rgb());
-        SelectObject(dc, pen.into());
-        SelectObject(dc, GetStockObject(NULL_BRUSH));
-        match id {
-            COMMAND_MENU => {
-                for y in [4, 8, 12] {
-                    stroke(&[(2, y), (14, y)]);
-                }
-            }
-            OPEN | WORKSPACE => {
-                stroke(&[(1, 13), (1, 4), (6, 4), (8, 6), (15, 6), (13, 13), (1, 13)])
-            }
-            SIDEBAR_TOGGLE => {
-                stroke(&[(2, 3), (14, 3), (14, 13), (2, 13), (2, 3)]);
-                stroke(&[(6, 3), (6, 13)]);
-            }
-            SAVE => {
-                stroke(&[(2, 2), (12, 2), (14, 4), (14, 14), (2, 14), (2, 2)]);
-                stroke(&[(5, 2), (5, 6), (11, 6), (11, 2)]);
-                stroke(&[(5, 14), (5, 9), (11, 9), (11, 14)]);
-            }
-            FIND => {
-                let a = point(2, 2);
-                let b = point(11, 11);
-                let _ = Ellipse(dc, a.x, a.y, b.x, b.y);
-                stroke(&[(9, 9), (14, 14)]);
-            }
-            APPEARANCE => stroke(&[
-                (5, 2),
-                (6, 2),
-                (7, 4),
-                (9, 4),
-                (10, 2),
-                (11, 2),
-                (15, 5),
-                (13, 8),
-                (11, 7),
-                (11, 14),
-                (5, 14),
-                (5, 7),
-                (3, 8),
-                (1, 5),
-                (5, 2),
-            ]),
-            _ => (),
-        }
-        let _ = RestoreDC(dc, saved);
-        let _ = DeleteObject(pen.into());
-    }
+    Some(match id {
+        COMMAND_MENU => chrome_paint::Icon::Navigation,
+        OPEN => chrome_paint::Icon::FolderOpen,
+        WORKSPACE => chrome_paint::Icon::Folder,
+        SAVE => chrome_paint::Icon::Save,
+        FIND => chrome_paint::Icon::Search,
+        APPEARANCE => chrome_paint::Icon::Shirt,
+        SIDEBAR_TOGGLE => chrome_paint::Icon::PanelLeft,
+        _ => return None,
+    })
 }
 
 pub fn paint_button(parameter: LPARAM) -> LRESULT {
@@ -978,7 +942,7 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
             | crate::sidebar::SIDEBAR_TOGGLE
     ) && style >= 3;
     fill(item.hDC, &bounds, base);
-    round(item.hDC, &bounds, 13 * dpi / 96, fill_color, outline);
+    chrome_paint::rounded(item.hDC, &bounds, BUTTON_RADIUS, dpi, fill_color, outline);
     unsafe {
         let saved = SaveDC(item.hDC);
         SetTextColor(item.hDC, color.rgb());
@@ -991,26 +955,30 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
         text_bounds.right -= 5 * dpi / 96;
         let mut align = DT_CENTER;
         if icon {
-            toolbar_icon(
-                item.hDC,
-                id,
-                POINT {
-                    x: if icon_only {
-                        (bounds.left + bounds.right) / 2 - 8 * dpi / 96
-                    } else {
-                        bounds.left
-                            + if id == crate::sidebar::SIDEBAR_TOGGLE {
-                                6
-                            } else {
-                                12
-                            } * dpi
-                                / 96
-                    },
-                    y: (bounds.top + bounds.bottom) / 2 - 8 * dpi / 96,
+            let slot = 16 * dpi / 96;
+            let origin = POINT {
+                x: if icon_only {
+                    (bounds.left + bounds.right) / 2 - slot / 2
+                } else {
+                    bounds.left
+                        + if id == crate::sidebar::SIDEBAR_TOGGLE {
+                            6
+                        } else {
+                            12
+                        } * dpi
+                            / 96
                 },
-                dpi,
-                color,
-            );
+                y: (bounds.top + bounds.bottom) / 2 - slot / 2,
+            };
+            let slot = RECT {
+                left: origin.x,
+                top: origin.y,
+                right: origin.x + slot,
+                bottom: origin.y + slot,
+            };
+            if let Some(icon) = toolbar_icon(id) {
+                chrome_paint::icon(item.hDC, &slot, icon, color);
+            }
             text_bounds.left = bounds.left
                 + if id == crate::sidebar::SIDEBAR_TOGGLE {
                     24
@@ -1056,10 +1024,11 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
         bottom: rc.bottom - px(11),
     };
     fill(item.hDC, &rc, palette.chrome);
-    round(
+    chrome_paint::rounded(
         item.hDC,
         &rc,
-        px(16),
+        CARD_RADIUS,
+        dpi,
         if selected {
             palette.code
         } else {
@@ -1078,7 +1047,7 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
             top: rc.top + px(10),
             bottom: rc.top + px(18),
         };
-        round(item.hDC, &dot, px(8), palette.accent, None);
+        chrome_paint::rounded(item.hDC, &dot, 4.0, dpi, palette.accent, None);
     }
     fill(item.hDC, &chip, swatch.preview);
     frame(item.hDC, &chip, swatch.border);

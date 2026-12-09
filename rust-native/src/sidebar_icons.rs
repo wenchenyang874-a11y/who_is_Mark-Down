@@ -1,9 +1,19 @@
-use crate::appearance::{self, Color, Palette};
-use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::*,
-    UI::Controls::*,
+//! Sidebar tree icons as a 32-bit alpha image list.
+//!
+//! Problem: the tree icons were hand-drawn GDI polygons added through
+//! `ImageList_AddMasked`, so every edge was hard-keyed against a magenta mask
+//! and nothing could be anti-aliased.
+//!
+//! Fix: render the pinned Fluent assets at the list's physical size, tint them
+//! with the current palette, and add them as a 32-bit premultiplied bitmap to
+//! an `ILC_COLOR32` list. The tree keeps its existing image indices, so only
+//! the pixels change.
+
+use crate::{
+    appearance::{Color, Palette},
+    chrome_paint,
 };
+use windows::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::Controls::*};
 
 pub const FOLDER: i32 = 0;
 pub const DOCUMENT: i32 = 1;
@@ -19,7 +29,7 @@ impl Images {
     pub fn new(window: HWND, dpi: i32, palette: Palette) -> Option<Self> {
         let size = 19 * dpi / 96;
         unsafe {
-            let handle = ImageList_Create(size, size, ILC_COLOR24 | ILC_MASK, 3, 0);
+            let handle = ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, 3, 0);
             if handle.is_invalid() {
                 return None;
             }
@@ -32,37 +42,11 @@ impl Images {
             if screen.is_invalid() {
                 return None;
             }
-            let dc = CreateCompatibleDC(Some(screen));
-            let bitmap = CreateCompatibleBitmap(screen, size, size);
+            let mut added = true;
+            for icon in [FOLDER, DOCUMENT, CURRENT] {
+                added &= add(screen, handle, size, icon, palette);
+            }
             let _ = ReleaseDC(Some(window), screen);
-            let added = if dc.is_invalid() || bitmap.is_invalid() {
-                false
-            } else {
-                let previous = SelectObject(dc, bitmap.into());
-                let mask = Color::hex(0xff00ff);
-                let bounds = RECT {
-                    right: size,
-                    bottom: size,
-                    ..Default::default()
-                };
-                // ImageList_AddMasked reads pixels from a bitmap detached from the DC.
-                let mut added = true;
-                for icon in [FOLDER, DOCUMENT, CURRENT] {
-                    appearance::fill(dc, &bounds, mask);
-                    draw(dc, dpi, palette, icon);
-                    SelectObject(dc, previous);
-                    added &= ImageList_AddMasked(handle, bitmap, mask.rgb()) == icon;
-                    SelectObject(dc, bitmap.into());
-                }
-                SelectObject(dc, previous);
-                added
-            };
-            if !bitmap.is_invalid() {
-                let _ = DeleteObject(bitmap.into());
-            }
-            if !dc.is_invalid() {
-                let _ = DeleteDC(dc);
-            }
             added.then_some(images)
         }
     }
@@ -76,59 +60,90 @@ impl Drop for Images {
     }
 }
 
-unsafe fn draw(dc: HDC, dpi: i32, palette: Palette, icon: i32) {
-    let accent = if palette.high_contrast() {
-        palette.ink
-    } else {
-        palette.link
+/// Adds one icon as a premultiplied 32-bit bitmap plus a 1-bit mask.
+///
+/// `ILC_COLOR32` keeps the alpha channel for anti-aliased edges, and the mask
+/// marks the fully clear pixels so `ILD_TRANSPARENT` stays correct even where
+/// a drawing path only honours the mask.
+unsafe fn add(screen: HDC, handle: HIMAGELIST, size: i32, icon: i32, palette: Palette) -> bool {
+    let Some(asset) = asset(icon) else {
+        return false;
     };
-    let outline = if icon == DOCUMENT {
-        palette.muted
-    } else {
-        accent
-    };
-    let fill = if icon == DOCUMENT || palette.high_contrast() {
-        None
-    } else {
-        Some(
-            palette
-                .navigation()
-                .mix(accent, if icon == CURRENT { 31 } else { 15 }),
-        )
-    };
-    let points = |values: &[(i32, i32)]| -> Vec<POINT> {
-        values
-            .iter()
-            .map(|&(x, y)| POINT {
-                x: x * dpi / 96,
-                y: y * dpi / 96,
-            })
-            .collect()
+    let color = tint(icon, palette);
+    let Some(pixels) = chrome_paint::icon_pixels(asset, size, color) else {
+        return false;
     };
     unsafe {
-        let saved = SaveDC(dc);
-        let pen = CreatePen(PS_SOLID, (dpi / 96).max(1), outline.rgb());
-        let brush = fill.map(|color| CreateSolidBrush(color.rgb()));
-        SelectObject(dc, pen.into());
-        SelectObject(
-            dc,
-            brush.map_or_else(|| GetStockObject(NULL_BRUSH), Into::into),
-        );
-        if icon == FOLDER {
-            let _ = Polygon(
-                dc,
-                &points(&[(1, 5), (7, 5), (9, 7), (16, 7), (16, 14), (1, 14)]),
-            );
-        } else {
-            let _ = Polygon(dc, &points(&[(3, 2), (10, 2), (14, 6), (14, 16), (3, 16)]));
-            let _ = Polyline(dc, &points(&[(10, 2), (10, 6), (14, 6)]));
-            let _ = Polyline(dc, &points(&[(6, 9), (12, 9)]));
-            let _ = Polyline(dc, &points(&[(6, 12), (12, 12)]));
+        let Some(bitmap) = dib(screen, size, 32, &pixels) else {
+            return false;
+        };
+        let Some(mask) = dib(screen, size, 1, &mask_bits(&pixels, size)) else {
+            let _ = DeleteObject(bitmap.into());
+            return false;
+        };
+        let index = ImageList_Add(handle, bitmap, Some(mask));
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteObject(bitmap.into());
+        index == icon
+    }
+}
+
+/// Monochrome transparency mask: a set bit hides the pixel.
+fn mask_bits(pixels: &[u8], size: i32) -> Vec<u8> {
+    let width = size as usize;
+    let stride = width.div_ceil(32) * 4;
+    let mut bits = vec![0_u8; stride * width];
+    for y in 0..width {
+        for x in 0..width {
+            if pixels[(y * width + x) * 4 + 3] == 0 {
+                bits[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
         }
-        let _ = RestoreDC(dc, saved);
-        let _ = DeleteObject(pen.into());
-        if let Some(brush) = brush {
-            let _ = DeleteObject(brush.into());
+    }
+    bits
+}
+
+unsafe fn dib(screen: HDC, size: i32, depth: u16, pixels: &[u8]) -> Option<HBITMAP> {
+    unsafe {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: depth,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap =
+            CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bitmap.is_invalid() || bits.is_null() {
+            return None;
         }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+        Some(bitmap)
+    }
+}
+
+pub fn asset(icon: i32) -> Option<chrome_paint::Icon> {
+    match icon {
+        FOLDER => Some(chrome_paint::Icon::Folder),
+        DOCUMENT | CURRENT => Some(chrome_paint::Icon::Document),
+        _ => None,
+    }
+}
+
+/// The current document and an ordinary document share the Document shape and
+/// are told apart by colour, exactly as the design asks.
+pub fn tint(icon: i32, palette: Palette) -> Color {
+    if palette.high_contrast() {
+        return palette.ink;
+    }
+    match icon {
+        DOCUMENT => palette.muted,
+        _ => palette.link,
     }
 }

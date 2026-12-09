@@ -6,6 +6,7 @@ mod appearance_fields;
 mod appearance_window;
 mod background;
 mod chrome;
+mod chrome_paint;
 mod diagnostics;
 mod dialog;
 mod document;
@@ -18,6 +19,7 @@ mod images;
 mod math_spacing;
 mod navigation;
 mod pdf;
+mod placement;
 mod preview;
 mod preview_actions;
 mod preview_assets;
@@ -899,36 +901,43 @@ fn layout_window(host: HWND, split_only: bool) {
                 )
             });
         let position = |control, x, y, width, height, visible| {
-            let _ = MoveWindow(control, x, y, width, height, true);
-            let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            placement::place(
+                control,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+                visible,
+                true,
+            );
         };
         let position_chrome = |control, x, y, width, height, visible| {
-            let _ = SetWindowPos(
+            placement::place(
                 control,
-                None,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE
-                    | SWP_NOZORDER
-                    | SWP_NOCOPYBITS
-                    | if visible {
-                        SWP_SHOWWINDOW
-                    } else {
-                        SWP_HIDEWINDOW
-                    },
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+                visible,
+                false,
             );
         };
         let toolbar_button = |control, x, width, visible| {
-            position_chrome(
+            placement::place(
                 control,
-                x,
-                area.scale(10),
-                area.scale(width),
-                area.scale(34),
+                RECT {
+                    left: x,
+                    top: area.scale(10),
+                    right: x + area.scale(width),
+                    bottom: area.scale(10) + area.scale(34),
+                },
                 visible,
-            );
+                false,
+            )
         };
         let panes = [
             (
@@ -1025,13 +1034,21 @@ fn layout_window(host: HWND, split_only: bool) {
             }
         }
         let controls_compact = area.width < area.scale(745);
+        // Only the toolbar controls that really moved contribute to the dirty
+        // region. A sidebar tab switch leaves every one of them in place, so it
+        // must not invalidate the band at all.
+        let mut band: Option<RECT> = None;
+        let mut moved = 0_u32;
         for (button, x, width, visible) in [
             (window.menu_button, 10, 72, true),
             (window.open_button, 89, 78, true),
             (window.save_button, 173, 76, !controls_compact),
             (window.find_button, 254, 76, !controls_compact),
         ] {
-            toolbar_button(button, area.scale(x), width, visible);
+            if let Some(dirty) = toolbar_button(button, area.scale(x), width, visible) {
+                placement::include(&mut band, dirty);
+                moved += 1;
+            }
         }
         let appearance_x = area.width - area.scale(90);
         let first_mode = area.scale(if controls_compact { 176 } else { 338 });
@@ -1045,21 +1062,27 @@ fn layout_window(host: HWND, split_only: bool) {
         .into_iter()
         .enumerate()
         {
-            toolbar_button(button, modes + area.scale(index as i32 * 61), 57, true);
+            if let Some(dirty) =
+                toolbar_button(button, modes + area.scale(index as i32 * 61), 57, true)
+            {
+                placement::include(&mut band, dirty);
+                moved += 1;
+            }
             appearance::set_tab(button, active);
         }
-        toolbar_button(window.appearance_button, appearance_x, 79, true);
-        let _ = RedrawWindow(
-            Some(host),
-            Some(&RECT {
-                left: 0,
-                top: 0,
-                right: area.width,
-                bottom: top,
-            }),
-            None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-        );
+        if let Some(dirty) = toolbar_button(window.appearance_button, appearance_x, 79, true) {
+            placement::include(&mut band, dirty);
+            moved += 1;
+        }
+        placement::report(moved, band.is_some());
+        if let Some(dirty) = band {
+            let _ = RedrawWindow(
+                Some(host),
+                Some(&dirty),
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_NOCHILDREN,
+            );
+        }
         position(
             window.status,
             inset,
@@ -1308,6 +1331,10 @@ unsafe extern "system" fn main_proc(
                 if let Some(windows) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) {
                     apply_chrome_fonts(windows);
                 }
+                // Coverage masks and icon bitmaps are rasterized for one
+                // physical scale; drop them so the new monitor rebuilds its
+                // own instead of accumulating stale sizes.
+                chrome_paint::invalidate();
                 layout(window);
                 viewer::owner_position_changed(window);
             }
@@ -1366,6 +1393,9 @@ unsafe extern "system" fn main_proc(
             }),
             WM_DESTROY => {
                 sidebar::clear_icons();
+                // Child handles can be recycled by the next window, so no
+                // remembered placement may survive this one.
+                placement::forget();
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
@@ -1640,10 +1670,11 @@ unsafe extern "system" fn splitter_proc(
                         top: center - 14 * dpi / 96,
                         bottom: center + 14 * dpi / 96,
                     };
-                    appearance::round(
+                    chrome_paint::rounded(
                         dc,
                         &grip,
-                        4 * dpi / 96,
+                        2.0,
+                        dpi,
                         if active {
                             palette.accent
                         } else {

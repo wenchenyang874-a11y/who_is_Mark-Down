@@ -20,7 +20,7 @@ use windows::Win32::{
 use crate::{
     Geometry,
     app::{self, APP, PREVIEW_SCROLL_STEPS},
-    appearance, editor, sidebar,
+    appearance, chrome_paint, editor, sidebar,
 };
 
 pub const EDITOR: usize = 185;
@@ -295,7 +295,8 @@ fn paint(window: HWND) {
                 let x = bounds.width / 2;
                 let shade = |percent: f32| colors.muted.mix(background, percent.round() as u16);
                 if hover > 0.0 && !colors.high_contrast() {
-                    appearance::round(
+                    // The rail is a pill: its radius is half the short side.
+                    chrome_paint::rounded(
                         dc,
                         &RECT {
                             left: x - bounds.scale(4),
@@ -303,7 +304,8 @@ fn paint(window: HWND) {
                             top: bounds.scale(3),
                             bottom: bounds.height - bounds.scale(3),
                         },
-                        bounds.scale(7),
+                        4.0,
+                        bounds.dpi,
                         shade(100.0 - 10.0 * hover),
                         None,
                     );
@@ -316,7 +318,7 @@ fn paint(window: HWND) {
                     shade(30.0 - 25.0 * hover)
                 };
                 let outline = (GetFocus() == window && drag.is_none()).then_some(colors.accent);
-                appearance::round(
+                chrome_paint::rounded(
                     dc,
                     &RECT {
                         left: x - width / 2,
@@ -324,7 +326,8 @@ fn paint(window: HWND) {
                         top: grip.top,
                         bottom: grip.top + grip.size,
                     },
-                    bounds.scale(7),
+                    width as f32 / 2.0,
+                    bounds.dpi,
                     color,
                     outline,
                 );

@@ -416,6 +416,13 @@ pub fn set_sidebar_mode(mode: SidebarMode) {
     });
     if let Some(host) = host {
         layout(host);
+        // Evidence for the repaint scope: a same-size tab switch must leave
+        // every toolbar button where it was and must not invalidate the band.
+        let report = crate::placement::last();
+        log_event(
+            "sidebar_switch_layout",
+            json!({"mode": mode.key(), "moved": report.moved, "band": report.band}),
+        );
         if mode == SidebarMode::Outline {
             publish_outline();
             submit_preview();

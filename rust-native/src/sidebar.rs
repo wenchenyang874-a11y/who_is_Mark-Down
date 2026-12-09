@@ -1,7 +1,7 @@
 use crate::{
     Geometry,
     app::{self, Intent},
-    appearance,
+    appearance, chrome_paint,
     navigation::Listing,
     settings::SidebarMode,
     wide,
@@ -29,6 +29,9 @@ use windows::{
 
 #[path = "sidebar_icons.rs"]
 mod nav_icons;
+
+/// Corner radius for hovered and selected tree rows, in DIP.
+const ROW_RADIUS: f32 = 4.0;
 
 pub const WORKSPACE_TAB: usize = 150;
 pub const RECENT_TAB: usize = 151;
@@ -159,9 +162,18 @@ pub fn arrange(
     let width = if drawn { width } else { 0 };
     let bar = area.scale(42);
     let toggle_width = area.scale(68);
-    let put = |control, x, y, width, height, display| unsafe {
-        let _ = MoveWindow(control, x, y, width, height, true);
-        let _ = ShowWindow(control, if display { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    let put = |control, x, y, width, height, display| {
+        crate::placement::place(
+            control,
+            RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+            display,
+            false,
+        );
     };
     let padding = area.scale(8);
     put(
@@ -367,7 +379,7 @@ fn paint_row(
             palette.navigation(),
         );
         if selected || strength > 0 {
-            appearance::round(dc, &bounds, area.scale(9), background, outline);
+            chrome_paint::rounded(dc, &bounds, ROW_RADIUS, area.dpi, background, outline);
         }
         let _ = IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
         SetBkMode(dc, TRANSPARENT);
@@ -381,14 +393,18 @@ fn paint_row(
             let mut height = 0;
             if ImageList_GetIconSize(images, Some(&mut width), Some(&mut height)).as_bool() {
                 icon_left -= width + area.scale(2);
-                let _ = ImageList_Draw(
-                    images,
-                    item.iImage,
-                    dc,
-                    icon_left,
-                    (rect.top + rect.bottom - height) / 2,
-                    ILD_TRANSPARENT,
-                );
+                // The list keeps the slot geometry and the native high-contrast
+                // path; the row itself composites the icon so the edges stay
+                // anti-aliased at the current DPI.
+                if let Some(asset) = nav_icons::asset(item.iImage) {
+                    let slot = RECT {
+                        left: icon_left,
+                        top: (rect.top + rect.bottom - height) / 2,
+                        right: icon_left + width,
+                        bottom: (rect.top + rect.bottom - height) / 2 + height,
+                    };
+                    chrome_paint::icon(dc, &slot, asset, nav_icons::tint(item.iImage, palette));
+                }
             }
         }
         if item.cChildren.0 != 0 {

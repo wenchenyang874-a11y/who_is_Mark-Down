@@ -1,0 +1,169 @@
+//! Bounded child-window placement for the native shell.
+//!
+//! Problem: every layout pass called `MoveWindow(…, true)` for every child,
+//! which invalidates that control even when nothing about it changed. Switching
+//! sidebar tabs therefore re-moved every toolbar button and both trees, so the
+//! whole top band was invalidated and repainted on each switch.
+//!
+//! Fix: remember the last rectangle and visibility of each control and skip the
+//! placement when both are unchanged. When a control really moves, hides or
+//! appears, Windows already invalidates the area it left behind, so the caller
+//! only has to repaint the region this module reports back.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    UI::WindowsAndMessaging::*,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+struct Slot {
+    rect: RECT,
+    visible: bool,
+}
+
+thread_local! {
+    static PLACED: RefCell<HashMap<usize, Slot>> = RefCell::new(HashMap::new());
+}
+
+/// Moves and shows or hides `control`, skipping the work when it already sits
+/// at exactly this rectangle with exactly this visibility.
+///
+/// Returns the region the parent has to repaint (the union of the previous and
+/// the new rectangle) or `None` when nothing changed. `redraw` selects between
+/// a chrome placement, which never copies bits because the control repaints
+/// itself, and a pane placement, which keeps the bits so a live split drag does
+/// not flash.
+pub fn place(control: HWND, rect: RECT, visible: bool, redraw: bool) -> Option<RECT> {
+    let key = control.0 as usize;
+    let next = Slot { rect, visible };
+    // `None` means "already exactly here"; both a first placement and a real
+    // move report the region the parent has to repaint.
+    let dirty = PLACED.with_borrow_mut(|map| match map.get(&key) {
+        Some(slot) if *slot == next => None,
+        Some(slot) => {
+            let previous = slot.rect;
+            map.insert(key, next);
+            Some(union(previous, rect))
+        }
+        None => {
+            map.insert(key, next);
+            Some(rect)
+        }
+    });
+    let dirty = dirty?;
+    unsafe {
+        if redraw {
+            let _ = MoveWindow(
+                control,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                true,
+            );
+            let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        } else {
+            let _ = SetWindowPos(
+                control,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE
+                    | SWP_NOZORDER
+                    | SWP_NOCOPYBITS
+                    | if visible {
+                        SWP_SHOWWINDOW
+                    } else {
+                        SWP_HIDEWINDOW
+                    },
+            );
+        }
+    }
+    Some(dirty)
+}
+
+/// Drops every remembered slot. A host window's child handles can be recycled
+/// by a later window, so the cache must not outlive the window that filled it.
+pub fn forget() {
+    PLACED.with_borrow_mut(HashMap::clear);
+}
+
+/// Grows `target` to include `rect`.
+pub fn include(target: &mut Option<RECT>, rect: RECT) {
+    *target = Some(match *target {
+        Some(current) => union(current, rect),
+        None => rect,
+    });
+}
+
+fn union(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// What the last layout pass actually had to move in the toolbar band.
+///
+/// A sidebar tab switch must report `moved == 0` and `band == false`: that is
+/// the observable form of "no extra whole-band invalidation".
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct LayoutReport {
+    pub moved: u32,
+    pub band: bool,
+}
+
+thread_local! {
+    static LAST: std::cell::Cell<LayoutReport> = const { std::cell::Cell::new(LayoutReport { moved: 0, band: false }) };
+}
+
+pub fn report(moved: u32, band: bool) {
+    LAST.with(|last| last.set(LayoutReport { moved, band }));
+}
+
+pub fn last() -> LayoutReport {
+    LAST.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn union_covers_both_rectangles() {
+        let a = RECT {
+            left: 10,
+            top: 4,
+            right: 40,
+            bottom: 30,
+        };
+        let b = RECT {
+            left: 25,
+            top: 20,
+            right: 60,
+            bottom: 50,
+        };
+        let merged = union(a, b);
+        assert_eq!((merged.left, merged.top), (10, 4));
+        assert_eq!((merged.right, merged.bottom), (60, 50));
+    }
+
+    #[test]
+    fn include_starts_from_the_first_rectangle() {
+        let mut dirty = None;
+        let rect = RECT {
+            left: 1,
+            top: 2,
+            right: 3,
+            bottom: 4,
+        };
+        include(&mut dirty, rect);
+        assert_eq!(dirty, Some(rect));
+    }
+}
