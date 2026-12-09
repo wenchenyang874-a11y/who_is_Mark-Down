@@ -423,14 +423,17 @@ fn compose(
                     fill_b as u32 * inner / 255,
                 )
             } else {
-                // Weight of the fill inside this pixel: its coverage times the
-                // part of the pixel the border ring does not claim.
-                let weight = inner * (255 - ring) / 255;
+                // `ring` is already `outer - inner`, so the two coverages are
+                // disjoint and their sum is the outline coverage of this pixel.
+                // Attenuating the fill by the remaining border coverage would
+                // count the ring twice and leave a fully covered pixel
+                // semi-transparent, letting the background bleed through the
+                // 1 px border on every curve.
                 (
-                    weight + ring,
-                    (fill_r as u32 * weight + edge_r as u32 * ring) / 255,
-                    (fill_g as u32 * weight + edge_g as u32 * ring) / 255,
-                    (fill_b as u32 * weight + edge_b as u32 * ring) / 255,
+                    inner + ring,
+                    (fill_r as u32 * inner + edge_r as u32 * ring) / 255,
+                    (fill_g as u32 * inner + edge_g as u32 * ring) / 255,
+                    (fill_b as u32 * inner + edge_b as u32 * ring) / 255,
                 )
             };
             target[0] = blue as u8;
@@ -722,6 +725,49 @@ mod tests {
         assert!(levels.len() >= 4, "partial coverage levels: {levels:?}");
         assert_eq!(mask.inner[20 * 40 + 20], 255, "center must be opaque");
         assert_eq!(mask.inner[0], 0, "outside the radius must stay clear");
+    }
+
+    /// The composed alpha must equal the outline coverage, not something less.
+    /// `ring` is `outer - inner`, so a pixel the outline covers completely has
+    /// to end up fully opaque; an earlier version attenuated the fill by the
+    /// remaining border coverage and left such a pixel at alpha 200.
+    #[test]
+    fn composed_alpha_equals_outline_coverage() {
+        let (width, height) = (72, 34);
+        let mask = build_mask(MaskKey {
+            width,
+            height,
+            radius: 6 * 16,
+            border: 1,
+        })
+        .expect("mask");
+        let mut pixels = vec![0_u8; mask.inner.len() * 4];
+        compose(
+            &mut pixels,
+            width as usize * 4,
+            width as i32,
+            height as i32,
+            &mask,
+            Color([200, 100, 50]),
+            Some(Color([10, 20, 30])),
+        );
+        let mut shared = 0;
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let inner = u16::from(mask.inner[index]);
+            let ring = u16::from(mask.ring[index]);
+            assert_eq!(
+                u16::from(pixel[3]),
+                inner + ring,
+                "pixel {index} alpha must equal its outline coverage"
+            );
+            if inner > 0 && ring > 0 {
+                shared += 1;
+            }
+        }
+        assert!(
+            shared > 0,
+            "the sample must include pixels shared by the fill and the border"
+        );
     }
 
     /// The border ring must not double-count: fill and ring coverage can never

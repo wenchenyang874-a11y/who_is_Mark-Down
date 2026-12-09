@@ -86,6 +86,26 @@ pub fn place(control: HWND, rect: RECT, visible: bool, redraw: bool) -> Option<R
     Some(dirty)
 }
 
+/// Records that `control` already sits at `rect` without moving it.
+///
+/// The split drag commits pane geometry through one deferred batch instead of
+/// [`place`], so the cache has to be told afterwards. Without this a later
+/// layout that computes the same rectangle would skip the move and leave the
+/// pane where the drag left it, overlapping its neighbour.
+pub fn adopt(control: HWND, rect: RECT, visible: bool) {
+    PLACED.with_borrow_mut(|map| {
+        map.insert(control.0 as usize, Slot { rect, visible });
+    });
+}
+
+/// Drops the remembered rectangle so the next layout always moves the control.
+/// Used when a move failed and the final position is unknown.
+pub fn forget_control(control: HWND) {
+    PLACED.with_borrow_mut(|map| {
+        map.remove(&(control.0 as usize));
+    });
+}
+
 /// Drops every remembered slot. A host window's child handles can be recycled
 /// by a later window, so the cache must not outlive the window that filled it.
 pub fn forget() {

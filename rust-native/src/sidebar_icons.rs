@@ -103,23 +103,59 @@ fn mask_bits(pixels: &[u8], size: i32) -> Vec<u8> {
     bits
 }
 
+/// `BITMAPINFO` with the two palette entries a 1 bpp DIB requires.
+///
+/// `BITMAPINFO` only carries one `RGBQUAD`. With `biClrUsed = 0` GDI expects
+/// two entries for a monochrome bitmap and reads the second one past the end of
+/// the structure, so the mask colours would depend on whatever happened to sit
+/// next in memory. Passing an explicit black/white palette keeps the read in
+/// bounds and makes the result deterministic.
+#[repr(C)]
+struct MonoInfo {
+    header: BITMAPINFOHEADER,
+    colors: [RGBQUAD; 2],
+}
+
 unsafe fn dib(screen: HDC, size: i32, depth: u16, pixels: &[u8]) -> Option<HBITMAP> {
     unsafe {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size,
-                biHeight: -size,
-                biPlanes: 1,
-                biBitCount: depth,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: depth,
+            biCompression: BI_RGB.0,
             ..Default::default()
+        };
+        let mono = MonoInfo {
+            header,
+            colors: [
+                RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                },
+                RGBQUAD {
+                    rgbBlue: 255,
+                    rgbGreen: 255,
+                    rgbRed: 255,
+                    rgbReserved: 0,
+                },
+            ],
+        };
+        let plain = BITMAPINFO {
+            bmiHeader: header,
+            ..Default::default()
+        };
+        let info = if depth == 1 {
+            &mono as *const MonoInfo as *const BITMAPINFO
+        } else {
+            &plain
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let bitmap =
-            CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            CreateDIBSection(Some(screen), info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
         if bitmap.is_invalid() || bits.is_null() {
             return None;
         }

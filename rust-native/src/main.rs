@@ -1170,6 +1170,21 @@ fn layout_window(host: HWND, split_only: bool) {
 
 type PanePosition = (HWND, i32, i32, i32, i32, bool);
 
+fn pane_rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    }
+}
+
+/// Commits split-drag geometry through one deferred batch.
+///
+/// The batch bypasses `placement::place`, so the cache must be synchronised
+/// here: a later layout that computes the same rectangle would otherwise skip
+/// the move and leave the pane where the drag left it. On failure the affected
+/// entries are dropped so the next layout always moves those controls.
 fn move_split_panes(panes: &[PanePosition]) {
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS;
     let batch = || unsafe {
@@ -1179,13 +1194,25 @@ fn move_split_panes(panes: &[PanePosition]) {
         }
         EndDeferWindowPos(batch)
     };
-    if let Err(error) = batch() {
+    let result = batch();
+    if result.is_ok() {
+        for &(control, x, y, width, height, visible) in panes {
+            placement::adopt(control, pane_rect(x, y, width, height), visible);
+        }
+        return;
+    }
+    if let Err(error) = result {
         app::log_event(
             "split_pane_batch_failed",
             json!({"hresult": error.code().0}),
         );
-        for &(control, x, y, width, height, _) in panes {
-            let _ = unsafe { SetWindowPos(control, None, x, y, width, height, flags) };
+    }
+    for &(control, x, y, width, height, visible) in panes {
+        let moved = unsafe { SetWindowPos(control, None, x, y, width, height, flags) };
+        if moved.is_ok() {
+            placement::adopt(control, pane_rect(x, y, width, height), visible);
+        } else {
+            placement::forget_control(control);
         }
     }
 }

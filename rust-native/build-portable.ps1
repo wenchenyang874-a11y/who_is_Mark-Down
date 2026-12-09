@@ -100,6 +100,11 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $fontSource 'lxgw-marker-gothic/AUTHORS.txt') -Destination (Join-Path $fontTarget 'lxgw-marker-gothic')
     Copy-Item -LiteralPath (Join-Path $fontSource 'README.md') -Destination $fontTarget
+    # The Fluent SVG assets are compiled into the executable, so their MIT
+    # notice has to travel with the package even though no .svg ships here.
+    $iconLicense = Resolve-VerifiedFile (Join-Path $PSScriptRoot 'assets/icons/LICENSE') '69BC45DC42B9ACB96A69823ADBC6AE538374E3C0BDE169B855B32C48EAAEF52F'
+    Copy-Item -LiteralPath $iconLicense -Destination (Join-Path $destination 'Fluent-Icons-LICENSE')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'assets/icons/README.md') -Destination (Join-Path $destination 'Fluent-Icons-README.md')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../assets/app.ico') -Destination $destination
     Copy-Item -LiteralPath '.\target\release\wimd-native-probe.exe' -Destination $destination
     Write-Output $destination
