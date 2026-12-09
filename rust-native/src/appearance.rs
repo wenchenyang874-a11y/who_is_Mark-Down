@@ -694,6 +694,15 @@ pub const BUTTON_RADIUS: f32 = 6.0;
 /// Corner radius for the appearance page's self-drawn cards, in DIP.
 pub const CARD_RADIUS: f32 = 8.0;
 
+thread_local! {
+    /// Buttons whose pointer is currently inside. Owner-drawn appearance only
+    /// depends on "hovered or not", so a move inside the button needs no
+    /// repaint at all; invalidating on every `WM_MOUSEMOVE` repainted the whole
+    /// control dozens of times per second and made cards flicker.
+    static HOVERING: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
 pub fn watch_button(window: HWND) {
     unsafe {
         let _ = SetWindowSubclass(window, Some(button_mouse), 1, 0);
@@ -710,6 +719,11 @@ unsafe extern "system" fn button_mouse(
 ) -> LRESULT {
     unsafe {
         match message {
+            // An owner-draw button paints its whole client area in
+            // WM_DRAWITEM. The automatic erase only ever showed as a flash of
+            // the parent's brush between erase and draw, most visibly on a
+            // click, so claim the message and draw nothing.
+            WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -718,15 +732,22 @@ unsafe extern "system" fn button_mouse(
                     ..Default::default()
                 };
                 let _ = TrackMouseEvent(&mut track);
-                let _ = InvalidateRect(Some(window), None, false);
+                let entered = HOVERING.with_borrow_mut(|set| set.insert(window.0 as usize));
+                if entered {
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
             }
             WM_MOUSELEAVE => {
-                let _ = InvalidateRect(Some(window), None, false);
+                let left = HOVERING.with_borrow_mut(|set| set.remove(&(window.0 as usize)));
+                if left {
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
             }
             BM_GETCHECK if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
                 return LRESULT(isize::from(GetWindowLongPtrW(window, GWLP_USERDATA) == 2));
             }
             WM_NCDESTROY => {
+                HOVERING.with_borrow_mut(|set| set.remove(&(window.0 as usize)));
                 let _ = RemoveWindowSubclass(window, Some(button_mouse), 1);
             }
             _ => (),
@@ -941,63 +962,66 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
             | crate::WORKSPACE
             | crate::sidebar::SIDEBAR_TOGGLE
     ) && style >= 3;
-    fill(item.hDC, &bounds, base);
-    chrome_paint::rounded(item.hDC, &bounds, BUTTON_RADIUS, dpi, fill_color, outline);
-    unsafe {
-        let saved = SaveDC(item.hDC);
-        SetTextColor(item.hDC, color.rgb());
-        SetBkMode(item.hDC, TRANSPARENT);
-        if font.0 != 0 {
-            SelectObject(item.hDC, HGDIOBJ(font.0 as *mut _));
-        }
-        let mut text_bounds = bounds;
-        text_bounds.left += 5 * dpi / 96;
-        text_bounds.right -= 5 * dpi / 96;
-        let mut align = DT_CENTER;
-        if icon {
-            let slot = 16 * dpi / 96;
-            let origin = POINT {
-                x: if icon_only {
-                    (bounds.left + bounds.right) / 2 - slot / 2
-                } else {
-                    bounds.left
-                        + if id == crate::sidebar::SIDEBAR_TOGGLE {
-                            6
-                        } else {
-                            12
-                        } * dpi
-                            / 96
-                },
-                y: (bounds.top + bounds.bottom) / 2 - slot / 2,
-            };
-            let slot = RECT {
-                left: origin.x,
-                top: origin.y,
-                right: origin.x + slot,
-                bottom: origin.y + slot,
-            };
-            if let Some(icon) = toolbar_icon(id) {
-                chrome_paint::icon(item.hDC, &slot, icon, color);
+    // One buffered copy: filling, blending the shape and drawing the label on
+    // the window DC in three steps is what made a pressed button flash.
+    chrome_paint::buffered(item.hDC, &bounds, base, |dc| {
+        chrome_paint::rounded(dc, &bounds, BUTTON_RADIUS, dpi, fill_color, outline);
+        unsafe {
+            let saved = SaveDC(dc);
+            SetTextColor(dc, color.rgb());
+            SetBkMode(dc, TRANSPARENT);
+            if font.0 != 0 {
+                SelectObject(dc, HGDIOBJ(font.0 as *mut _));
             }
-            text_bounds.left = bounds.left
-                + if id == crate::sidebar::SIDEBAR_TOGGLE {
-                    24
-                } else {
-                    34
-                } * dpi
-                    / 96;
-            align = DT_LEFT;
+            let mut text_bounds = bounds;
+            text_bounds.left += 5 * dpi / 96;
+            text_bounds.right -= 5 * dpi / 96;
+            let mut align = DT_CENTER;
+            if icon {
+                let slot = 16 * dpi / 96;
+                let origin = POINT {
+                    x: if icon_only {
+                        (bounds.left + bounds.right) / 2 - slot / 2
+                    } else {
+                        bounds.left
+                            + if id == crate::sidebar::SIDEBAR_TOGGLE {
+                                6
+                            } else {
+                                12
+                            } * dpi
+                                / 96
+                    },
+                    y: (bounds.top + bounds.bottom) / 2 - slot / 2,
+                };
+                let slot = RECT {
+                    left: origin.x,
+                    top: origin.y,
+                    right: origin.x + slot,
+                    bottom: origin.y + slot,
+                };
+                if let Some(icon) = toolbar_icon(id) {
+                    chrome_paint::icon(dc, &slot, icon, color);
+                }
+                text_bounds.left = bounds.left
+                    + if id == crate::sidebar::SIDEBAR_TOGGLE {
+                        24
+                    } else {
+                        34
+                    } * dpi
+                        / 96;
+                align = DT_LEFT;
+            }
+            if !icon_only {
+                DrawTextW(
+                    dc,
+                    &mut label[..count],
+                    &mut text_bounds,
+                    align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            let _ = RestoreDC(dc, saved);
         }
-        if !icon_only {
-            DrawTextW(
-                item.hDC,
-                &mut label[..count],
-                &mut text_bounds,
-                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-        }
-        let _ = RestoreDC(item.hDC, saved);
-    }
+    });
     LRESULT(1)
 }
 
@@ -1023,98 +1047,98 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
         right: rc.left + px(52),
         bottom: rc.bottom - px(11),
     };
-    fill(item.hDC, &rc, palette.chrome);
-    chrome_paint::rounded(
-        item.hDC,
-        &rc,
-        CARD_RADIUS,
-        dpi,
+    // Buffered like the buttons: a card that erases and redraws on every mouse
+    // move across it is the flicker the user reported.
+    chrome_paint::buffered(item.hDC, &rc, palette.chrome, |dc| {
+        chrome_paint::rounded(
+            dc,
+            &rc,
+            CARD_RADIUS,
+            dpi,
+            if selected {
+                palette.code
+            } else {
+                palette.editor
+            },
+            Some(if emphasized {
+                palette.accent
+            } else {
+                palette.border
+            }),
+        );
         if selected {
-            palette.code
-        } else {
-            palette.editor
-        },
-        Some(if emphasized {
-            palette.accent
-        } else {
-            palette.border
-        }),
-    );
-    if selected {
-        let dot = RECT {
-            left: rc.right - px(18),
-            right: rc.right - px(10),
-            top: rc.top + px(10),
-            bottom: rc.top + px(18),
-        };
-        chrome_paint::rounded(item.hDC, &dot, 4.0, dpi, palette.accent, None);
-    }
-    fill(item.hDC, &chip, swatch.preview);
-    frame(item.hDC, &chip, swatch.border);
-    fill(
-        item.hDC,
-        &RECT {
-            top: chip.top + px(1),
-            bottom: chip.top + px(7),
-            left: chip.left + px(1),
-            right: chip.right - px(1),
-        },
-        swatch.accent,
-    );
-    fill(
-        item.hDC,
-        &RECT {
-            left: chip.left + px(7),
-            top: chip.top + px(13),
-            right: chip.right - px(7),
-            bottom: chip.top + px(15),
-        },
-        swatch.ink,
-    );
-    fill(
-        item.hDC,
-        &RECT {
-            left: chip.left + px(7),
-            top: chip.top + px(20),
-            right: chip.right - px(13),
-            bottom: chip.top + px(22),
-        },
-        swatch.muted,
-    );
-    unsafe {
-        let saved = SaveDC(item.hDC);
-        let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
-        if font.0 != 0 {
-            SelectObject(item.hDC, HGDIOBJ(font.0 as *mut _));
-        }
-        SetTextColor(
-            item.hDC,
-            if disabled { palette.muted } else { palette.ink }.rgb(),
-        );
-        SetBkMode(item.hDC, TRANSPARENT);
-        let mut title = theme.label().encode_utf16().collect::<Vec<_>>();
-        let mut bounds = RECT {
-            left: rc.left + px(62),
-            right: rc.right - px(10),
-            ..rc
-        };
-        DrawTextW(
-            item.hDC,
-            &mut title,
-            &mut bounds,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        if focused {
-            let outline = RECT {
-                left: rc.left + px(5),
-                top: rc.top + px(4),
-                right: rc.right - px(4),
-                bottom: rc.bottom - px(4),
+            let dot = RECT {
+                left: rc.right - px(18),
+                right: rc.right - px(10),
+                top: rc.top + px(10),
+                bottom: rc.top + px(18),
             };
-            let _ = DrawFocusRect(item.hDC, &outline);
+            chrome_paint::rounded(dc, &dot, 4.0, dpi, palette.accent, None);
         }
-        let _ = RestoreDC(item.hDC, saved);
-    }
+        fill(dc, &chip, swatch.preview);
+        frame(dc, &chip, swatch.border);
+        fill(
+            dc,
+            &RECT {
+                top: chip.top + px(1),
+                bottom: chip.top + px(7),
+                left: chip.left + px(1),
+                right: chip.right - px(1),
+            },
+            swatch.accent,
+        );
+        fill(
+            dc,
+            &RECT {
+                left: chip.left + px(7),
+                top: chip.top + px(13),
+                right: chip.right - px(7),
+                bottom: chip.top + px(15),
+            },
+            swatch.ink,
+        );
+        fill(
+            dc,
+            &RECT {
+                left: chip.left + px(7),
+                top: chip.top + px(20),
+                right: chip.right - px(13),
+                bottom: chip.top + px(22),
+            },
+            swatch.muted,
+        );
+        unsafe {
+            let saved = SaveDC(dc);
+            let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
+            if font.0 != 0 {
+                SelectObject(dc, HGDIOBJ(font.0 as *mut _));
+            }
+            SetTextColor(dc, if disabled { palette.muted } else { palette.ink }.rgb());
+            SetBkMode(dc, TRANSPARENT);
+            let mut title = theme.label().encode_utf16().collect::<Vec<_>>();
+            let mut bounds = RECT {
+                left: rc.left + px(62),
+                right: rc.right - px(10),
+                ..rc
+            };
+            DrawTextW(
+                dc,
+                &mut title,
+                &mut bounds,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            if focused {
+                let outline = RECT {
+                    left: rc.left + px(5),
+                    top: rc.top + px(4),
+                    right: rc.right - px(4),
+                    bottom: rc.bottom - px(4),
+                };
+                let _ = DrawFocusRect(dc, &outline);
+            }
+            let _ = RestoreDC(dc, saved);
+        }
+    });
     LRESULT(1)
 }
 

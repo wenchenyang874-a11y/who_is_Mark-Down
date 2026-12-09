@@ -30,8 +30,8 @@ use windows::Win32::{
     Foundation::RECT,
     Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-        CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC,
-        HGDIOBJ, ReleaseDC, SelectObject,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+        GetDC, HDC, HGDIOBJ, ReleaseDC, RestoreDC, SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
     },
 };
 
@@ -87,8 +87,71 @@ struct MaskCache {
 thread_local! {
     static MASKS: RefCell<MaskCache> = RefCell::new(MaskCache::default());
     static SCRATCH: RefCell<Option<Scratch>> = const { RefCell::new(None) };
+    /// Destination surface for [`buffered`]. Kept separate from `SCRATCH`
+    /// because that one supplies the source image for `AlphaBlend`.
+    static BUFFER: RefCell<Option<Scratch>> = const { RefCell::new(None) };
     static ICONS: RefCell<HashMap<(u8, u16), Vec<u8>>> = RefCell::new(HashMap::new());
     static FAULTS: RefCell<HashMap<&'static str, Instant>> = RefCell::new(HashMap::new());
+}
+
+/// Draws an opaque control into an offscreen surface and copies it once.
+///
+/// Owner-draw buttons and cards previously filled the background and then
+/// blended the shape and the text straight onto the window DC. Every state
+/// change therefore presented an erased control for a moment, which is exactly
+/// the flicker the design forbids: "不透明控件在自己的缓冲区内先填真实背景，再画
+/// 装饰和文字，最后按有效裁剪区一次拷贝".
+///
+/// `body` draws in the same coordinates as `rect`, so callers keep their
+/// existing geometry. `base` fills the whole rectangle first, which also
+/// guarantees no stale pixels from a previous, larger paint leak through. If the
+/// buffer cannot be created the body runs against the target DC instead: the
+/// control still paints, only without the atomic copy.
+pub fn buffered(dc: HDC, rect: &RECT, base: Color, body: impl FnOnce(HDC)) {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    // Take the surface out of its slot so `body` runs outside the borrow.
+    let Some(mut scratch) = BUFFER.with_borrow_mut(Option::take) else {
+        // Already in use by an outer call: paint straight to the target.
+        appearance::fill(dc, rect, base);
+        body(dc);
+        return;
+    };
+    let saved = if scratch.ensure(width, height) {
+        unsafe { SaveDC(scratch.dc) }
+    } else {
+        0
+    };
+    if saved == 0 {
+        BUFFER.with_borrow_mut(|slot| *slot = Some(scratch));
+        appearance::fill(dc, rect, base);
+        body(dc);
+        fault("buffered");
+        return;
+    }
+    unsafe {
+        let _ = SetViewportOrgEx(scratch.dc, -rect.left, -rect.top, None);
+        appearance::fill(scratch.dc, rect, base);
+        body(scratch.dc);
+        // Still inside the shifted viewport, so the source coordinates are the
+        // caller's own rectangle.
+        let _ = BitBlt(
+            dc,
+            rect.left,
+            rect.top,
+            width,
+            height,
+            Some(scratch.dc),
+            rect.left,
+            rect.top,
+            SRCCOPY,
+        );
+        let _ = RestoreDC(scratch.dc, saved);
+    }
+    BUFFER.with_borrow_mut(|slot| *slot = Some(scratch));
 }
 
 /// A reusable 32-bit top-down DIB plus memory DC. Small decorations are

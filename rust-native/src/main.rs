@@ -1091,7 +1091,7 @@ fn layout_window(host: HWND, split_only: bool) {
             footer,
             true,
         );
-        if dock != 0 || overlay_drawn {
+        if (dock != 0 || overlay_drawn) && sidebar::restack() {
             sidebar::raise_panel(window.sidebar);
         }
         scrollbar::sync_sidebar(
@@ -1101,7 +1101,7 @@ fn layout_window(host: HWND, split_only: bool) {
                 SidebarMode::Recent => window.sidebar.recent,
                 SidebarMode::Outline => window.sidebar.outline,
             }),
-            true,
+            sidebar::restack(),
         );
         position(
             window.sidebar_splitter,
@@ -1111,7 +1111,7 @@ fn layout_window(host: HWND, split_only: bool) {
             (area.height - toolbar - footer - 1).max(0),
             dock != 0 || overlay_drawn,
         );
-        if dock != 0 || overlay_drawn {
+        if (dock != 0 || overlay_drawn) && sidebar::restack() {
             let _ = SetWindowPos(
                 window.sidebar_splitter,
                 Some(HWND_TOP),

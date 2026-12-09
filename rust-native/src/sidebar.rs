@@ -56,6 +56,21 @@ pub fn width(area: &Geometry, value: i32) -> i32 {
 thread_local! {
     static STATE: RefCell<Option<Sidebar>> = const { RefCell::new(None) };
     static HOT_ROW: Cell<Option<(HWND, HTREEITEM, Instant)>> = const { Cell::new(None) };
+    /// What the sidebar last showed. Raising a window in the z-order
+    /// invalidates it, so the stack is only rebuilt when this key changes;
+    /// doing it on every layout made the whole sidebar repaint whenever the
+    /// find bar opened or closed.
+    static STACK: Cell<StackKey> = const { Cell::new(StackKey { drawn: false, mode: 0 }) };
+    static RESTACK: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Identity of the sidebar's stacking: whether it is on screen and which tree
+/// is showing. Any change means the panel and the visible tree have to be
+/// brought back above the editor panes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StackKey {
+    drawn: bool,
+    mode: u8,
 }
 const HOVER_TIMER: usize = 0x5749;
 const HOVER_DURATION: Duration = Duration::from_millis(100);
@@ -124,6 +139,9 @@ pub fn initialize(controls: Controls) {
             let _ = SetWindowSubclass(tree, Some(row_hover), 1, 0);
         }
     }
+    unsafe {
+        let _ = SetWindowSubclass(controls.panel, Some(panel_erase), 1, 0);
+    }
     let mut sidebar = Sidebar {
         controls,
         workspace_epoch: 0,
@@ -160,6 +178,20 @@ pub fn arrange(
 ) -> i32 {
     let narrow = area.width < area.scale(900);
     let width = if drawn { width } else { 0 };
+    let key = StackKey {
+        drawn,
+        mode: match mode {
+            SidebarMode::Workspace => 0,
+            SidebarMode::Recent => 1,
+            SidebarMode::Outline => 2,
+        },
+    };
+    let restack = STACK.with(|last| {
+        let changed = last.get() != key;
+        last.set(key);
+        changed
+    });
+    RESTACK.with(|flag| flag.set(restack));
     let bar = area.scale(42);
     let toggle_width = area.scale(68);
     let put = |control, x, y, width, height, display| {
@@ -234,15 +266,18 @@ pub fn arrange(
             drawn && selected,
         );
     }
+    // `SetWindowTextW` repaints the button, so only write a different label.
+    let label = if drawn {
+        w!("隐藏侧栏")
+    } else {
+        w!("侧栏")
+    };
     unsafe {
-        let _ = SetWindowTextW(
-            controls.toggle,
-            if drawn {
-                w!("隐藏侧栏")
-            } else {
-                w!("侧栏")
-            },
-        );
+        let mut current = [0_u16; 32];
+        let length = GetWindowTextW(controls.toggle, &mut current).max(0) as usize;
+        if current[..length] != label.as_wide()[..label.len()] {
+            let _ = SetWindowTextW(controls.toggle, label);
+        }
     }
     put(
         controls.toggle,
@@ -265,6 +300,37 @@ pub fn arrange(
     } else {
         0
     }
+}
+
+/// The panel is an owner-draw static, so `WM_CTLCOLORSTATIC` hands it the
+/// chrome brush and it erases to chrome before `paint_panel` fills the same
+/// rectangle with the navigation colour. That one wrong-coloured frame is the
+/// whole sidebar flashing, so the erase is suppressed: the draw covers every
+/// pixel anyway.
+unsafe extern "system" fn panel_erase(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(window, Some(panel_erase), 1);
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+/// Reports whether the last [`arrange`] changed which sidebar windows are on
+/// screen. Only then does the caller have to rebuild the z-order; raising the
+/// same windows again would invalidate them for nothing.
+pub fn restack() -> bool {
+    RESTACK.with(Cell::get)
 }
 
 pub fn raise_panel(controls: Controls) {
@@ -583,12 +649,15 @@ unsafe extern "system" fn row_hover(
 
 pub fn paint_panel(item: &DRAWITEMSTRUCT) {
     let palette = appearance::current();
-    appearance::fill(item.hDC, &item.rcItem, palette.navigation());
-    let divider = RECT {
-        left: item.rcItem.right - 1,
-        ..item.rcItem
-    };
-    appearance::fill(item.hDC, &divider, palette.border);
+    // Buffered for the same reason as the buttons: the sidebar is a large flat
+    // surface, so an erase followed by the divider line is visible as a flash.
+    chrome_paint::buffered(item.hDC, &item.rcItem, palette.navigation(), |dc| {
+        let divider = RECT {
+            left: item.rcItem.right - 1,
+            ..item.rcItem
+        };
+        appearance::fill(dc, &divider, palette.border);
+    });
 }
 
 pub fn update_icons(dpi: i32, palette: appearance::Palette) {

@@ -280,13 +280,23 @@ fn paint(window: HWND) {
                 Some(Source::Sidebar(_)) => colors.navigation(),
                 _ => colors.editor,
             };
-            appearance::fill(dc, &paint.rcPaint, background);
             let drag = DRAG.with(Cell::get).filter(|drag| drag.window == window);
             let grip = drag.map(|drag| drag.thumb).or_else(|| {
                 let state = range(source?);
                 (state.max > 0).then(|| thumb(&state, &bounds))
             });
-            if let Some(grip) = grip {
+            // The hover fade repaints at ~60 Hz; composing the rail and the
+            // thumb straight onto the window DC showed the erase between them.
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: bounds.width,
+                bottom: bounds.height,
+            };
+            chrome_paint::buffered(dc, &area, background, |dc| {
+                let Some(grip) = grip else {
+                    return;
+                };
                 let hover = HOVER.with_borrow(|states| {
                     states
                         .get(&(window.0 as usize))
@@ -331,7 +341,7 @@ fn paint(window: HWND) {
                     color,
                     outline,
                 );
-            }
+            });
         }
         let _ = EndPaint(window, &paint);
     }

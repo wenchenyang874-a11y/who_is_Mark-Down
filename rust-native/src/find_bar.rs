@@ -301,6 +301,12 @@ pub fn open(mode: Mode) {
         app.find.mode.replace(mode).is_some()
     });
     layout(window.host);
+    // Evidence for the sidebar repaint scope: opening the bar must not rebuild
+    // the sidebar z-order, which would invalidate every sidebar window.
+    app::log_event(
+        "find_layout",
+        serde_json::json!({"open": true, "restack": crate::sidebar::restack()}),
+    );
     if !already_open && editor::single_selection(window.editor) {
         let range = editor::selection(window.editor).range();
         if !range.is_empty()
@@ -329,6 +335,10 @@ pub fn close() {
     });
     if let Some(window) = window {
         layout(window.host);
+        app::log_event(
+            "find_layout",
+            serde_json::json!({"open": false, "restack": crate::sidebar::restack()}),
+        );
         app::focus_current();
     }
 }
