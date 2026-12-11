@@ -1019,7 +1019,7 @@ pub fn receive_work() {
                 match result {
                     Ok(active) => {
                         log_event("appearance_loaded", json!({"fallback": active.fallback}));
-                        apply_appearance(active.value, active.background, None, "startup");
+                        apply_appearance(active.value, active.background, None, "startup", || {});
                     }
                     Err(error) => report("无法读取外观设置", 0, &error),
                 }
@@ -1044,8 +1044,15 @@ pub fn receive_work() {
                                     active.background,
                                     Some(operation),
                                     "settings",
+                                    || {
+                                        if !close {
+                                            appearance_window::completed(Ok(active.value.clone()), false);
+                                        }
+                                    },
                                 );
-                                appearance_window::completed(Ok(active.value), close);
+                                if close {
+                                    appearance_window::completed(Ok(active.value), true);
+                                }
                             }
                         }
                         Err(error) => {
@@ -1393,7 +1400,7 @@ pub fn system_appearance_changed() {
             .filter(|app| !app.closing)
             .map(|app| app.appearance.clone())
     }) {
-        apply_appearance(value, background::Update::Keep, None, "system");
+        apply_appearance(value, background::Update::Keep, None, "system", || {});
     }
 }
 
@@ -1402,10 +1409,18 @@ fn apply_appearance(
     background: background::Update,
     operation: Option<u64>,
     cause: &'static str,
+    finish_controls: impl FnOnce(),
 ) {
     let started = std::time::Instant::now();
     let palette = appearance::resolve(value.theme);
     let recolor = palette != appearance::current();
+    let windows = [App::host(), appearance_window::window(), viewer::window()];
+    // Retain the old frame before changing anything that a child can paint.
+    let frame = if recolor && cause != "startup" {
+        crate::theme_frame::ThemeFrame::begin(windows, operation)
+    } else {
+        None
+    };
     let work = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut().filter(|app| !app.closing)?;
         let editor_changed = app.appearance.editor != value.editor;
@@ -1455,6 +1470,16 @@ fn apply_appearance(
     }
     if recolor || preview_changed {
         invalidate_preview();
+    }
+    // Finish the Apply button and settings status while the previous frame is held.
+    finish_controls();
+    if recolor {
+        let update_captions = || windows.into_iter().flatten().for_each(appearance::window_frame);
+        if let Some(frame) = frame {
+            frame.present(operation, update_captions);
+        } else {
+            update_captions();
+        }
     }
 }
 

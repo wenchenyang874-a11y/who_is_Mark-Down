@@ -113,11 +113,12 @@ pub fn buffered(dc: HDC, rect: &RECT, base: Color, body: impl FnOnce(HDC)) {
     if width <= 0 || height <= 0 {
         return;
     }
-    // Take the surface out of its slot so `body` runs outside the borrow.
-    let Some(mut scratch) = BUFFER.with_borrow_mut(Option::take) else {
-        // Already in use by an outer call: paint straight to the target.
+    // Allocate on the first paint (or a reentrant paint). A vacant slot used
+    // to skip buffering forever, exposing the bare fill before the content.
+    let Some(mut scratch) = BUFFER.with_borrow_mut(Option::take).or_else(Scratch::new) else {
         appearance::fill(dc, rect, base);
         body(dc);
+        fault("buffered");
         return;
     };
     let saved = if scratch.ensure(width, height) {
@@ -704,6 +705,31 @@ pub fn invalidate() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::GetPixel;
+
+    #[test]
+    fn first_buffered_paint_preserves_destination_until_the_copy() {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        let mut target = Scratch::new().expect("target DC");
+        assert!(target.ensure(rect.right, rect.bottom));
+        let previous = Color::hex(0x204868);
+        let background = Color::hex(0x172033);
+        let foreground = Color::hex(0x96cad1);
+        appearance::fill(target.dc, &rect, previous);
+
+        buffered(target.dc, &rect, background, |dc| {
+            assert_eq!(unsafe { GetPixel(target.dc, 8, 8) }, previous.rgb());
+            assert_eq!(unsafe { GetPixel(dc, 8, 8) }, background.rgb());
+            appearance::fill(dc, &rect, foreground);
+        });
+
+        assert_eq!(unsafe { GetPixel(target.dc, 8, 8) }, foreground.rgb());
+    }
 
     /// A 6 DIP corner at 150% must produce a smooth diagonal: at least four
     /// distinct coverage levels along the corner, and a fully opaque center.

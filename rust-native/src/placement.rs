@@ -102,6 +102,89 @@ pub fn adopt(control: HWND, rect: RECT, visible: bool) {
     });
 }
 
+/// Commits changed child placements and reports the exposed or covered area.
+pub fn batch(placements: &[(HWND, RECT, bool)]) -> Option<RECT> {
+    let mut dirty = None;
+    let changed = PLACED.with_borrow(|map| {
+        placements
+            .iter()
+            .copied()
+            .filter_map(|(control, rect, visible)| {
+                let old = map.get(&(control.0 as usize));
+                if old.is_some_and(|old| old.visible == visible && (!visible || old.rect == rect)) {
+                    return None;
+                }
+                if let Some(old) = old.filter(|old| old.visible) {
+                    include(&mut dirty, old.rect);
+                }
+                if visible {
+                    include(&mut dirty, rect);
+                }
+                Some((control, rect, visible))
+            })
+            .collect::<Vec<_>>()
+    });
+    if changed.is_empty() {
+        return None;
+    }
+    // MoveWindow with repaint set can paint the outgoing page while only
+    // some of the new children have been moved or shown.
+    let flags = |visible| {
+        SWP_NOACTIVATE
+            | SWP_NOZORDER
+            | SWP_NOCOPYBITS
+            | if visible {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE
+            }
+    };
+    let commit = || unsafe {
+        let mut batch = BeginDeferWindowPos(changed.len() as i32)?;
+        for &(control, rect, visible) in &changed {
+            batch = DeferWindowPos(
+                batch,
+                control,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                flags(visible),
+            )?;
+        }
+        EndDeferWindowPos(batch)
+    };
+    let result = commit();
+    if let Err(error) = &result {
+        crate::app::log_event(
+            "child_placement_batch_failed",
+            serde_json::json!({"hresult": error.code().0}),
+        );
+    }
+    for (control, rect, visible) in changed {
+        if result.is_ok()
+            || unsafe {
+                SetWindowPos(
+                    control,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    flags(visible),
+                )
+                .is_ok()
+            }
+        {
+            adopt(control, rect, visible);
+        } else {
+            forget_control(control);
+        }
+    }
+    dirty
+}
+
 /// Drops the remembered rectangle so the next layout always moves the control.
 /// Used when a move failed and the final position is unknown.
 pub fn forget_control(control: HWND) {

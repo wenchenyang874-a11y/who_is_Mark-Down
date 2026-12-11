@@ -455,10 +455,12 @@ pub fn saving() -> bool {
     SAVE.get().is_some()
 }
 
+pub(crate) fn window() -> Option<HWND> {
+    VIEWER.with_borrow(|state| state.as_ref().map(|viewer| viewer.window))
+}
+
 pub fn recolor() {
-    let window = VIEWER.with_borrow(|state| state.as_ref().map(|viewer| viewer.window));
-    if let Some(window) = window {
-        appearance::window_frame(window);
+    if let Some(window) = window() {
         unsafe {
             let _ = RedrawWindow(
                 Some(window),
@@ -1082,6 +1084,7 @@ unsafe extern "system" fn window_proc(
                 FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
                 return LRESULT(1);
             }
+            WM_CTLCOLORBTN => return appearance::button_background(),
             WM_CTLCOLORSTATIC => return appearance::control_color(HDC(wparam.0 as *mut _), false),
             WM_SIZE => {
                 update_placement(window, wparam.0 as u32);

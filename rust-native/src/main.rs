@@ -30,6 +30,7 @@ mod scrollbar;
 mod search;
 mod settings;
 mod sidebar;
+mod theme_frame;
 mod viewer;
 mod worker;
 
@@ -422,6 +423,7 @@ unsafe fn run(
         apply_chrome_fonts(window);
         APP.with_borrow_mut(|slot| *slot = Some(App::new(window, diagnostics, root)));
         appearance::activate(appearance::resolve(appearance::Theme::System));
+        appearance::window_frame(window.host);
         apply_window_palette(window);
         layout(host);
         let _ = ShowWindow(host, SW_SHOWNORMAL);
@@ -1318,6 +1320,7 @@ unsafe extern "system" fn main_proc(
                 }
                 return LRESULT(1);
             }
+            WM_CTLCOLORBTN => return appearance::button_background(),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 return appearance::control_color(
                     HDC(wparam.0 as *mut _),
@@ -1434,7 +1437,6 @@ unsafe extern "system" fn main_proc(
 fn apply_window_palette(window: Window) {
     use windows::Win32::UI::Controls::{TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR};
     let palette = appearance::current();
-    appearance::window_frame(window.host);
     editor::set_palette(window.editor, palette);
     let navigation = palette.navigation();
     sidebar::update_icons(

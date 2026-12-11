@@ -29,7 +29,7 @@ use windows::{
 use crate::{
     app,
     appearance::{self, Appearance, Font, Theme},
-    appearance_fields, background, chrome, dialog, fonts, wide,
+    appearance_fields, background, chrome, dialog, fonts, placement, wide,
 };
 
 const CLASS: PCWSTR = w!("WimdAppearance");
@@ -70,6 +70,10 @@ const FIELDS: [usize; 11] = [
     BG_CLEAR,
     BG_OPACITY,
 ];
+
+pub(crate) fn is_page_tab(id: usize) -> bool {
+    (FIRST_PAGE..FIRST_PAGE + PAGES.len()).contains(&id)
+}
 
 #[derive(Clone)]
 struct FontChoice {
@@ -160,7 +164,9 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
             (CW_USEDEFAULT, CW_USEDEFAULT)
         };
         let window = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            // The settings pages are native GDI children. Present their
+            // redraws together when a placement batch exchanges the pages.
+            WS_EX_CONTROLPARENT | WS_EX_COMPOSITED,
             CLASS,
             w!("WIMD 外观设置"),
             WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN | WS_VSCROLL,
@@ -312,8 +318,12 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
     }
 }
 
-fn window() -> Option<HWND> {
+pub(crate) fn window() -> Option<HWND> {
     STATE.with_borrow(|slot| slot.as_ref().map(|state| state.window))
+}
+
+fn saving() -> bool {
+    STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.pending))
 }
 fn dpi(window: HWND) -> i32 {
     unsafe { GetDpiForWindow(window) }.max(96) as i32
@@ -327,6 +337,9 @@ fn item(window: HWND, id: usize) -> Option<HWND> {
 }
 
 fn text(control: HWND, value: &str) {
+    if read_text(control) == value {
+        return;
+    }
     let value = wide(OsStr::new(value));
     let _ = unsafe { SetWindowTextW(control, PCWSTR(value.as_ptr())) };
 }
@@ -352,10 +365,11 @@ fn card(id: usize) -> Option<Theme> {
 
 fn set_theme(window: HWND, theme: Theme) {
     let old = STATE.with_borrow_mut(|slot| {
-        let state = slot.as_mut()?;
+        let state = slot.as_mut().filter(|state| state.theme != theme)?;
         Some(std::mem::replace(&mut state.theme, theme))
     });
-    for id in old.into_iter().chain([theme]).filter_map(card_id) {
+    let Some(old) = old else { return };
+    for id in [old, theme].into_iter().filter_map(card_id) {
         if let Some(control) = item(window, id) {
             unsafe {
                 let _ = InvalidateRect(Some(control), None, false);
@@ -408,7 +422,7 @@ fn columns(width: i32, dpi: i32) -> usize {
     if width >= px(590, dpi) { 3 } else { 2 }
 }
 
-fn layout(window: HWND) {
+fn layout(window: HWND) -> Option<RECT> {
     let dpi = dpi(window);
     let area = client(window);
     let width = area.right * 96 / dpi;
@@ -419,7 +433,7 @@ fn layout(window: HWND) {
     let rows = (Theme::ALL.len() as i32 + columns - 1) / columns;
     let samples_stacked = width < 540;
     let license_y = if samples_stacked { 447 } else { 308 };
-    let Some((page, offset, footer, height)) = STATE.with_borrow_mut(|slot| {
+    let (page, offset, footer, height) = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
         let minimum = match state.page {
             0 => 84 + rows * 66,
@@ -431,9 +445,7 @@ fn layout(window: HWND) {
         let scroll = &mut state.scroll[state.page];
         *scroll = (*scroll).clamp(0, (height - area.bottom).max(0));
         Some((state.page, *scroll, footer, height))
-    }) else {
-        return;
-    };
+    })?;
     let scroll = SCROLLINFO {
         cbSize: size_of::<SCROLLINFO>() as u32,
         fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
@@ -444,23 +456,29 @@ fn layout(window: HWND) {
         nTrackPos: 0,
     };
     unsafe {
-        SetScrollInfo(window, SB_VERT, &scroll, true);
+        let mut current = scroll;
+        if GetScrollInfo(window, SB_VERT, &mut current).is_err()
+            || (current.nMin, current.nMax, current.nPage, current.nPos)
+                != (scroll.nMin, scroll.nMax, scroll.nPage, scroll.nPos)
+        {
+            SetScrollInfo(window, SB_VERT, &scroll, true);
+        }
     }
-    let put = |id, x, y, width, height, visible| {
+    let mut placements = Vec::new();
+    let mut put = |id, x, y, width, height, visible| {
         if let Some(control) = item(window, id) {
-            unsafe {
-                if visible {
-                    let _ = MoveWindow(
-                        control,
-                        px(x, dpi),
-                        px(y, dpi) - offset,
-                        px(width, dpi),
-                        px(height, dpi),
-                        true,
-                    );
-                }
-                let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            }
+            let left = px(x, dpi);
+            let top = px(y, dpi) - offset;
+            placements.push((
+                control,
+                RECT {
+                    left,
+                    top,
+                    right: left + px(width, dpi),
+                    bottom: top + px(height, dpi),
+                },
+                visible,
+            ));
         }
     };
     let mut x = margin;
@@ -496,28 +514,8 @@ fn layout(window: HWND) {
             218,
             page == 1,
         );
-        if page == 1
-            && let Some(combo) = item(window, combo)
-        {
-            unsafe {
-                SendMessageW(
-                    combo,
-                    CB_SETDROPPEDWIDTH,
-                    Some(WPARAM(px((size_x - margin - 81).max(180), dpi) as usize)),
-                    None,
-                );
-            }
-        }
         put(size, size_x, y, 69, 213, page == 1);
         put(unit, size_x + 76, y + 8, 20, 23, page == 1);
-        if page == 1 {
-            for id in [combo, size] {
-                if let Some(control) = item(window, id) {
-                    appearance_fields::fit_edit(control);
-                    appearance_fields::reset_edit_selection(control);
-                }
-            }
-        }
     }
     let sample_width = if samples_stacked {
         width - 2 * margin
@@ -572,29 +570,61 @@ fn layout(window: HWND) {
             true,
         );
     }
+    let dirty = placement::batch(&placements);
+    if page == 1 {
+        for id in [EDITOR_FONT, PREVIEW_FONT, EDITOR_SIZE, PREVIEW_SIZE] {
+            if let Some(control) = item(window, id) {
+                if matches!(id, EDITOR_FONT | PREVIEW_FONT) {
+                    unsafe {
+                        SendMessageW(
+                            control,
+                            CB_SETDROPPEDWIDTH,
+                            Some(WPARAM(px((size_x - margin - 81).max(180), dpi) as usize)),
+                            None,
+                        );
+                    }
+                }
+                appearance_fields::fit_edit(control);
+                appearance_fields::reset_edit_selection(control);
+            }
+        }
+    }
+    dirty
 }
 
 fn select_page(window: HWND, page: usize) {
-    let changed = STATE.with_borrow_mut(|slot| {
-        let Some(state) = slot.as_mut() else {
-            return false;
-        };
-        if state.page == page || state.pending {
-            return false;
-        }
-        state.page = page;
-        true
+    let old = STATE.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|state| state.page != page && !state.pending)
+            .map(|state| state.page)
     });
-    if changed {
-        layout(window);
-        unsafe {
+    let Some(old) = old else { return };
+    // Win32 can present separate child paints while a page is being built.
+    // Retain the complete old client before changing either tab or page.
+    let frame = crate::theme_frame::ThemeFrame::begin_page(window);
+    STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            state.page = page;
+        }
+    });
+    let dirty = layout(window);
+    unsafe {
+        if let Some(dirty) = dirty {
             let _ = RedrawWindow(
                 Some(window),
+                Some(&dirty),
                 None,
-                None,
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
         }
+        for tab in [old, page] {
+            if let Some(control) = item(window, FIRST_PAGE + tab) {
+                let _ = UpdateWindow(control);
+            }
+        }
+    }
+    if let Some(frame) = frame {
+        frame.present_page();
     }
 }
 
@@ -641,11 +671,13 @@ fn scroll_by(window: HWND, delta: i32) {
 
 fn sync(window: HWND, draft: &Appearance) {
     set_theme(window, draft.theme);
-    STATE.with_borrow_mut(|slot| {
-        if let Some(state) = slot.as_mut() {
-            state.background = background::Edit::Keep;
-            state.samples = [draft.editor.clone(), draft.preview.clone()];
-        }
+    let old_samples = STATE.with_borrow_mut(|slot| {
+        let state = slot.as_mut()?;
+        state.background = background::Edit::Keep;
+        Some(std::mem::replace(
+            &mut state.samples,
+            [draft.editor.clone(), draft.preview.clone()],
+        ))
     });
     if let Some(label) = item(window, BG_NAME) {
         text(
@@ -664,7 +696,9 @@ fn sync(window: HWND, draft: &Appearance) {
         (EDITOR_SIZE, draft.editor.points),
         (PREVIEW_SIZE, draft.preview.points),
     ] {
-        if let Some(control) = item(window, id) {
+        if let Some(control) = item(window, id)
+            && font_points(control) != Some(value)
+        {
             unsafe {
                 SendMessageW(
                     control,
@@ -677,6 +711,19 @@ fn sync(window: HWND, draft: &Appearance) {
         }
     }
     for (id, font) in [(EDITOR_FONT, &draft.editor), (PREVIEW_FONT, &draft.preview)] {
+        let Some(combo) = item(window, id) else {
+            continue;
+        };
+        let list_count = unsafe { SendMessageW(combo, CB_GETCOUNT, None, None).0 };
+        let full_count =
+            STATE.with_borrow(|slot| slot.as_ref().map_or(0, |state| state.fonts.len()));
+        // Restore filtered lists after applying, but keep an already correct
+        // selection and full list so an unchanged Apply only paints the footer.
+        if list_count == full_count as isize
+            && selected_font(window, id).as_deref() == Some(font.family.as_str())
+        {
+            continue;
+        }
         let selection = STATE.with_borrow_mut(|slot| {
             let state = slot.as_mut()?;
             if let Some(index) = state
@@ -693,8 +740,14 @@ fn sync(window: HWND, draft: &Appearance) {
         });
         update_combo(window, id, "", selection);
     }
-    refresh_sample(window, EDITOR_SAMPLE);
-    refresh_sample(window, PREVIEW_SAMPLE);
+    if let Some([editor, preview]) = old_samples {
+        if editor != draft.editor {
+            refresh_sample(window, EDITOR_SAMPLE);
+        }
+        if preview != draft.preview {
+            refresh_sample(window, PREVIEW_SAMPLE);
+        }
+    }
 }
 
 fn system_fonts() -> Result<Vec<FontChoice>> {
@@ -940,19 +993,15 @@ fn submit(window: HWND, close: bool) {
                 state.pending = true;
             }
         });
-        enabled(window, false);
+        enable_actions(window, false);
         status(window, "正在应用外观…");
     } else {
         status(window, "当前设置目录不可用。");
     }
 }
 
-fn enabled(window: HWND, enabled: bool) {
-    for id in FIELDS
-        .into_iter()
-        .chain(FIRST_PAGE..FIRST_PAGE + PAGES.len())
-        .chain(FIRST_CARD..FIRST_CARD + Theme::ALL.len())
-    {
+fn enable_actions(window: HWND, enabled: bool) {
+    for id in [APPLY, SAVE, CANCEL] {
         if let Some(control) = item(window, id) {
             let _ = unsafe { EnableWindow(control, enabled) };
         }
@@ -983,7 +1032,7 @@ pub fn completed(value: std::result::Result<Appearance, &crate::document::Failur
         }
         Err(_) => status(window, "无法保存外观，请查看诊断日志后重试。"),
     }
-    enabled(window, true);
+    enable_actions(window, true);
     if let Some(button) = item(window, if close { SAVE } else { APPLY }) {
         let _ = unsafe { SetFocus(Some(button)) };
     }
@@ -1014,7 +1063,6 @@ fn license(window: HWND) {
 
 pub fn recolor() {
     if let Some(window) = window() {
-        appearance::window_frame(window);
         unsafe {
             let _ = RedrawWindow(
                 Some(window),
@@ -1055,6 +1103,13 @@ pub fn message(message: &MSG) -> bool {
     };
     if message.hwnd != window && !unsafe { IsChild(window, message.hwnd).as_bool() } {
         return false;
+    }
+    // Freeze input while saving without disabling and repainting every field
+    // and theme card. The footer alone displays the pending state.
+    if saving()
+        && matches!(message.message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST)
+    {
+        return true;
     }
     let id = unsafe { GetDlgCtrlID(message.hwnd) };
     if message.message == WM_KEYDOWN && card(id as usize).is_some() {
@@ -1119,13 +1174,16 @@ unsafe extern "system" fn procedure(
                 );
                 return LRESULT(1);
             }
+            WM_CTLCOLORBTN => return appearance::button_background(),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 return appearance::control_color(
                     HDC(wparam.0 as *mut _),
                     message != WM_CTLCOLORSTATIC,
                 );
             }
-            WM_SIZE => layout(window),
+            WM_SIZE => {
+                layout(window);
+            }
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
                 info.ptMinTrackSize.x = px(420, dpi(window));
@@ -1170,6 +1228,9 @@ unsafe extern "system" fn procedure(
                 -i32::from((wparam.0 >> 16) as i16) * px(42, dpi(window)) / 120,
             ),
             WM_COMMAND => {
+                if saving() {
+                    return LRESULT(0);
+                }
                 let id = wparam.0 & 0xffff;
                 let notification = (wparam.0 >> 16) as u32;
                 if matches!(id, EDITOR_FONT | PREVIEW_FONT)
@@ -1228,7 +1289,13 @@ unsafe extern "system" fn procedure(
                 }
             }
             WM_DESTROY => {
+                let mut child = GetWindow(window, GW_CHILD).ok();
+                while let Some(control) = child {
+                    placement::forget_control(control);
+                    child = GetWindow(control, GW_HWNDNEXT).ok();
+                }
                 STATE.with_borrow_mut(Option::take);
+                crate::theme_frame::ThemeFrame::forget_page_device();
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }

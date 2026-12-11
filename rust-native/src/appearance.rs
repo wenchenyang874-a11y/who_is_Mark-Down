@@ -15,7 +15,7 @@ use windows::{
                 WM_MOUSELEAVE,
             },
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -688,6 +688,12 @@ pub fn control_color(dc: HDC, paper: bool) -> LRESULT {
 
 pub const BUTTON: WINDOW_STYLE = WINDOW_STYLE(BS_OWNERDRAW as u32 | WS_TABSTOP.0);
 
+pub fn button_background() -> LRESULT {
+    // The native button asks for a brush before WM_DRAWITEM, independently of
+    // WM_ERASEBKGND. Let the buffered owner draw supply the entire background.
+    LRESULT(unsafe { GetStockObject(NULL_BRUSH) }.0 as isize)
+}
+
 /// Corner radius for toolbar buttons, tabs and field frames, in DIP.
 pub const BUTTON_RADIUS: f32 = 6.0;
 
@@ -724,22 +730,24 @@ unsafe extern "system" fn button_mouse(
             // the parent's brush between erase and draw, most visibly on a
             // click, so claim the message and draw nothing.
             WM_ERASEBKGND => return LRESULT(1),
-            WM_MOUSEMOVE => {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: window,
-                    ..Default::default()
-                };
-                let _ = TrackMouseEvent(&mut track);
-                let entered = HOVERING.with_borrow_mut(|set| set.insert(window.0 as usize));
-                if entered {
-                    let _ = InvalidateRect(Some(window), None, false);
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                // Native release can synchronously draw the button before a
+                // fresh move arrives. Reconcile the pointer before forwarding
+                // so an in-place release goes straight from pressed to hover.
+                let inside = hovered(window);
+                let changed = HOVERING.with_borrow_mut(|set| {
+                    if inside { set.insert(window.0 as usize) } else { set.remove(&(window.0 as usize)) }
+                });
+                if inside && (changed || message != WM_MOUSEMOVE) {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        ..Default::default()
+                    };
+                    let _ = TrackMouseEvent(&mut track);
                 }
-            }
-            WM_MOUSELEAVE => {
-                let left = HOVERING.with_borrow_mut(|set| set.remove(&(window.0 as usize)));
-                if left {
+                if changed {
                     let _ = InvalidateRect(Some(window), None, false);
                 }
             }
@@ -812,7 +820,28 @@ fn frame(dc: HDC, rect: &RECT, color: Color) {
 
 fn hovered(window: HWND) -> bool {
     let mut point = POINT::default();
-    unsafe { GetCursorPos(&mut point).is_ok() && WindowFromPoint(point) == window }
+    unsafe {
+        if GetCursorPos(&mut point).is_err() {
+            return false;
+        }
+        let hit = WindowFromPoint(point);
+        if hit == window {
+            return true;
+        }
+        // The parent may temporarily own hit testing while the button loses
+        // capture or its page's child windows are exchanged. Keep a known
+        // hover only while the physical pointer is still in this button.
+        if GetCapture() != window
+            && !(GetParent(window).ok() == Some(hit)
+                && HOVERING.with_borrow(|set| set.contains(&(window.0 as usize))))
+        {
+            return false;
+        }
+        let mut bounds = RECT::default();
+        ScreenToClient(window, &mut point).as_bool()
+            && GetClientRect(window, &mut bounds).is_ok()
+            && PtInRect(&bounds, point).as_bool()
+    }
 }
 
 #[repr(isize)]
@@ -900,13 +929,18 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let selected = style == 2;
     let primary = style == ButtonRole::Primary as isize && !disabled;
     let hover = !disabled && hovered(item.hwndItem);
-    let tinted = pressed || selected || primary;
+    let page_tab = crate::appearance_window::is_page_tab(id);
+    let tinted = pressed || selected || primary || page_tab && hover;
     let base = if sidebar_control {
         palette.navigation()
     } else {
         palette.chrome
     };
-    let fill_color = if primary && !palette.high_contrast() {
+    let fill_color = if page_tab && !palette.high_contrast() && (pressed || hover) {
+        // The mouse can be released before the new page is ready to commit.
+        // Use the same hover tint on both sides of that selection change.
+        if pressed { palette.selection } else { palette.editor.mix(palette.accent, 26) }
+    } else if primary && !palette.high_contrast() {
         if pressed || hover {
             palette.accent.mix(palette.chrome, 12)
         } else {
@@ -1032,7 +1066,13 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
     let px = |n| n * dpi / 96;
     let focused = item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0;
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
-    let emphasized = focused || selected || !disabled && hovered(item.hwndItem);
+    let outline = if focused {
+        palette.ink
+    } else if selected || !disabled && hovered(item.hwndItem) {
+        palette.accent
+    } else {
+        palette.border
+    };
     let swatch = if palette.high_contrast() {
         palette
     } else if theme == Theme::System {
@@ -1060,11 +1100,9 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
             } else {
                 palette.editor
             },
-            Some(if emphasized {
-                palette.accent
-            } else {
-                palette.border
-            }),
+            // Keyboard focus uses the existing rounded outline; the native
+            // XOR focus rectangle produced a dotted frame on selection.
+            Some(outline),
         );
         if selected {
             let dot = RECT {
@@ -1127,15 +1165,6 @@ pub fn paint_theme_card(parameter: LPARAM, theme: Theme, selected: bool) -> LRES
                 &mut bounds,
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            if focused {
-                let outline = RECT {
-                    left: rc.left + px(5),
-                    top: rc.top + px(4),
-                    right: rc.right - px(4),
-                    bottom: rc.bottom - px(4),
-                };
-                let _ = DrawFocusRect(dc, &outline);
-            }
             let _ = RestoreDC(dc, saved);
         }
     });
