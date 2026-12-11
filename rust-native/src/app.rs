@@ -43,6 +43,7 @@ thread_local! {
 }
 
 pub const PREVIEW_SCROLL_STEPS: usize = 64;
+const PREVIEW_DEFAULT_ROW_EXTENT: f32 = 34.0;
 pub const CODE_HOVER_TIMER: usize = 1;
 pub const CODE_COPY_TIMER: usize = 2;
 
@@ -269,7 +270,7 @@ impl App {
                 } => 82.0,
                 BlockContent::Graphic { .. } => 218.0,
                 BlockContent::Code { .. } => 110.0,
-                _ => 34.0,
+                _ => PREVIEW_DEFAULT_ROW_EXTENT,
             }
         })
     }
@@ -300,6 +301,23 @@ impl App {
         let start = rank * PREVIEW_SCROLL_STEPS + fraction(self.preview_offset, rank);
         let maximum = last * PREVIEW_SCROLL_STEPS + fraction(self.last_preview_offset(), last);
         (start.min(maximum), maximum, page)
+    }
+
+    pub fn preview_grip_page(&self) -> usize {
+        // A frame can contain one tall block or many short ones. Using its
+        // block count as the grip size makes the grip pulse as those blocks
+        // enter and leave the viewport. Estimate the page in the same logical
+        // row units as the rail, using viewport height and the nominal row
+        // extent. Page navigation still uses the blocks actually drawn.
+        // A single tall block (for example, a long code block) occupies only
+        // one logical row. Its measured extent gives the true viewport share.
+        let extent = if self.visible_rows.len() == 1 {
+            self.preview_extent(0)
+        } else {
+            PREVIEW_DEFAULT_ROW_EXTENT
+        };
+        let rows = self.preview_height / extent;
+        (rows * PREVIEW_SCROLL_STEPS as f32).round().max(1.0) as usize
     }
 
     pub fn record_preview_geometry(&mut self, frame: &Frame) -> bool {

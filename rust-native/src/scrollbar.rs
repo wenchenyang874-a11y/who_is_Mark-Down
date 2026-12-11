@@ -94,6 +94,7 @@ struct Range {
     start: usize,
     max: usize,
     page: usize,
+    grip_page: usize,
 }
 
 fn source(window: HWND) -> Option<Source> {
@@ -116,25 +117,41 @@ fn source(window: HWND) -> Option<Source> {
 
 fn range(source: Source) -> Range {
     let (start, max, page) = match source {
-        Source::Preview => APP.with(|slot| {
-            slot.try_borrow()
-                .ok()
-                .and_then(|slot| slot.as_ref().map(app::App::preview_scroll_state))
-                .unwrap_or((0, 0, 1))
-        }),
+        Source::Preview => {
+            return APP.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|slot| {
+                        slot.as_ref().map(|app| {
+                            let (start, max, page) = app.preview_scroll_state();
+                            Range {
+                                start,
+                                max,
+                                page,
+                                grip_page: app.preview_grip_page(),
+                            }
+                        })
+                    })
+                    .unwrap_or_default()
+            });
+        }
         Source::Editor(editor) => editor::scroll_state(editor),
         Source::Sidebar(tree) => sidebar::scroll_state(tree),
     };
-    Range { start, max, page }
+    Range {
+        start,
+        max,
+        page,
+        grip_page: page,
+    }
 }
 
 fn thumb(range: &Range, bounds: &Geometry) -> Thumb {
     let inset = bounds.scale(3);
     let extent = (bounds.height - inset * 2).max(0);
-    let size = ((extent as u64 * range.page as u64 / (range.max + range.page).max(1) as u64)
-        as i32)
-        .max(bounds.scale(26))
-        .min(extent);
+    let total = range.max + range.grip_page;
+    let size = (extent as u64 * range.grip_page as u64 / total.max(1) as u64) as i32;
+    let size = size.max(bounds.scale(26)).min(extent);
     let travel = extent - size;
     let top = inset
         + (travel as u64 * range.start.min(range.max) as u64 / range.max.max(1) as u64) as i32;
@@ -253,6 +270,29 @@ fn hover(window: HWND, inside: bool) -> bool {
     })
 }
 
+fn update_pointer_hover(window: HWND, renew_tracking: bool) {
+    unsafe {
+        let mut cursor = POINT::default();
+        let inside = GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == window;
+        // A fast sweep can leave a queued move behind after the pointer has
+        // left, or deliver a leave after it has already returned. Starting a
+        // fade from that stale message can light the rail without tracking a
+        // subsequent leave. Reconcile with the current hit before animating.
+        let changed = hover(window, inside);
+        if inside && (changed || renew_tracking) {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                ..Default::default()
+            };
+            if TrackMouseEvent(&mut track).is_err() {
+                hover(window, false);
+            }
+        }
+    }
+}
+
 fn apply_drag(window: HWND) {
     let next = DRAG.with(|cell| {
         let mut drag = cell.get().filter(|drag| drag.window == window)?;
@@ -358,19 +398,7 @@ pub unsafe extern "system" fn proc(
         match msg {
             WM_PAINT => paint(window),
             WM_MOUSEMOVE => {
-                let mut cursor = POINT::default();
-                if hover(window, true)
-                    && GetCursorPos(&mut cursor).is_ok()
-                    && WindowFromPoint(cursor) == window
-                {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: window,
-                        ..Default::default()
-                    };
-                    let _ = TrackMouseEvent(&mut track);
-                }
+                update_pointer_hover(window, false);
                 if GetCapture() == window {
                     let post = DRAG.with(|cell| {
                         let Some(mut drag) = cell.get().filter(|drag| drag.window == window) else {
@@ -391,9 +419,7 @@ pub unsafe extern "system" fn proc(
                 }
             }
             APPLY_DRAG => apply_drag(window),
-            WM_MOUSELEAVE => {
-                hover(window, false);
-            }
+            WM_MOUSELEAVE => update_pointer_hover(window, true),
             WM_TIMER if wparam.0 == HOVER_TIMER => {
                 let done = HOVER.with_borrow_mut(|states| {
                     let key = window.0 as usize;

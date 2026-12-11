@@ -1,7 +1,9 @@
 """Verify transparent formula pixels, whole-row input and all themed rails."""
 
 import argparse
+import ctypes as ct
 import json
+from ctypes import wintypes as w
 from pathlib import Path
 from time import sleep
 
@@ -34,17 +36,16 @@ def grip(image, active=False):
     return rows[0], rows[-1]
 
 
-def hover(host, rail, out, name):
+def reject_stale_hover(host, rail, out, name):
     before = crop(host, rail, out / f"{name}-idle.png")
+    cursor = w.POINT()
+    assert USER32.GetCursorPos(ct.byref(cursor))
+    area = bounds(rail)
+    assert not (area.left <= cursor.x < area.right and area.top <= cursor.y < area.bottom), name
     message(rail, 0x0200, 0, point(before.width // 2, 18))
-    sleep(0.20)
-    active = crop(host, rail, out / f"{name}-hover.png")
-    assert before.tobytes() != active.tobytes(), name
-    message(rail, 0x02A3, 0, 0)
-    sleep(0.20)
-    after = crop(host, rail, out / f"{name}-restored.png")
+    sleep(0.06)
+    after = crop(host, rail, out / f"{name}-after-stale-move.png")
     assert before.tobytes() == after.tobytes(), name
-    return before
 
 
 def exercise(exe, out):
@@ -82,8 +83,11 @@ def exercise(exe, out):
         wait_until(lambda: USER32.IsWindowVisible(tree) and USER32.IsWindowVisible(rail), child)
         assert top_child(host, rail) == rail
         editor_rail, preview_rail = (USER32.GetDlgItem(host, id) for id in (185, 186))
+        for y in (12, 55, 100, 150, 222):
+            message(tree, 0x0200, 0, point(70, y))
+        message(tree, 0x02A3)
         for handle, name in [(editor_rail, "editor-rail"), (preview_rail, "preview-rail"), (rail, "sidebar-rail")]:
-            hover(host, handle, out, name)
+            reject_stale_hover(host, handle, out, name)
 
         row_height = message(tree, 0x111c)
         base = crop(host, tree, out / "outline-idle.png")
@@ -150,9 +154,37 @@ def exercise(exe, out):
         assert fixture.read_bytes() == source.encode() and not message(editor, 2159)
     finally:
         close(child, host, out)
-    return {"transparent_formula_in_dark_theme": True, "all_three_hover_animations": True,
+    return {"transparent_formula_in_dark_theme": True, "all_three_rails_reject_stale_hover": True,
             "no_sidebar_hover_trails": True, "outline_click_in_blank_space": True,
             "sidebar_scroll_uses_native_range": True, "thumb_tracks_pointer_and_final_release": True}
+
+
+def verify_preview_grip(exe, out):
+    """The wheel changes the grip position, independent of visible block counts."""
+    out.mkdir(parents=True, exist_ok=False)
+    fixture = out / "mixed-height.md"
+    fixture.write_text("".join(
+        f"## Section {index:02d}\n\n"
+        f"{'高低不均匀的预览滚动条样本。' * 40 if index % 4 == 0 else 'Short preview line.'}\n\n"
+        for index in range(1, 38)
+    ), encoding="utf-8")
+    child, host, _, preview, log = spawn(exe, out, fixture)
+    try:
+        wait_until(lambda: event(log, "preview_first_draw", lambda row: row["details"]["revision"] == 1), child)
+        rail = USER32.GetDlgItem(host, 186)
+        samples = [grip(crop(host, rail, out / "grip-00.png"))]
+        for index, delta in enumerate([-120] * 12 + [120] * 6, start=1):
+            message(preview, 0x020A, (delta & 0xffff) << 16)
+            repaint(preview)
+            repaint(rail)
+            samples.append(grip(crop(host, rail, out / f"grip-{index:02d}.png")))
+        lengths = [bottom - top + 1 for top, bottom in samples]
+        positions = [top for top, _ in samples]
+        assert max(positions) > positions[0] and positions[-1] < max(positions), positions
+        assert max(lengths) - min(lengths) <= 2, lengths
+    finally:
+        close(child, host, out)
+    return True
 
 
 def main():
@@ -162,7 +194,9 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True)
-    evidence = exercise(args.exe.resolve(), out)
+    exe = args.exe.resolve()
+    evidence = exercise(exe, out)
+    evidence["preview_grip_stays_stable_on_wheel"] = verify_preview_grip(exe, out / "mixed-height")
     (out / "evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
     print(json.dumps(evidence))
 
