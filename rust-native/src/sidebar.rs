@@ -972,33 +972,61 @@ pub fn reset_document() {
     });
 }
 
-pub fn update_outline(revision: u64, headings: &[Heading]) {
+fn same_heading(old: &Heading, new: &Heading) -> bool {
+    old.anchor == new.anchor && old.depth == new.depth && old.title == new.title
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutlineChange {
+    SameLines,
+    MovedLines,
+    Rebuild,
+}
+
+fn refresh_outline_sources(
+    rows: &mut [(Heading, HTREEITEM)],
+    headings: &[Heading],
+) -> OutlineChange {
+    // Body edits shift later byte offsets without changing the tree. Rebuilding
+    // it exposes incomplete rows and discards selection and hover state.
+    if rows.len() != headings.len()
+        || !rows
+            .iter()
+            .zip(headings)
+            .all(|((old, _), new)| same_heading(old, new))
+    {
+        return OutlineChange::Rebuild;
+    }
+    // Validate the entire sequence first: the rebuild path needs the old
+    // positions to distinguish duplicate headings if any row changed.
+    let mut change = OutlineChange::SameLines;
+    for ((old, _), new) in rows.iter_mut().zip(headings) {
+        if old.source.start_line != new.source.start_line {
+            change = OutlineChange::MovedLines;
+        }
+        old.source.clone_from(&new.source);
+    }
+    change
+}
+
+/// Returns whether chapter tracking needs a fresh source-line lookup.
+pub fn update_outline(revision: u64, headings: &[Heading]) -> bool {
     STATE.with_borrow_mut(|slot| {
-        let Some(state) = slot.as_mut() else { return };
-        state.revision = Some(revision);
-        if state.outline.len() == headings.len()
-            && state
-                .outline
-                .iter()
-                .zip(headings)
-                .all(|((old, _), new)| old == new)
-        {
-            if headings.is_empty()
-                && next(state.controls.outline, TVGN_ROOT, HTREEITEM::default()).0 == 0
-            {
-                insert(state.controls.outline, TVI_ROOT, "当前文档没有标题", false);
-            } else if headings.is_empty() {
-                clear(state.controls.outline);
-                insert(state.controls.outline, TVI_ROOT, "当前文档没有标题", false);
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        // After reset_document the empty model still has a loading placeholder.
+        let published = state.revision.replace(revision).is_some();
+        if published {
+            match refresh_outline_sources(&mut state.outline, headings) {
+                OutlineChange::SameLines => return false,
+                OutlineChange::MovedLines => return true,
+                OutlineChange::Rebuild => {}
             }
-            return;
         }
         let tree = state.controls.outline;
         let selection = next(tree, TVGN_CARET, HTREEITEM::default());
         let top = next(tree, TVGN_FIRSTVISIBLE, HTREEITEM::default());
-        let is_same_heading = |old: &Heading, new: &Heading| {
-            old.anchor == new.anchor && old.depth == new.depth && old.title == new.title
-        };
         let mut old_counts = HashMap::<&str, usize>::new();
         let mut new_counts = HashMap::<&str, usize>::new();
         for (heading, _) in &state.outline {
@@ -1008,7 +1036,7 @@ pub fn update_outline(revision: u64, headings: &[Heading]) {
             *new_counts.entry(&heading.title).or_default() += 1;
         }
         let reusable = |old: &Heading, new: &Heading| {
-            is_same_heading(old, new)
+            same_heading(old, new)
                 && (old_counts.get(old.title.as_str()) == Some(&1)
                     && new_counts.get(new.title.as_str()) == Some(&1)
                     || old.source.start_line == new.source.start_line)
@@ -1081,7 +1109,8 @@ pub fn update_outline(revision: u64, headings: &[Heading]) {
         state.pending_reveal = false;
         handle(tree, WM_SETREDRAW, 1, 0);
         crate::repaint::control(tree);
-    });
+        true
+    })
 }
 
 pub fn follow(line: usize) {
@@ -1542,4 +1571,73 @@ fn next(tree: HWND, relation: u32, item: HTREEITEM) -> HTREEITEM {
 
 fn handle(tree: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe { SendMessageW(tree, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wimd_markdown::SourceSpan;
+
+    fn heading(line: usize) -> Heading {
+        Heading {
+            title: "目录".into(),
+            depth: 2,
+            anchor: "目录".into(),
+            source: SourceSpan {
+                bytes: line * 10..line * 10 + 9,
+                start_line: line,
+                end_line: line,
+            },
+        }
+    }
+
+    #[test]
+    fn body_edits_keep_tree_handles_and_refresh_jump_targets() {
+        let mut rows = [(heading(3), HTREEITEM(7))];
+        let mut shifted = heading(3);
+        shifted.source.bytes = 34..43;
+        assert_eq!(
+            refresh_outline_sources(&mut rows, std::slice::from_ref(&shifted)),
+            OutlineChange::SameLines
+        );
+        assert_eq!(rows[0], (shifted, HTREEITEM(7)));
+        assert_eq!(
+            refresh_outline_sources(&mut rows, &[heading(4)]),
+            OutlineChange::MovedLines
+        );
+        assert_eq!(rows[0], (heading(4), HTREEITEM(7)));
+        assert_eq!(
+            refresh_outline_sources(&mut [], &[]),
+            OutlineChange::SameLines
+        );
+    }
+
+    #[test]
+    fn structural_changes_leave_old_positions_intact_for_rebuild() {
+        let mut rows = [(heading(1), HTREEITEM(1)), (heading(3), HTREEITEM(2))];
+        assert_eq!(
+            refresh_outline_sources(&mut rows, &[heading(2)]),
+            OutlineChange::Rebuild
+        );
+        for changed in [
+            Heading {
+                depth: 3,
+                ..heading(4)
+            },
+            Heading {
+                title: "正文".into(),
+                ..heading(4)
+            },
+            Heading {
+                anchor: "目录-2".into(),
+                ..heading(4)
+            },
+        ] {
+            assert_eq!(
+                refresh_outline_sources(&mut rows, &[heading(2), changed]),
+                OutlineChange::Rebuild
+            );
+            assert_eq!(rows[0].0, heading(1));
+        }
+    }
 }

@@ -500,8 +500,11 @@ pub fn publish_outline() {
             && app.parsed_revision == Some(app.revision)
             && unsafe { IsWindowVisible(app.window.sidebar.outline).as_bool() }
         {
-            sidebar::update_outline(app.revision, app.layout.headings());
-            sidebar::follow(app.editor_line);
+            // A byte-only edit must not replace the viewport's current
+            // chapter with the one at the first visible editor line.
+            if sidebar::update_outline(app.revision, app.layout.headings()) {
+                sidebar::follow(app.editor_line);
+            }
         }
     });
 }

@@ -90,11 +90,34 @@ def main():
         title = tree_children(outline, 0)[0]
         first, duplicate = tree_children(outline, title)
         assert len(tree_children(outline, duplicate)) == 1
-        caret = message(edit, 2008)
-        activate(outline, duplicate)
-        wait_until(lambda: event(log, "outline_navigate", lambda row: row["details"]["line"] == second), app)
+
+        # Formatting shifts byte offsets; a newline shifts line numbers too.
+        # Both edits must preserve native rows and publish fresh jump targets.
+        def check_body_edit(action, expected):
+            previous = wait_until(lambda: event(log, "preview_first_draw"), app)
+            action()
+            draw = wait_until(lambda: event(log, "preview_first_draw", lambda row:
+                              row["details"]["revision"] > previous["details"]["revision"]), app)
+            assert tree_children(outline, title) == [first, duplicate]
+            revision = draw["details"]["revision"]
+            caret = message(edit, 2008)
+            activate(outline, duplicate)
+            wait_until(lambda: event(log, "outline_navigate", lambda row:
+                       row["details"]["line"] == expected and row["details"]["revision"] == revision), app)
+            assert message(edit, 2008) == caret
+
+        body = "开头".encode()
+        offset = text.encode().index(body)
+        message(edit, 2160, offset, offset + len(body))
+        check_body_edit(lambda: command(host, 172), second)  # Bold
+        check_body_edit(lambda: message(edit, 2176), second)  # Undo
+        message(edit, 2160, offset, offset)
+        check_body_edit(lambda: message(edit, 2329), second + 1)  # Newline
+        check_body_edit(lambda: message(edit, 2176), second)
+        check_body_edit(lambda: message(edit, 2011), second + 1)  # Redo
+        check_body_edit(lambda: message(edit, 2176), second)
+        evidence["body_edits_preserve_rows_and_refresh_targets"] = True
         assert message(edit, 2152) >= second
-        assert message(edit, 2008) == caret
         assert not message(edit, 2159)
         assert message(outline, TV_STATE, duplicate, 16) & 16
         assert capture(host, output / "outline.png")
