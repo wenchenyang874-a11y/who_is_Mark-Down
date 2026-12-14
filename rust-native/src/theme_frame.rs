@@ -249,6 +249,10 @@ impl ThemeFrame {
         }
     }
 
+    pub fn retains(&self, hwnd: HWND) -> bool {
+        self.windows.iter().any(|target| target.hwnd == hwnd)
+    }
+
     pub fn present_page(mut self) {
         let started = Instant::now();
         let result = unsafe { DwmFlush() }.and(self.release());
@@ -282,19 +286,16 @@ impl ThemeFrame {
         unsafe {
             // Finish both the native controls and the Direct2D preview under
             // the retained frame before letting the compositor reveal them.
+            // A failed repaint must not skip later clients or hide the first error.
+            let mut result = Ok(());
             for window in &self.windows {
-                if !RedrawWindow(
-                    Some(window.hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                )
-                .as_bool()
-                {
-                    return Err(Error::from_thread());
+                let redraw = crate::repaint::palette(window.hwnd, true);
+                if redraw.is_err() {
+                    let _ = crate::repaint::palette(window.hwnd, false);
                 }
+                result = result.and(redraw);
             }
-            DwmFlush()
+            result.and(DwmFlush())
         }
     }
 

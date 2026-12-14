@@ -14,10 +14,9 @@ use wimd_markdown::{BlockContent, Graphic, Layout};
 use windows::{
     Win32::{
         Foundation::{HWND, POINT},
-        Graphics::Gdi::InvalidateRect,
         UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::w,
 };
 
 use crate::{
@@ -32,9 +31,10 @@ use crate::{
     preview_actions,
     preview_assets::Assets,
     preview_selection::{self, Position, Selection},
+    repaint::text,
     search,
     settings::{Mode, PictureWindow, Settings, SidebarMode},
-    sidebar, viewer, wide,
+    sidebar, viewer,
     worker::{Response, Worker},
 };
 
@@ -1027,11 +1027,8 @@ pub fn receive_work() {
             Response::AppearanceSaved(operation, result) => {
                 let active = APP.with_borrow_mut(|slot| {
                     let app = slot.as_mut()?;
-                    let close = app
-                        .appearance_pending
-                        .take()
-                        .filter(|(id, _)| *id == operation)?
-                        .1;
+                    let (_, close) = app.appearance_pending.filter(|(id, _)| *id == operation)?;
+                    app.appearance_pending = None;
                     Some((close, app.closing))
                 });
                 if let Some((close, closing)) = active {
@@ -1046,7 +1043,10 @@ pub fn receive_work() {
                                     "settings",
                                     || {
                                         if !close {
-                                            appearance_window::completed(Ok(active.value.clone()), false);
+                                            appearance_window::completed(
+                                                Ok(active.value.clone()),
+                                                false,
+                                            );
                                         }
                                     },
                                 );
@@ -1394,6 +1394,19 @@ pub fn request_appearance(
     })
 }
 
+/// The frozen draft is already being persisted. A subsequent Save or Cancel
+/// can close on its success without starting a second write or undoing Apply.
+pub fn close_after_appearance_save() {
+    APP.with_borrow_mut(|slot| {
+        if let Some((_, close)) = slot
+            .as_mut()
+            .and_then(|app| app.appearance_pending.as_mut())
+        {
+            *close = true;
+        }
+    });
+}
+
 pub fn system_appearance_changed() {
     if let Some(value) = APP.with_borrow(|slot| {
         slot.as_ref()
@@ -1465,16 +1478,25 @@ fn apply_appearance(
     if recolor {
         appearance::activate(palette);
         crate::apply_window_palette(window);
-        viewer::recolor();
-        appearance_window::recolor();
-    }
-    if recolor || preview_changed {
+        // Retained windows are redrawn exactly once in ThemeFrame::prepare.
+        // Startup, minimized windows and capture failures use deferred paint.
+        for hwnd in windows.into_iter().flatten() {
+            if !frame.as_ref().is_some_and(|frame| frame.retains(hwnd)) {
+                let _ = crate::repaint::palette(hwnd, false);
+            }
+        }
+    } else if preview_changed {
         invalidate_preview();
     }
     // Finish the Apply button and settings status while the previous frame is held.
     finish_controls();
     if recolor {
-        let update_captions = || windows.into_iter().flatten().for_each(appearance::window_frame);
+        let update_captions = || {
+            windows
+                .into_iter()
+                .flatten()
+                .for_each(appearance::window_frame)
+        };
         if let Some(frame) = frame {
             frame.present(operation, update_captions);
         } else {
@@ -2348,9 +2370,7 @@ pub fn focus_current() {
 pub fn invalidate_preview() {
     let preview = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.preview));
     if let Some(preview) = preview {
-        unsafe {
-            let _ = InvalidateRect(Some(preview), None, false);
-        }
+        crate::repaint::control(preview);
     }
 }
 
@@ -2377,13 +2397,6 @@ pub fn status(value: &str) {
     let label = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.status));
     if let Some(label) = label {
         text(label, value);
-    }
-}
-
-fn text(hwnd: HWND, value: &str) {
-    let units = wide(value.as_ref());
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(units.as_ptr()));
     }
 }
 

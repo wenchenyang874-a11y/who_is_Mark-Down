@@ -12,7 +12,7 @@ use windows::{
                 WM_MOUSELEAVE,
             },
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::GetFocus,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -109,6 +109,16 @@ pub fn fit_edit(combo: HWND) {
     }
 }
 
+fn over_arrow(combo: HWND, button: &RECT) -> bool {
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).is_ok()
+            && WindowFromPoint(point) == combo
+            && ScreenToClient(combo, &mut point).as_bool()
+            && PtInRect(button, point).as_bool()
+    }
+}
+
 fn field(combo: HWND, dc: HDC) {
     let Some(info) = info(combo) else { return };
     let dpi = dpi(combo);
@@ -122,42 +132,40 @@ fn field(combo: HWND, dc: HDC) {
         let focus = GetFocus();
         let active = focus == combo || focus == info.hwndItem;
         let expanded = SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0;
-        let mut point = POINT::default();
-        let hover = GetCursorPos(&mut point).is_ok()
-            && ScreenToClient(combo, &mut point).as_bool()
-            && PtInRect(&info.rcButton, point).as_bool();
-        appearance::fill(dc, &rect, palette.chrome);
-        chrome_paint::rounded(
-            dc,
-            &rect,
-            appearance::BUTTON_RADIUS,
-            dpi,
-            palette.editor,
-            Some(if active || expanded || hover {
-                palette.accent
-            } else {
-                palette.border
-            }),
-        );
-        let x = (info.rcButton.left + info.rcButton.right) / 2;
-        let y = (rect.top + rect.bottom) / 2;
-        let direction = if expanded { -1 } else { 1 };
-        let pen = CreatePen(
-            PS_SOLID,
-            px(1).max(1),
-            if active || hover {
-                palette.ink
-            } else {
-                palette.muted
-            }
-            .rgb(),
-        );
-        let previous = SelectObject(dc, pen.into());
-        let _ = MoveToEx(dc, x - px(4), y - direction * px(2), None);
-        let _ = LineTo(dc, x, y + direction * px(2));
-        let _ = LineTo(dc, x + px(5), y - direction * px(2) - direction);
-        SelectObject(dc, previous);
-        let _ = DeleteObject(pen.into());
+        let hover = over_arrow(combo, &info.rcButton);
+        chrome_paint::buffered(dc, &rect, palette.chrome, |dc| {
+            chrome_paint::rounded(
+                dc,
+                &rect,
+                appearance::BUTTON_RADIUS,
+                dpi,
+                palette.editor,
+                Some(if active || expanded || hover {
+                    palette.accent
+                } else {
+                    palette.border
+                }),
+            );
+            let x = (info.rcButton.left + info.rcButton.right) / 2;
+            let y = (rect.top + rect.bottom) / 2;
+            let direction = if expanded { -1 } else { 1 };
+            let pen = CreatePen(
+                PS_SOLID,
+                px(1).max(1),
+                if active || hover {
+                    palette.ink
+                } else {
+                    palette.muted
+                }
+                .rgb(),
+            );
+            let previous = SelectObject(dc, pen.into());
+            let _ = MoveToEx(dc, x - px(4), y - direction * px(2), None);
+            let _ = LineTo(dc, x, y + direction * px(2));
+            let _ = LineTo(dc, x + px(5), y - direction * px(2) - direction);
+            SelectObject(dc, previous);
+            let _ = DeleteObject(pen.into());
+        });
     }
 }
 
@@ -185,15 +193,12 @@ unsafe extern "system" fn procedure(
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
                 return appearance::control_color(HDC(wparam.0 as *mut _), true);
             }
-            WM_MOUSEMOVE => {
-                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: combo,
-                    dwHoverTime: 0,
-                });
+            WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                let inside = info(combo).is_some_and(|info| over_arrow(combo, &info.rcButton));
+                crate::repaint::hover(combo, inside, message == WM_MOUSELEAVE);
             }
             WM_NCDESTROY => {
+                crate::repaint::forget(combo);
                 let _ = RemoveWindowSubclass(combo, Some(procedure), id);
             }
             _ => (),
@@ -201,15 +206,9 @@ unsafe extern "system" fn procedure(
         let result = DefSubclassProc(combo, message, wparam, lparam);
         if matches!(
             message,
-            WM_MOUSEMOVE
-                | WM_MOUSELEAVE
-                | WM_LBUTTONDOWN
-                | WM_LBUTTONUP
-                | CB_SHOWDROPDOWN
-                | WM_COMMAND
-                | WM_ENABLE
+            WM_LBUTTONDOWN | WM_LBUTTONUP | CB_SHOWDROPDOWN | WM_COMMAND | WM_ENABLE
         ) {
-            let _ = InvalidateRect(Some(combo), None, false);
+            crate::repaint::control(combo);
         }
         result
     }
@@ -220,16 +219,12 @@ pub fn list_item(draw: &DRAWITEMSTRUCT) -> LRESULT {
     let window = draw.hwndItem;
     let selected = draw.itemState.0 & ODS_SELECTED.0 != 0;
     let disabled = draw.itemState.0 & ODS_DISABLED.0 != 0;
-    unsafe {
-        appearance::fill(
-            draw.hDC,
-            &draw.rcItem,
-            if selected {
-                palette.selection
-            } else {
-                palette.editor
-            },
-        );
+    let background = if selected {
+        palette.selection
+    } else {
+        palette.editor
+    };
+    chrome_paint::buffered(draw.hDC, &draw.rcItem, background, |dc| unsafe {
         if draw.itemID != u32::MAX {
             let index = Some(WPARAM(draw.itemID as usize));
             let length = SendMessageW(window, CB_GETLBTEXTLEN, index, None).0;
@@ -241,11 +236,11 @@ pub fn list_item(draw: &DRAWITEMSTRUCT) -> LRESULT {
                     index,
                     Some(LPARAM(label.as_mut_ptr() as isize)),
                 );
-                let saved = SaveDC(draw.hDC);
-                SelectObject(draw.hDC, chrome::font(window, false));
-                SetBkMode(draw.hDC, TRANSPARENT);
+                let saved = SaveDC(dc);
+                SelectObject(dc, chrome::font(window, false));
+                SetBkMode(dc, TRANSPARENT);
                 SetTextColor(
-                    draw.hDC,
+                    dc,
                     (if disabled {
                         palette.muted
                     } else if selected {
@@ -262,15 +257,15 @@ pub fn list_item(draw: &DRAWITEMSTRUCT) -> LRESULT {
                     ..draw.rcItem
                 };
                 DrawTextW(
-                    draw.hDC,
+                    dc,
                     &mut label[..length as usize],
                     &mut rect,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                let _ = RestoreDC(draw.hDC, saved);
+                let _ = RestoreDC(dc, saved);
             }
         }
-    }
+    });
     LRESULT(1)
 }
 
@@ -284,19 +279,7 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
         font.family
     });
     let family = wide(OsStr::new(family));
-    unsafe {
-        let memory = CreateCompatibleDC(Some(draw.hDC));
-        let width = rc.right - rc.left;
-        let height = rc.bottom - rc.top;
-        let bitmap = CreateCompatibleBitmap(draw.hDC, width, height);
-        let buffered = !memory.is_invalid() && !bitmap.is_invalid();
-        let dc = if buffered { memory } else { draw.hDC };
-        let buffer_saved = SaveDC(dc);
-        if buffered {
-            SelectObject(dc, bitmap.into());
-            let _ = SetViewportOrgEx(dc, -rc.left, -rc.top, None);
-        }
-        appearance::fill(dc, &rc, palette.chrome);
+    chrome_paint::buffered(draw.hDC, &rc, palette.chrome, |dc| unsafe {
         chrome_paint::rounded(
             dc,
             &rc,
@@ -371,26 +354,6 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
         if !sample.is_invalid() {
             let _ = DeleteObject(sample.into());
         }
-        if buffered {
-            let _ = BitBlt(
-                draw.hDC,
-                rc.left,
-                rc.top,
-                width,
-                height,
-                Some(dc),
-                rc.left,
-                rc.top,
-                SRCCOPY,
-            );
-        }
-        let _ = RestoreDC(dc, buffer_saved);
-        if !bitmap.is_invalid() {
-            let _ = DeleteObject(bitmap.into());
-        }
-        if !memory.is_invalid() {
-            let _ = DeleteDC(memory);
-        }
-    }
+    });
     LRESULT(1)
 }

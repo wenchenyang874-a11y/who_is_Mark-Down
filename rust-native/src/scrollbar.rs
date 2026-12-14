@@ -87,9 +87,12 @@ impl Hover {
 thread_local! {
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
     static HOVER: RefCell<HashMap<usize, Hover>> = RefCell::new(HashMap::new());
+    // A tree repaints on each row-hover tick. Only its scroll metrics and
+    // identity can change the thumb when the rail itself has not moved.
+    static SIDEBAR_RANGE: Cell<Option<(HWND, HWND, Range)>> = const { Cell::new(None) };
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Range {
     start: usize,
     max: usize,
@@ -170,9 +173,7 @@ fn set(source: Source, position: usize) {
 }
 
 pub fn refresh(rail: HWND) {
-    unsafe {
-        let _ = InvalidateRect(Some(rail), None, false);
-    }
+    crate::repaint::control(rail);
 }
 
 fn scroll_key(source: Source, key: usize) {
@@ -215,12 +216,15 @@ pub fn sync_sidebar(host: HWND, tree: Option<HWND>, raise: bool) {
                 && rect.right > origin.x + client.right
         });
         let Some(tree) = visible else {
+            SIDEBAR_RANGE.set(None);
             if IsWindowVisible(rail).as_bool() {
                 let _ = ShowWindow(rail, SW_HIDE);
             }
             return;
         };
-        SetWindowLongPtrW(rail, GWLP_USERDATA, tree.0 as isize);
+        if GetWindowLongPtrW(rail, GWLP_USERDATA) != tree.0 as isize {
+            SetWindowLongPtrW(rail, GWLP_USERDATA, tree.0 as isize);
+        }
         let height = rect.bottom - origin.y;
         let width = rect.right - origin.x - client.right;
         origin.x += client.right;
@@ -243,7 +247,10 @@ pub fn sync_sidebar(host: HWND, tree: Option<HWND>, raise: bool) {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        refresh(rail);
+        let state = Some((rail, tree, range(Source::Sidebar(tree))));
+        if SIDEBAR_RANGE.replace(state) != state || moved {
+            refresh(rail);
+        }
     }
 }
 
@@ -411,7 +418,7 @@ pub unsafe extern "system" fn proc(
                         post
                     });
                     refresh(window);
-                    let _ = UpdateWindow(window);
+                    crate::repaint::flush(window);
                     if post && PostMessageW(Some(window), APPLY_DRAG, WPARAM(0), LPARAM(0)).is_err()
                     {
                         apply_drag(window);
@@ -489,6 +496,12 @@ pub unsafe extern "system" fn proc(
                     }
                 });
                 if msg == WM_NCDESTROY {
+                    if SIDEBAR_RANGE
+                        .get()
+                        .is_some_and(|(rail, _, _)| rail == window)
+                    {
+                        SIDEBAR_RANGE.set(None);
+                    }
                     let _ = KillTimer(Some(window), HOVER_TIMER);
                     HOVER.with_borrow_mut(|states| {
                         states.remove(&(window.0 as usize));
@@ -516,4 +529,75 @@ pub unsafe extern "system" fn proc(
         }
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{Win32::UI::Controls::SetScrollInfo, core::w};
+
+    #[test]
+    fn unchanged_tree_paint_does_not_invalidate_its_rail() {
+        unsafe {
+            // Offscreen native children exercise the actual window update region.
+            // They never receive focus, capture, or desktop input.
+            let host = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                220,
+                260,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = |style, id| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    None,
+                    WS_CHILD | WS_VISIBLE | style,
+                    0,
+                    0,
+                    200,
+                    240,
+                    Some(host),
+                    Some(HMENU(id as *mut _)),
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let tree = child(WS_VSCROLL, 1);
+            let rail = child(WINDOW_STYLE(0), SIDEBAR);
+            let mut scroll = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMax: 200,
+                nPage: 20,
+                ..Default::default()
+            };
+            SetScrollInfo(tree, SB_VERT, &scroll, true);
+            sync_sidebar(host, Some(tree), true);
+            let _ = ValidateRect(Some(rail), None);
+            sync_sidebar(host, Some(tree), false);
+            let redundant = GetUpdateRect(rail, None, false).as_bool();
+            let _ = ValidateRect(Some(rail), None);
+            scroll.nPos = 75;
+            SetScrollInfo(tree, SB_VERT, &scroll, true);
+            sync_sidebar(host, Some(tree), false);
+            let scrolled = GetUpdateRect(rail, None, false).as_bool();
+            DestroyWindow(host).unwrap();
+            assert!(
+                !redundant,
+                "a stationary thumb was invalidated by the tree repaint"
+            );
+            assert!(scrolled, "scrolling must update the thumb");
+        }
+    }
 }

@@ -1,14 +1,11 @@
-use std::{
-    ffi::OsStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -17,15 +14,15 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, Result, w},
+    core::{Result, w},
 };
 
 use crate::{
     Geometry,
     app::{self, APP},
     editor, layout,
+    repaint::text as set_text,
     search::{Action, Outcome, Request},
-    wide,
 };
 
 pub const TIMER: usize = 3;
@@ -95,6 +92,7 @@ impl Controls {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(0)),
             );
+            crate::appearance::initialize_child(window, style);
             children.push(window);
             Ok::<_, windows::core::Error>(window)
         };
@@ -197,16 +195,18 @@ impl Controls {
     }
 
     pub fn arrange(self, area: &Geometry, x: i32, y: i32, width: i32, mode: Option<Mode>) -> i32 {
+        // A sidebar layout also visits this bar. Commit only changed children
+        // together, so unrelated tab changes cannot repaint the search fields.
+        let mut placements = Vec::with_capacity(9);
         let Some(mode) = mode else {
             for control in self
                 .tab_order(Mode::Replace)
                 .into_iter()
                 .chain([self.count])
             {
-                unsafe {
-                    let _ = ShowWindow(control, SW_HIDE);
-                }
+                placements.push((control, RECT::default(), false));
             }
+            crate::placement::batch(&placements);
             return 0;
         };
         let dip = |value| area.scale(value);
@@ -217,9 +217,17 @@ impl Controls {
         let mut left = x + inset;
         let right = x + width - inset;
         let gap = dip(4);
-        let place = |control, x, y, width: i32| unsafe {
-            let _ = MoveWindow(control, x, y, width.max(1), dip(25), true);
-            let _ = ShowWindow(control, SW_SHOWNOACTIVATE);
+        let mut place = |control, x, y, width: i32| {
+            placements.push((
+                control,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + width.max(1),
+                    bottom: y + dip(25),
+                },
+                true,
+            ));
         };
         let button_total = dip(46) * 2 + dip(78) + gap * 3;
         let close_width = dip(38);
@@ -272,11 +280,10 @@ impl Controls {
             place(self.replace_all, right - dip(75), content_top, dip(75));
         } else {
             for control in [self.value, self.replace, self.replace_all] {
-                unsafe {
-                    let _ = ShowWindow(control, SW_HIDE);
-                }
+                placements.push((control, RECT::default(), false));
             }
         }
+        crate::placement::batch(&placements);
         row * (1 + i32::from(compact) + i32::from(mode == Mode::Replace))
     }
 }
@@ -552,9 +559,50 @@ fn text(window: HWND) -> String {
     }
 }
 
-fn set_text(window: HWND, value: &str) {
-    let value = wide(OsStr::new(value));
-    unsafe {
-        let _ = SetWindowTextW(window, PCWSTR(value.as_ptr()));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+
+    #[test]
+    fn find_buttons_follow_shared_input_and_skip_redundant_layout() {
+        unsafe {
+            let host = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+                -30000,
+                -30000,
+                640,
+                220,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let bar = Controls::new(host).unwrap();
+            let area = Geometry::of(host).unwrap();
+            for (width, mode) in [(560, Mode::Find), (310, Mode::Replace), (560, Mode::Find)] {
+                bar.arrange(&area, 0, 0, width, Some(mode));
+                assert_eq!(IsWindowVisible(bar.value).as_bool(), mode == Mode::Replace);
+                let _ = ValidateRect(Some(bar.next), None);
+                bar.arrange(&area, 0, 0, width, Some(mode));
+                assert!(!GetUpdateRect(bar.next, None, false).as_bool());
+            }
+            let point = LPARAM((8 << 16) | 8);
+            SendMessageW(bar.next, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(point));
+            let pressed = SendMessageW(bar.next, BM_GETSTATE, None, None).0 & 4 != 0;
+            SendMessageW(bar.next, WM_CANCELMODE, None, None);
+            bar.arrange(&area, 0, 0, 560, None);
+            assert!(!IsWindowVisible(bar.next).as_bool());
+            crate::placement::forget_children(host);
+            DestroyWindow(host).unwrap();
+            assert!(
+                pressed,
+                "find buttons must use the common second-press path"
+            );
+        }
     }
 }

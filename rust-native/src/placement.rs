@@ -193,6 +193,17 @@ pub fn forget_control(control: HWND) {
     });
 }
 
+/// Descendant handles may be reused after a modeless window is closed.
+pub fn forget_children(parent: HWND) {
+    unsafe {
+        let mut child = GetWindow(parent, GW_CHILD).ok();
+        while let Some(control) = child {
+            forget_control(control);
+            child = GetWindow(control, GW_HWNDNEXT).ok();
+        }
+    }
+}
+
 /// Drops every remembered slot. A host window's child handles can be recycled
 /// by a later window, so the cache must not outlive the window that filled it.
 pub fn forget() {

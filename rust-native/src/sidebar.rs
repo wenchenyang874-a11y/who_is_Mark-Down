@@ -541,7 +541,7 @@ fn repaint_row(tree: HWND, row: HTREEITEM) {
             area.top = area.top.max(bounds.top);
             area.bottom = area.bottom.min(bounds.bottom);
             if area.top < area.bottom {
-                let _ = InvalidateRect(Some(tree), Some(&area), false);
+                crate::repaint::row(tree, &area);
             }
         }
     }
@@ -1040,9 +1040,7 @@ pub fn update_outline(revision: u64, headings: &[Heading]) {
         state.outline = next_outline;
         state.following = None;
         handle(tree, WM_SETREDRAW, 1, 0);
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(tree), None, false);
-        }
+        crate::repaint::control(tree);
     });
 }
 

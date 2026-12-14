@@ -17,6 +17,7 @@ import argparse
 import ctypes as ct
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes as w
 from pathlib import Path
 
@@ -28,7 +29,7 @@ from smoke import USER32, matching_window, wait_until
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "首屏.md"
 APPEARANCE = "WimdAppearance"
 FIND = 170
-FIND_CLOSE = 171
+FIND_CLOSE = 185
 APPEARANCE_COMMAND = 129
 SIDEBAR_PANEL = 157
 FIRST_CARD = 450
@@ -42,6 +43,10 @@ user32.ReleaseDC.argtypes = (w.HWND, w.HDC)
 user32.GetWindowRect.argtypes = (w.HWND, ct.POINTER(w.RECT))
 user32.GetDlgItem.argtypes = (w.HWND, ct.c_int)
 user32.GetDlgItem.restype = w.HWND
+user32.WindowFromPoint.argtypes = (w.POINT,)
+user32.WindowFromPoint.restype = w.HWND
+user32.GetAncestor.argtypes = (w.HWND, w.UINT)
+user32.GetAncestor.restype = w.HWND
 user32.SetForegroundWindow.argtypes = (w.HWND,)
 user32.PostMessageW.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 user32.SetCursorPos.argtypes = (ct.c_int, ct.c_int)
@@ -80,6 +85,7 @@ def grab(box):
     previous = gdi32.SelectObject(memory, bitmap)
     try:
         assert gdi32.BitBlt(memory, 0, 0, width, height, screen, left, top, SRCCOPY)
+        gdi32.SelectObject(memory, previous)
         info = BitmapInfo(ct.sizeof(BitmapInfo), width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
         buffer = ct.create_string_buffer(width * height * 4)
         assert gdi32.GetDIBits(memory, bitmap, 0, height, buffer, ct.byref(info), 0) == height
@@ -119,37 +125,59 @@ def box_of(control):
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
-def sample(box, lead, action, tail):
+def owns_point(window, x, y):
+    return user32.GetAncestor(user32.WindowFromPoint(w.POINT(x, y)), 2) == window
+
+
+def visible_box(window, box):
+    x, y, width, height = box
+    return width > 4 and height > 4 and all(
+        owns_point(window, px, py)
+        for px in (x + 2, x + width - 3)
+        for py in (y + 2, y + height - 3)
+    ) and owns_point(window, x + width // 2, y + height // 2)
+
+
+def sample(read, action, lead=0.24, tail=0.24):
+    """Timestamp each screen read while input runs on another thread."""
+    def interact():
+        time.sleep(lead)
+        start = time.perf_counter()
+        action()
+        return start, time.perf_counter()
+
     frames = []
-    started = time.perf_counter()
-    while time.perf_counter() - started < lead:
-        frames.append(grab(box))
-    action()
-    mark = len(frames)
-    while time.perf_counter() - started < lead + tail:
-        frames.append(grab(box))
-    return frames, mark
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(interact)
+        interval = None
+        while interval is None or time.perf_counter() < interval[1] + tail:
+            before = time.perf_counter()
+            value = read()
+            after = time.perf_counter()
+            if value is not None:
+                frames.append((before, after, value))
+            if interval is None and task.done():
+                interval = task.result()
+            time.sleep(0.006)
+    start, end = interval
+    if not any(start <= a <= b <= end for a, b, _ in frames):
+        raise RuntimeError("No unobscured screen frame during the action")
+    return frames, start, end
 
 
-def report(label, frames, mark, output, box):
-    base = background(frames[-1])
-    values = [content(pixels, base) for pixels in frames]
-    settled = values[mark:]
-    steady = statistics.median(settled) if settled else 0
-    # A flash is a frame that loses most of its content relative to the state it
-    # sits in, with real content on both sides.
-    flashes = []
-    for index in range(1, len(values) - 1):
-        neighbours = max(values[index - 1], values[index + 1])
-        if neighbours > steady * 0.35 and values[index] < neighbours * 0.55:
-            flashes.append((index, values[index], neighbours))
-    print(
-        f"{label}: frames={len(frames)} steady={steady:.0f} "
-        f"min_after_action={min(settled) if settled else 0} flashes={len(flashes)}"
-    )
-    for index, value, neighbours in flashes[:6]:
-        print(f"  frame {index}: content={value} neighbours={neighbours}")
-        Image.frombytes("RGB", (box[2], box[3]), frames[index], "raw", "BGRX").save(
+def report(label, frames, start, end, output, box):
+    base = background(frames[-1][2])
+    values = [content(pixels, base) for _, _, pixels in frames]
+    before = [v for v, (_, b, _) in zip(values, frames) if b < start]
+    after = [v for v, (a, _, _) in zip(values, frames) if a > end]
+    if not before or not after or min(statistics.median(before), statistics.median(after)) < 12:
+        raise RuntimeError(f"{label}: missing stable control content before or after input")
+    steady = min(statistics.median(before), statistics.median(after))
+    flashes = [i for i, v in enumerate(values) if v < steady * 0.4]
+    during = sum(start <= a <= b <= end for a, b, _ in frames)
+    print(f"{label}: frames={len(frames)} during={during} steady={steady:.0f} flashes={len(flashes)}")
+    for index in flashes[:6]:
+        Image.frombytes("RGB", (box[2], box[3]), frames[index][2], "raw", "BGRX").save(
             output / f"{label}-flash-{index}.png"
         )
     return len(flashes)
@@ -193,8 +221,7 @@ def main():
                     )
                     time.sleep(0.02)
 
-            frames, mark = sample(box, 0.30, sweep, 0.70)
-            report("card", frames, mark, output, box)
+            owner, label, action = settings, "card", sweep
         elif args.button:
             button = user32.GetDlgItem(host, FIND)
             box = box_of(button)
@@ -203,13 +230,15 @@ def main():
                 # Two presses: the second one re-opens the bar after the first
                 # click's own repaint has settled.
                 for _ in range(2):
-                    user32.SetCursorPos(box[0] + box[2] // 2, box[1] + box[3] // 2)
+                    point = w.POINT(box[0] + box[2] // 2, box[1] + box[3] // 2)
+                    if user32.WindowFromPoint(point) != button:
+                        raise RuntimeError("Find button is obscured")
+                    user32.SetCursorPos(point.x, point.y)
                     user32.mouse_event(LEFTDOWN, 0, 0, 0, None)
                     user32.mouse_event(LEFTUP, 0, 0, 0, None)
                     time.sleep(0.22)
 
-            frames, mark = sample(box, 0.30, click, 0.80)
-            report("button", frames, mark, output, box)
+            owner, label, action = host, "button", click
         else:
             box = box_of(user32.GetDlgItem(host, SIDEBAR_PANEL))
 
@@ -218,8 +247,14 @@ def main():
                 time.sleep(0.30)
                 command(host, FIND_CLOSE)
 
-            frames, mark = sample(box, 0.30, toggle, 0.80)
-            report("sidebar", frames, mark, output, box)
+            owner, label, action = host, "sidebar", toggle
+
+        def read():
+            if not visible_box(owner, box):
+                raise RuntimeError(f"{label}: obscured capture rectangle")
+            return grab(box)
+
+        return int(report(label, *sample(read, action), output, box) != 0)
     finally:
         USER32.PostMessageW(host, 0x0010, 0, 0)
         try:
@@ -230,4 +265,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

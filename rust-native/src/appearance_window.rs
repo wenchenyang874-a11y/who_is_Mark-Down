@@ -1,6 +1,11 @@
 //! The modeless native appearance window and its unapplied choices.
 
-use std::{cell::RefCell, collections::HashSet, ffi::OsStr};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    ffi::OsStr,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
@@ -29,7 +34,9 @@ use windows::{
 use crate::{
     app,
     appearance::{self, Appearance, Font, Theme},
-    appearance_fields, background, chrome, dialog, fonts, placement, wide,
+    appearance_fields, background, chrome, dialog, fonts, placement,
+    repaint::text,
+    wide,
 };
 
 const CLASS: PCWSTR = w!("WimdAppearance");
@@ -55,6 +62,8 @@ const BG_UNIT: usize = 422;
 const EDITOR_SAMPLE: usize = 423;
 const PREVIEW_SAMPLE: usize = 424;
 const FIRST_PAGE: usize = 430;
+const SAVE_PROGRESS_TIMER: usize = 1;
+const SAVE_PROGRESS_DELAY: Duration = Duration::from_millis(200);
 const PAGES: [PCWSTR; 3] = [w!("主题"), w!("字体"), w!("预览背景")];
 const FIRST_CARD: usize = 450;
 const FIELDS: [usize; 11] = [
@@ -97,7 +106,7 @@ struct State {
     window: HWND,
     theme: Theme,
     fonts: Vec<FontChoice>,
-    pending: bool,
+    pending: Option<Instant>,
     page: usize,
     scroll: [i32; 3],
     background: background::Edit,
@@ -114,6 +123,17 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
         }
         return Ok(());
     }
+    let window = create(owner, &draft)?;
+    unsafe {
+        let _ = ShowWindow(window, SW_SHOW);
+        if let Some(card) = card_id(draft.theme).and_then(|id| item(window, id)) {
+            let _ = SetFocus(Some(card));
+        }
+    }
+    Ok(())
+}
+
+fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
     let mut choices = fonts::BUNDLED
         .iter()
         .map(|font| FontChoice::new(font.id, format!("{}（内置）", font.label), font.family))
@@ -203,6 +223,7 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 Some(instance.into()),
                 None,
             )
+            .inspect(|&child| appearance::initialize_child(child, style))
         };
         let controls = (|| {
             for (id, title) in [
@@ -218,18 +239,16 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 child(w!("STATIC"), title, id, WINDOW_STYLE(0))?;
             }
             for (index, title) in PAGES.into_iter().enumerate() {
-                let tab = child(w!("BUTTON"), title, FIRST_PAGE + index, appearance::BUTTON)?;
-                appearance::watch_button(tab);
+                child(w!("BUTTON"), title, FIRST_PAGE + index, appearance::BUTTON)?;
             }
             for (index, theme) in Theme::ALL.into_iter().enumerate() {
                 let label = wide(OsStr::new(theme.label()));
-                let item = child(
+                child(
                     w!("BUTTON"),
                     PCWSTR(label.as_ptr()),
                     FIRST_CARD + index,
                     appearance::BUTTON,
                 )?;
-                appearance::watch_button(item);
             }
             for id in [EDITOR_FONT, PREVIEW_FONT, EDITOR_SIZE, PREVIEW_SIZE] {
                 let numeric = matches!(id, EDITOR_SIZE | PREVIEW_SIZE);
@@ -270,7 +289,6 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 (CANCEL, w!("取消")),
             ] {
                 let button = child(w!("BUTTON"), title, id, appearance::BUTTON)?;
-                appearance::watch_button(button);
                 appearance::set_button_role(
                     button,
                     if id == SAVE {
@@ -298,7 +316,7 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
                 window,
                 theme: draft.theme,
                 fonts: choices,
-                pending: false,
+                pending: None,
                 page: 0,
                 scroll: [0; 3],
                 background: background::Edit::Keep,
@@ -307,14 +325,10 @@ pub fn show(owner: HWND, draft: Appearance) -> Result<()> {
             })
         });
         apply_fonts(window);
-        sync(window, &draft);
+        sync(window, draft);
         layout(window);
         appearance::window_frame(window);
-        let _ = ShowWindow(window, SW_SHOW);
-        if let Some(card) = card_id(draft.theme).and_then(|id| item(window, id)) {
-            let _ = SetFocus(Some(card));
-        }
-        Ok(())
+        Ok(window)
     }
 }
 
@@ -323,7 +337,7 @@ pub(crate) fn window() -> Option<HWND> {
 }
 
 fn saving() -> bool {
-    STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.pending))
+    STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.pending.is_some()))
 }
 fn dpi(window: HWND) -> i32 {
     unsafe { GetDpiForWindow(window) }.max(96) as i32
@@ -334,14 +348,6 @@ fn px(dips: i32, dpi: i32) -> i32 {
 
 fn item(window: HWND, id: usize) -> Option<HWND> {
     unsafe { GetDlgItem(Some(window), id as i32) }.ok()
-}
-
-fn text(control: HWND, value: &str) {
-    if read_text(control) == value {
-        return;
-    }
-    let value = wide(OsStr::new(value));
-    let _ = unsafe { SetWindowTextW(control, PCWSTR(value.as_ptr())) };
 }
 
 fn status(window: HWND, message: &str) {
@@ -371,9 +377,7 @@ fn set_theme(window: HWND, theme: Theme) {
     let Some(old) = old else { return };
     for id in [old, theme].into_iter().filter_map(card_id) {
         if let Some(control) = item(window, id) {
-            unsafe {
-                let _ = InvalidateRect(Some(control), None, false);
-            }
+            crate::repaint::control(control);
         }
     }
 }
@@ -595,37 +599,19 @@ fn layout(window: HWND) -> Option<RECT> {
 fn select_page(window: HWND, page: usize) {
     let old = STATE.with_borrow(|slot| {
         slot.as_ref()
-            .filter(|state| state.page != page && !state.pending)
+            .filter(|state| state.page != page && state.pending.is_none())
             .map(|state| state.page)
     });
     let Some(old) = old else { return };
-    // Win32 can present separate child paints while a page is being built.
-    // Retain the complete old client before changing either tab or page.
-    let frame = crate::theme_frame::ThemeFrame::begin_page(window);
-    STATE.with_borrow_mut(|slot| {
-        if let Some(state) = slot.as_mut() {
-            state.page = page;
-        }
-    });
-    let dirty = layout(window);
-    unsafe {
-        if let Some(dirty) = dirty {
-            let _ = RedrawWindow(
-                Some(window),
-                Some(&dirty),
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
-        }
-        for tab in [old, page] {
-            if let Some(control) = item(window, FIRST_PAGE + tab) {
-                let _ = UpdateWindow(control);
+    let tabs = [old, page].map(|index| item(window, FIRST_PAGE + index));
+    crate::repaint::page(window, tabs, || {
+        STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot.as_mut() {
+                state.page = page;
             }
-        }
-    }
-    if let Some(frame) = frame {
-        frame.present_page();
-    }
+        });
+        layout(window)
+    });
 }
 
 fn choose_background(window: HWND) {
@@ -651,7 +637,7 @@ fn choose_background(window: HWND) {
 
 fn set_background(window: HWND, edit: background::Edit, label: &str) {
     STATE.with_borrow_mut(|slot| {
-        if let Some(state) = slot.as_mut().filter(|state| !state.pending) {
+        if let Some(state) = slot.as_mut().filter(|state| state.pending.is_none()) {
             state.background = edit;
         }
     });
@@ -814,7 +800,7 @@ fn update_combo(window: HWND, id: usize, query: &str, choice: Option<usize>) {
     let pattern = query.trim().to_lowercase();
     let list = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
-        if state.syncing || state.pending {
+        if state.syncing || state.pending.is_some() {
             return None;
         }
         state.syncing = true;
@@ -907,7 +893,7 @@ fn font_points(control: HWND) -> Option<u16> {
 
 fn refresh_sample(window: HWND, id: usize) {
     if let Some(control) = item(window, id) {
-        let _ = unsafe { InvalidateRect(Some(control), None, false) };
+        crate::repaint::control(control);
     }
 }
 
@@ -937,7 +923,7 @@ fn paint_sample(window: HWND, draw: &DRAWITEMSTRUCT, editor: bool) -> LRESULT {
 fn submit(window: HWND, close: bool) {
     let theme = STATE.with_borrow(|slot| {
         slot.as_ref()
-            .filter(|state| !state.pending)
+            .filter(|state| state.pending.is_none())
             .map(|state| state.theme)
     });
     let Some(theme) = theme else {
@@ -988,23 +974,31 @@ fn submit(window: HWND, close: bool) {
         .with_borrow(|slot| slot.as_ref().map(|state| state.background.clone()))
         .unwrap_or_default();
     if app::request_appearance(draft, background, close) {
-        STATE.with_borrow_mut(|slot| {
-            if let Some(state) = slot.as_mut() {
-                state.pending = true;
-            }
-        });
-        enable_actions(window, false);
-        status(window, "正在应用外观…");
+        begin_save(window);
     } else {
         status(window, "当前设置目录不可用。");
     }
 }
 
-fn enable_actions(window: HWND, enabled: bool) {
-    for id in [APPLY, SAVE, CANCEL] {
-        if let Some(control) = item(window, id) {
-            let _ = unsafe { EnableWindow(control, enabled) };
+fn begin_save(window: HWND) {
+    STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            state.pending = Some(Instant::now());
         }
+    });
+    // Disabling every footer button on each save published a neutral Save
+    // button between two identical accent frames. The pending operation
+    // guards the draft; only a perceptibly slow write needs progress text.
+    if unsafe {
+        SetTimer(
+            Some(window),
+            SAVE_PROGRESS_TIMER,
+            SAVE_PROGRESS_DELAY.as_millis() as u32,
+            None,
+        )
+    } == 0
+    {
+        status(window, "正在应用外观…");
     }
 }
 
@@ -1012,13 +1006,14 @@ pub fn completed(value: std::result::Result<Appearance, &crate::document::Failur
     let Some(window) = window() else {
         return;
     };
+    let _ = unsafe { KillTimer(Some(window), SAVE_PROGRESS_TIMER) };
     if value.is_ok() && close {
         let _ = unsafe { DestroyWindow(window) };
         return;
     }
     STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
-            state.pending = false;
+            state.pending = None;
         }
     });
     match value {
@@ -1031,10 +1026,6 @@ pub fn completed(value: std::result::Result<Appearance, &crate::document::Failur
             status(window, "无法导入背景。请检查图片格式、文件大小和读取权限。");
         }
         Err(_) => status(window, "无法保存外观，请查看诊断日志后重试。"),
-    }
-    enable_actions(window, true);
-    if let Some(button) = item(window, if close { SAVE } else { APPLY }) {
-        let _ = unsafe { SetFocus(Some(button)) };
     }
 }
 
@@ -1059,19 +1050,6 @@ fn license(window: HWND) {
         }
     }
     status(window, "无法打开随包字体许可说明。");
-}
-
-pub fn recolor() {
-    if let Some(window) = window() {
-        unsafe {
-            let _ = RedrawWindow(
-                Some(window),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
-            );
-        }
-    }
 }
 
 fn reveal(window: HWND) {
@@ -1104,15 +1082,22 @@ pub fn message(message: &MSG) -> bool {
     if message.hwnd != window && !unsafe { IsChild(window, message.hwnd).as_bool() } {
         return false;
     }
-    // Freeze input while saving without disabling and repainting every field
-    // and theme card. The footer alone displays the pending state.
-    if saving()
-        && matches!(message.message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST)
-    {
-        return true;
+    let id = unsafe { GetDlgCtrlID(message.hwnd) } as usize;
+    // Keep editing frozen, but let the actual buttons track hover, release
+    // capture and accept a close request while the worker owns the draft.
+    if saving() {
+        if message.message == WM_KEYDOWN && message.wParam.0 == 0x1b {
+            app::close_after_appearance_save();
+            return true;
+        }
+        if !matches!(id, APPLY | SAVE | CANCEL)
+            && message.message != WM_MOUSEMOVE
+            && matches!(message.message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST)
+        {
+            return true;
+        }
     }
-    let id = unsafe { GetDlgCtrlID(message.hwnd) };
-    if message.message == WM_KEYDOWN && card(id as usize).is_some() {
+    if message.message == WM_KEYDOWN && card(id).is_some() {
         let columns = columns(client(window).right, dpi(window)) as isize;
         let delta = match message.wParam.0 {
             0x25 => -1,
@@ -1147,6 +1132,18 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_TIMER if wparam.0 == SAVE_PROGRESS_TIMER => {
+                // KillTimer does not remove an already queued WM_TIMER. Check
+                // the start of this save before displaying a previous timer's progress.
+                if STATE.with_borrow(|slot| {
+                    slot.as_ref()
+                        .and_then(|s| s.pending)
+                        .is_some_and(|start| start.elapsed() >= SAVE_PROGRESS_DELAY)
+                }) {
+                    let _ = KillTimer(Some(window), SAVE_PROGRESS_TIMER);
+                    status(window, "正在应用外观…");
+                }
+            }
             WM_DRAWITEM => {
                 if lparam.0 == 0 {
                     return LRESULT(0);
@@ -1228,11 +1225,19 @@ unsafe extern "system" fn procedure(
                 -i32::from((wparam.0 >> 16) as i16) * px(42, dpi(window)) / 120,
             ),
             WM_COMMAND => {
-                if saving() {
-                    return LRESULT(0);
-                }
                 let id = wparam.0 & 0xffff;
                 let notification = (wparam.0 >> 16) as u32;
+                // Owner-drawn buttons can also notify on double-click (down).
+                // Only activation may persist the draft or destroy the window.
+                if matches!(id, APPLY | SAVE | CANCEL) && notification != BN_CLICKED {
+                    return LRESULT(0);
+                }
+                if saving() {
+                    if matches!(id, SAVE | CANCEL) {
+                        app::close_after_appearance_save();
+                    }
+                    return LRESULT(0);
+                }
                 if matches!(id, EDITOR_FONT | PREVIEW_FONT)
                     && notification == CBN_EDITCHANGE
                     && let Some(combo) = item(window, id)
@@ -1264,7 +1269,7 @@ unsafe extern "system" fn procedure(
                         if matches!(notification, CBN_KILLFOCUS | CBN_CLOSEUP) {
                             appearance_fields::reset_edit_selection(control);
                         }
-                        let _ = InvalidateRect(Some(control), None, false);
+                        crate::repaint::control(control);
                     }
                 } else if let Some(theme) = card(id) {
                     set_theme(window, theme);
@@ -1277,23 +1282,21 @@ unsafe extern "system" fn procedure(
                         SAVE => submit(window, true),
                         LICENSE => license(window),
                         CANCEL => {
-                            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            let _ = DestroyWindow(window);
                         }
                         _ => (),
                     }
                 }
             }
             WM_CLOSE => {
-                if !STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.pending)) {
+                if saving() {
+                    app::close_after_appearance_save();
+                } else {
                     let _ = DestroyWindow(window);
                 }
             }
             WM_DESTROY => {
-                let mut child = GetWindow(window, GW_CHILD).ok();
-                while let Some(control) = child {
-                    placement::forget_control(control);
-                    child = GetWindow(control, GW_HWNDNEXT).ok();
-                }
+                placement::forget_children(window);
                 STATE.with_borrow_mut(Option::take);
                 crate::theme_frame::ThemeFrame::forget_page_device();
             }
@@ -1301,4 +1304,71 @@ unsafe extern "system" fn procedure(
         }
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_second_press_only_activates_on_release() {
+        let dialog = create(HWND::default(), &Appearance::default()).unwrap();
+        let apply = item(dialog, APPLY).unwrap();
+        let status = item(dialog, STATUS).unwrap();
+        let previous = read_text(status);
+        let point = LPARAM((10 << 16) | 10);
+        unsafe {
+            SendMessageW(apply, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(point));
+            let pressed = SendMessageW(apply, BM_GETSTATE, None, None).0 & 4 != 0;
+            let on_down = read_text(status);
+            SendMessageW(apply, WM_LBUTTONUP, None, Some(point));
+            // Without an App profile the submit handler reports this error,
+            // which lets us observe activation without touching any files.
+            let on_up = read_text(status);
+            DestroyWindow(dialog).unwrap();
+            assert!(pressed);
+            assert_eq!(on_down, previous);
+            assert_eq!(on_up, "当前设置目录不可用。");
+        }
+    }
+
+    #[test]
+    fn footer_stays_stable_during_fast_saves_and_recovers_from_failure() {
+        let draft = Appearance::default();
+        let dialog = create(HWND::default(), &draft).unwrap();
+        let status = item(dialog, STATUS).unwrap();
+        let buttons = [APPLY, SAVE, CANCEL].map(|id| item(dialog, id).unwrap());
+        for _ in 0..16 {
+            let previous = read_text(status);
+            begin_save(dialog);
+            assert!(saving());
+            assert!(
+                buttons
+                    .iter()
+                    .all(|button| unsafe { IsWindowEnabled(*button).as_bool() })
+            );
+            unsafe {
+                SendMessageW(dialog, WM_TIMER, Some(WPARAM(SAVE_PROGRESS_TIMER)), None);
+            }
+            assert_eq!(read_text(status), previous);
+            completed(Ok(draft.clone()), false);
+            assert!(!saving());
+        }
+        begin_save(dialog);
+        STATE.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().pending = Some(Instant::now() - SAVE_PROGRESS_DELAY);
+        });
+        unsafe {
+            SendMessageW(dialog, WM_TIMER, Some(WPARAM(SAVE_PROGRESS_TIMER)), None);
+        }
+        assert!(read_text(status).contains("正在"));
+        let failure =
+            crate::document::Failure::at("settings_lock", std::io::ErrorKind::WouldBlock.into());
+        completed(Err(&failure), true);
+        assert!(!saving());
+        assert!(read_text(status).contains("无法保存"));
+        begin_save(dialog);
+        completed(Ok(draft), true);
+        assert!(window().is_none());
+    }
 }

@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![deny(clippy::disallowed_methods)]
 
 mod app;
 mod appearance;
@@ -26,6 +27,7 @@ mod preview_assets;
 mod preview_selection;
 mod reader;
 mod remote_image;
+mod repaint;
 mod scrollbar;
 mod search;
 mod settings;
@@ -270,6 +272,7 @@ unsafe fn run(
                 Some(module.into()),
                 None,
             )
+            .inspect(|&child| appearance::initialize_child(child, flags))
         };
         let editor = child(w!("Scintilla"), w!("源文"), WS_TABSTOP | WS_CLIPSIBLINGS, 0)?;
         let preview = child(
@@ -369,22 +372,6 @@ unsafe fn run(
         sidebar::initialize(side);
         appearance::set_button_role(side.open_folder, appearance::ButtonRole::Quiet);
         appearance::set_button_role(side.toggle, appearance::ButtonRole::Quiet);
-        for item in [
-            editor_tab,
-            preview_tab,
-            split_tab,
-            menu_button,
-            open_button,
-            save_button,
-            find_button,
-            appearance_button,
-            side.workspace_tab,
-            side.recent_tab,
-            side.outline_tab,
-            side.toggle,
-        ] {
-            appearance::watch_button(item);
-        }
         appearance::set_button_role(open_button, appearance::ButtonRole::Primary);
         for item in [
             menu_button,
@@ -425,6 +412,7 @@ unsafe fn run(
         appearance::activate(appearance::resolve(appearance::Theme::System));
         appearance::window_frame(window.host);
         apply_window_palette(window);
+        let _ = repaint::palette(host, false);
         layout(host);
         let _ = ShowWindow(host, SW_SHOWNORMAL);
         APP.with_borrow(|slot| {
@@ -1003,7 +991,6 @@ fn layout_window(host: HWND, split_only: bool) {
             // A split drag leaves the toolbar, sidebar and footer in place. Commit
             // the pane geometry together and repaint the host and moved children.
             move_split_panes(&panes);
-            let repaint = RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW;
             for dirty in [
                 RECT {
                     left: header_start,
@@ -1018,11 +1005,11 @@ fn layout_window(host: HWND, split_only: bool) {
                     bottom: top + pane_height,
                 },
             ] {
-                let _ = RedrawWindow(Some(host), Some(&dirty), None, repaint | RDW_NOCHILDREN);
+                repaint::exposed(host, &dirty, true);
             }
             for (control, _, _, _, _, visible) in panes {
                 if visible {
-                    let _ = RedrawWindow(Some(control), None, None, repaint);
+                    repaint::moved_pane(control);
                 }
             }
             finish_pane_layout(window);
@@ -1078,12 +1065,7 @@ fn layout_window(host: HWND, split_only: bool) {
         }
         placement::report(moved, band.is_some());
         if let Some(dirty) = band {
-            let _ = RedrawWindow(
-                Some(host),
-                Some(&dirty),
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_NOCHILDREN,
-            );
+            repaint::exposed(host, &dirty, false);
         }
         position(
             window.status,
@@ -1457,12 +1439,6 @@ fn apply_window_palette(window: Window) {
                 SendMessageW(tree, message, None, Some(LPARAM(color.rgb().0 as isize)));
             }
         }
-        let _ = RedrawWindow(
-            Some(window.host),
-            None,
-            None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-        );
     }
 }
 
@@ -1603,7 +1579,7 @@ unsafe extern "system" fn splitter_proc(
                     }));
                 }
                 let _ = SetFocus(Some(window));
-                let _ = InvalidateRect(Some(window), None, false);
+                crate::repaint::control(window);
             }
             WM_LBUTTONUP | WM_CANCELMODE => {
                 if !is_sidebar {
@@ -1612,17 +1588,17 @@ unsafe extern "system" fn splitter_proc(
                 if GetCapture() == window {
                     let _ = ReleaseCapture();
                 }
-                let _ = InvalidateRect(Some(window), None, false);
+                crate::repaint::control(window);
             }
             WM_TIMER if !is_sidebar && wparam.0 == SPLIT_DRAG_TIMER => flush_split_drag(window),
             WM_CAPTURECHANGED => {
                 if !is_sidebar {
                     finish_split_drag(window, false);
                 }
-                let _ = InvalidateRect(Some(window), None, false);
+                crate::repaint::control(window);
             }
             WM_SIZE => {
-                let _ = InvalidateRect(Some(window), None, false);
+                crate::repaint::control(window);
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEMOVE if GetCapture() == window && wparam.0 & LEFT_BUTTON_HELD != 0 => {
@@ -1675,42 +1651,43 @@ unsafe extern "system" fn splitter_proc(
                 let dc = BeginPaint(window, &mut paint);
                 let mut area = RECT::default();
                 if GetClientRect(window, &mut area).is_ok() {
-                    FillRect(dc, &paint.rcPaint, appearance::brush(false));
-                    let middle = area.right / 2;
-                    let active =
-                        windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window;
-                    let line = RECT {
-                        left: middle,
-                        right: middle + 1 + i32::from(active),
-                        ..area
-                    };
                     let palette = appearance::current();
-                    let color = if active {
-                        palette.accent
-                    } else {
-                        palette.border.mix(palette.chrome, 48)
-                    };
-                    appearance::fill(dc, &line, color);
-                    let center = area.bottom / 2;
-                    let dpi = GetDpiForWindow(window).max(96) as i32;
-                    let grip = RECT {
-                        left: middle - dpi / 96,
-                        right: middle + 3 * dpi / 96,
-                        top: center - 14 * dpi / 96,
-                        bottom: center + 14 * dpi / 96,
-                    };
-                    chrome_paint::rounded(
-                        dc,
-                        &grip,
-                        2.0,
-                        dpi,
-                        if active {
+                    chrome_paint::buffered(dc, &area, palette.chrome, |dc| {
+                        let middle = area.right / 2;
+                        let active =
+                            windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window;
+                        let line = RECT {
+                            left: middle,
+                            right: middle + 1 + i32::from(active),
+                            ..area
+                        };
+                        let color = if active {
                             palette.accent
                         } else {
-                            palette.muted
-                        },
-                        None,
-                    );
+                            palette.border.mix(palette.chrome, 48)
+                        };
+                        appearance::fill(dc, &line, color);
+                        let center = area.bottom / 2;
+                        let dpi = GetDpiForWindow(window).max(96) as i32;
+                        let grip = RECT {
+                            left: middle - dpi / 96,
+                            right: middle + 3 * dpi / 96,
+                            top: center - 14 * dpi / 96,
+                            bottom: center + 14 * dpi / 96,
+                        };
+                        chrome_paint::rounded(
+                            dc,
+                            &grip,
+                            2.0,
+                            dpi,
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            },
+                            None,
+                        );
+                    });
                 }
                 let _ = EndPaint(window, &paint);
             }
@@ -1752,7 +1729,7 @@ unsafe extern "system" fn preview_proc(
                         app.preview_frame = preview::Frame::default();
                     }
                 });
-                let _ = InvalidateRect(Some(window), None, false);
+                crate::repaint::control(window);
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
@@ -1809,7 +1786,7 @@ unsafe extern "system" fn preview_proc(
                                 }
                                 viewport_changed = app.drawn_blocks != frame.count;
                                 if app.record_preview_geometry(&frame) {
-                                    let _ = InvalidateRect(Some(window), None, false);
+                                    crate::repaint::control(window);
                                 }
                                 app.drawn_blocks = frame.count;
                                 if app.drawn_pending != frame.assets_pending {

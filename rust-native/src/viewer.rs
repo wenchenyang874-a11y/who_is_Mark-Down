@@ -2,7 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsStr,
     path::PathBuf,
     sync::Arc,
 };
@@ -459,19 +458,6 @@ pub(crate) fn window() -> Option<HWND> {
     VIEWER.with_borrow(|state| state.as_ref().map(|viewer| viewer.window))
 }
 
-pub fn recolor() {
-    if let Some(window) = window() {
-        unsafe {
-            let _ = RedrawWindow(
-                Some(window),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-            );
-        }
-    }
-}
-
 fn save(format: SaveFormat) {
     if saving() {
         return;
@@ -596,14 +582,15 @@ fn refresh() {
                 if !enabled && GetFocus() == button {
                     let _ = SetFocus(Some(canvas));
                 }
-                let _ = EnableWindow(button, enabled);
+                if IsWindowEnabled(button).as_bool() != enabled {
+                    let _ = EnableWindow(button, enabled);
+                }
             }
         }
         if let Ok(status) = GetDlgItem(Some(window), STATUS as i32) {
-            let value = crate::wide(OsStr::new(&text));
-            let _ = SetWindowTextW(status, PCWSTR(value.as_ptr()));
+            crate::repaint::text(status, &text);
         }
-        let _ = InvalidateRect(Some(canvas), None, false);
+        crate::repaint::control(canvas);
     }
 }
 
@@ -681,11 +668,11 @@ fn create(owner: HWND, placement: PictureWindow) -> Result<(HWND, HWND)> {
                 Some(instance.into()),
                 None,
             )
+            .inspect(|&child| appearance::initialize_child(child, style))
         };
         let controls = (|| {
             for (id, name, _) in CONTROLS {
                 let control = create_control(w!("BUTTON"), name, id, appearance::BUTTON)?;
-                appearance::watch_button(control);
                 appearance::set_button_role(
                     control,
                     if id == FIT {
@@ -913,35 +900,41 @@ fn layout(window: HWND) {
     let area = client(window);
     let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
     let px = |units| units * dpi / 96;
+    let mut placements = Vec::with_capacity(CONTROLS.len() + 2);
+    let mut place = |id, left, top, width, height| {
+        if let Ok(child) = unsafe { GetDlgItem(Some(window), id as i32) } {
+            placements.push((
+                child,
+                RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                },
+                true,
+            ));
+        }
+    };
     let mut x = px(14);
-    unsafe {
-        for (id, _, width) in CONTROLS {
-            if let Ok(control) = GetDlgItem(Some(window), id as i32) {
-                let _ = MoveWindow(control, x, px(10), px(width), px(32), true);
-            }
-            x += px(width + 6);
-        }
-        if let Ok(status) = GetDlgItem(Some(window), STATUS as i32) {
-            let _ = MoveWindow(
-                status,
-                px(14),
-                (area.bottom - px(24)).max(px(51)),
-                (area.right - px(28)).max(0),
-                px(21),
-                true,
-            );
-        }
-        if let Ok(canvas) = GetDlgItem(Some(window), CANVAS as i32) {
-            let _ = MoveWindow(
-                canvas,
-                px(10),
-                px(51),
-                (area.right - px(20)).max(0),
-                (area.bottom - px(81)).max(0),
-                true,
-            );
-        }
+    for (id, _, width) in CONTROLS {
+        place(id, x, px(10), px(width), px(32));
+        x += px(width + 6);
     }
+    place(
+        STATUS,
+        px(14),
+        (area.bottom - px(24)).max(px(51)),
+        (area.right - px(28)).max(0),
+        px(21),
+    );
+    place(
+        CANVAS,
+        px(10),
+        px(51),
+        (area.right - px(20)).max(0),
+        (area.bottom - px(81)).max(0),
+    );
+    crate::placement::batch(&placements);
 }
 
 fn change_view(action: impl FnOnce(&mut Viewport, (f32, f32), (f32, f32))) {
@@ -1115,6 +1108,7 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
             WM_DESTROY => {
+                crate::placement::forget_children(window);
                 let viewer = VIEWER.with_borrow_mut(|state| {
                     if state.as_ref().is_some_and(|viewer| viewer.window == window) {
                         state.take()

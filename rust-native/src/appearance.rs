@@ -15,7 +15,7 @@ use windows::{
                 WM_MOUSELEAVE,
             },
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::GetCapture,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -700,18 +700,19 @@ pub const BUTTON_RADIUS: f32 = 6.0;
 /// Corner radius for the appearance page's self-drawn cards, in DIP.
 pub const CARD_RADIUS: f32 = 8.0;
 
-thread_local! {
-    /// Buttons whose pointer is currently inside. Owner-drawn appearance only
-    /// depends on "hovered or not", so a move inside the button needs no
-    /// repaint at all; invalidating on every `WM_MOUSEMOVE` repainted the whole
-    /// control dozens of times per second and made cards flicker.
-    static HOVERING: RefCell<std::collections::HashSet<usize>> =
-        RefCell::new(std::collections::HashSet::new());
-}
-
-pub fn watch_button(window: HWND) {
+// All shell child factories call this before exposing an owner-drawn button.
+pub fn initialize_child(window: HWND, style: WINDOW_STYLE) {
+    if style.0 & BS_TYPEMASK as u32 != BS_OWNERDRAW as u32 {
+        return;
+    }
     unsafe {
-        let _ = SetWindowSubclass(window, Some(button_mouse), 1, 0);
+        // Style bits overlap across Win32 classes. Check the real class and
+        // tolerate additional layout flags on future owner-drawn buttons.
+        let mut name = [0u16; 16];
+        let count = GetClassNameW(window, &mut name).max(0) as usize;
+        if String::from_utf16_lossy(&name[..count]).eq_ignore_ascii_case("button") {
+            let _ = SetWindowSubclass(window, Some(button_mouse), 1, 0);
+        }
     }
 }
 
@@ -734,32 +735,25 @@ unsafe extern "system" fn button_mouse(
                 // Native release can synchronously draw the button before a
                 // fresh move arrives. Reconcile the pointer before forwarding
                 // so an in-place release goes straight from pressed to hover.
-                let inside = hovered(window);
-                let changed = HOVERING.with_borrow_mut(|set| {
-                    if inside { set.insert(window.0 as usize) } else { set.remove(&(window.0 as usize)) }
-                });
-                if inside && (changed || message != WM_MOUSEMOVE) {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: window,
-                        ..Default::default()
-                    };
-                    let _ = TrackMouseEvent(&mut track);
-                }
-                if changed {
-                    let _ = InvalidateRect(Some(window), None, false);
-                }
+                crate::repaint::hover(window, hovered(window), message != WM_MOUSEMOVE);
             }
             BM_GETCHECK if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
                 return LRESULT(isize::from(GetWindowLongPtrW(window, GWLP_USERDATA) == 2));
             }
             WM_NCDESTROY => {
-                HOVERING.with_borrow_mut(|set| set.remove(&(window.0 as usize)));
+                crate::repaint::forget(window);
                 let _ = RemoveWindowSubclass(window, Some(button_mouse), 1);
             }
             _ => (),
         }
+        // Owner-drawn command buttons have no separate double-click action.
+        // Let the second press follow the same capture/release path as the
+        // first, so a fast second click cannot execute on mouse-down.
+        let message = if message == WM_LBUTTONDBLCLK {
+            WM_LBUTTONDOWN
+        } else {
+            message
+        };
         DefSubclassProc(window, message, wparam, lparam)
     }
 }
@@ -768,7 +762,7 @@ pub fn set_tab(window: HWND, active: bool) {
     unsafe {
         let previous = SetWindowLongPtrW(window, GWLP_USERDATA, if active { 2 } else { 1 });
         if (previous == 2) != active {
-            let _ = InvalidateRect(Some(window), None, false);
+            crate::repaint::control(window);
         }
     }
 }
@@ -832,8 +826,7 @@ fn hovered(window: HWND) -> bool {
         // capture or its page's child windows are exchanged. Keep a known
         // hover only while the physical pointer is still in this button.
         if GetCapture() != window
-            && !(GetParent(window).ok() == Some(hit)
-                && HOVERING.with_borrow(|set| set.contains(&(window.0 as usize))))
+            && !(GetParent(window).ok() == Some(hit) && crate::repaint::hot(window))
         {
             return false;
         }
@@ -939,7 +932,11 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let fill_color = if page_tab && !palette.high_contrast() && (pressed || hover) {
         // The mouse can be released before the new page is ready to commit.
         // Use the same hover tint on both sides of that selection change.
-        if pressed { palette.selection } else { palette.editor.mix(palette.accent, 26) }
+        if pressed {
+            palette.selection
+        } else {
+            palette.editor.mix(palette.accent, 26)
+        }
     } else if primary && !palette.high_contrast() {
         if pressed || hover {
             palette.accent.mix(palette.chrome, 12)

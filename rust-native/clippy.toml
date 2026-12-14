@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "windows::Win32::Graphics::Gdi::InvalidateRect", reason = "Use repaint::control or repaint::row to accumulate a local update without erasing." },
+    { path = "windows::Win32::Graphics::Gdi::RedrawWindow", reason = "Keep repaint scope and synchronous presentation in repaint.rs." },
+    { path = "windows::Win32::Graphics::Gdi::UpdateWindow", reason = "Only flush at an explicit presentation boundary in repaint.rs." },
+]
