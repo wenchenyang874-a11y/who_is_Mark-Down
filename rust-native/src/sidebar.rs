@@ -120,6 +120,7 @@ struct Sidebar {
     outline: Vec<(Heading, HTREEITEM)>,
     revision: Option<u64>,
     following: Option<usize>,
+    pending_reveal: bool,
     active: Option<PathBuf>,
     active_workspace: Option<HTREEITEM>,
     active_recent: Option<HTREEITEM>,
@@ -153,6 +154,7 @@ pub fn initialize(controls: Controls) {
         outline: Vec::new(),
         revision: None,
         following: None,
+        pending_reveal: false,
         active: None,
         active_workspace: None,
         active_recent: None,
@@ -430,9 +432,14 @@ fn paint_row(
         right: area.width - area.scale(3),
         bottom: rect.bottom - area.scale(2),
     };
-    let background = palette
-        .navigation()
-        .mix(palette.accent, if selected { 21 } else { strength });
+    let background = palette.navigation().mix(
+        palette.accent,
+        if selected {
+            17 + strength / 2
+        } else {
+            strength
+        },
+    );
     let outline = (selected && unsafe { GetFocus() } == tree).then_some(palette.accent);
     unsafe {
         let saved = SaveDC(dc);
@@ -454,8 +461,25 @@ fn paint_row(
         }
         let _ = IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, palette.ink.rgb());
-        let font = crate::chrome::font(tree, item.state.0 & TVIS_BOLD.0 != 0);
+        // All three trees use TVIS_BOLD for the active file or chapter.
+        // Keep glyph widths stable when the active row changes.
+        let current = item.state.0 & TVIS_BOLD.0 != 0;
+        let ink = if current {
+            palette.ink.mix(palette.accent, 80)
+        } else {
+            palette.ink
+        };
+        SetTextColor(dc, ink.rgb());
+        if current {
+            let marker = RECT {
+                left: bounds.left + area.scale(2),
+                right: bounds.left + area.scale(4),
+                top: bounds.top + area.scale(6),
+                bottom: bounds.bottom - area.scale(6),
+            };
+            chrome_paint::rounded(dc, &marker, 1.0, area.dpi, palette.accent, None);
+        }
+        let font = crate::chrome::font(tree, false);
         SelectObject(dc, font);
         let images = HIMAGELIST(handle(tree, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0));
         let mut icon_left = rect.left;
@@ -642,6 +666,20 @@ unsafe extern "system" fn row_hover(
             _ => {}
         }
         let result = DefSubclassProc(tree, msg, wparam, lparam);
+        if msg == WM_MOUSELEAVE && !hovered(tree) {
+            STATE.with(|slot| {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(state) = slot.as_mut()
+                    && tree == state.controls.outline
+                    && std::mem::take(&mut state.pending_reveal)
+                    && let Some(item) = state.following
+                {
+                    reveal_chapter(tree, HTREEITEM(item as isize));
+                }
+            });
+        }
         if msg == WM_PAINT
             && IsWindowVisible(tree).as_bool()
             && let Ok(host) = GetParent(tree)
@@ -930,6 +968,7 @@ pub fn reset_document() {
         state.outline.clear();
         state.revision = None;
         state.following = None;
+        state.pending_reveal = false;
     });
 }
 
@@ -1039,12 +1078,31 @@ pub fn update_outline(revision: u64, headings: &[Heading]) {
         }
         state.outline = next_outline;
         state.following = None;
+        state.pending_reveal = false;
         handle(tree, WM_SETREDRAW, 1, 0);
         crate::repaint::control(tree);
     });
 }
 
 pub fn follow(line: usize) {
+    update_follow(line, false);
+}
+
+pub fn follow_preview(line: usize) {
+    update_follow(line, true);
+}
+
+fn reveal_chapter(tree: HWND, item: HTREEITEM) {
+    // Ensuring visibility alone leaves the selection and Enter key on the
+    // previous chapter. Select only when scrolling is allowed: the native
+    // tree can scroll as a side effect of changing its caret.
+    if next(tree, TVGN_CARET, HTREEITEM::default()) != item {
+        handle(tree, TVM_SELECTITEM, TVGN_CARET as usize, item.0);
+    }
+    handle(tree, TVM_ENSUREVISIBLE, 0, item.0);
+}
+
+fn update_follow(line: usize, preview: bool) {
     STATE.with_borrow_mut(|slot| {
         let Some(state) = slot.as_mut() else { return };
         let tree = state.controls.outline;
@@ -1072,10 +1130,22 @@ pub fn follow(line: usize) {
             bold(tree, HTREEITEM(last as isize), false);
         }
         state.following = next_item;
+        state.pending_reveal = false;
         if next_item.is_some() {
             bold(tree, item, true);
-            if unsafe { GetFocus() != tree && !hovered(tree) } {
-                handle(tree, TVM_ENSUREVISIBLE, 0, item.0);
+            // Preview wheel input can leave focus on the tree. Defer while
+            // browsing with the pointer and reveal only the latest target.
+            if hovered(tree) {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: tree,
+                    ..Default::default()
+                };
+                state.pending_reveal = unsafe { TrackMouseEvent(&mut tracking).is_ok() };
+            }
+            if !state.pending_reveal && (preview || unsafe { GetFocus() != tree }) {
+                reveal_chapter(tree, item);
             }
         }
     });
@@ -1107,14 +1177,6 @@ pub unsafe fn notification(raw: *mut NMHDR) {
         if header.code == TVN_GETINFOTIPW {
             let tip = unsafe { &mut *raw.cast::<NMTVGETINFOTIPW>() };
             let item = id(tip.hItem);
-            if tree == state.controls.outline {
-                if let Some((heading, _)) =
-                    state.outline.iter().find(|(_, handle)| id(*handle) == item)
-                {
-                    fill_tip(tip, &wide(heading.title.as_ref()));
-                }
-                return None;
-            }
             let path = if tree == state.controls.recent {
                 state.recent_nodes.get(&item)
             } else if tree == state.controls.workspace {

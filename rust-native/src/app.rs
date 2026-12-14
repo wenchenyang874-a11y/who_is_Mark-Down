@@ -1759,7 +1759,7 @@ fn move_preview(position: impl FnOnce(&App, usize, usize) -> (usize, f32)) {
                 app.suppress_scroll = false;
             }
         });
-        sidebar::follow(follow);
+        sidebar::follow_preview(follow);
     }
     invalidate_preview();
     queue_images();

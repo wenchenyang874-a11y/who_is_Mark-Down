@@ -365,7 +365,8 @@ unsafe fn run(
             outline: child(
                 WC_TREEVIEWW,
                 w!("文档目录"),
-                tree_flags | WINDOW_STYLE(TVS_INFOTIP),
+                // Suppress native truncated-label tips as well as callback tips.
+                tree_flags | WINDOW_STYLE(windows::Win32::UI::Controls::TVS_NOTOOLTIPS),
                 sidebar::OUTLINE_TREE,
             )?,
         };
