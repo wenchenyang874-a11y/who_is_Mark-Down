@@ -346,7 +346,7 @@ unsafe fn run(
             outline_tab: child(w!("BUTTON"), w!("目录"), tab_flags, sidebar::OUTLINE_TAB)?,
             toggle: child(
                 w!("BUTTON"),
-                w!("侧栏"),
+                w!("展开侧栏"),
                 appearance::BUTTON,
                 sidebar::SIDEBAR_TOGGLE,
             )?,
@@ -860,10 +860,12 @@ fn layout_window(host: HWND, split_only: bool) {
         let header_start = if overlay_drawn {
             side_width
         } else if dock == 0 {
-            area.scale(72)
+            area.scale(sidebar::TOGGLE_END + 4)
         } else {
             dock
         };
+        // Center both static labels on the sidebar tab row, including during split drags.
+        let title_top = toolbar + area.scale(9);
         let top = toolbar + area.scale(40);
         let inset = area.scale(10);
         let split_width = if both { area.scale(8) } else { 0 };
@@ -974,7 +976,7 @@ fn layout_window(host: HWND, split_only: bool) {
             (
                 window.left_label,
                 header_start + inset,
-                toolbar + area.scale(13),
+                title_top,
                 (dock + left_width - header_start - inset).clamp(0, area.scale(180)),
                 area.scale(24),
                 show_editor,
@@ -982,7 +984,7 @@ fn layout_window(host: HWND, split_only: bool) {
             (
                 window.right_label,
                 right_left.max(header_start) + area.scale(3),
-                toolbar + area.scale(13),
+                title_top,
                 (area.width - right_left.max(header_start) - inset).clamp(0, area.scale(110)),
                 area.scale(24),
                 show_preview,
@@ -995,7 +997,7 @@ fn layout_window(host: HWND, split_only: bool) {
             for dirty in [
                 RECT {
                     left: header_start,
-                    top: toolbar + area.scale(13),
+                    top: title_top,
                     right: area.width,
                     bottom: top,
                 },
@@ -1444,34 +1446,47 @@ fn apply_window_palette(window: Window) {
 }
 
 fn apply_chrome_fonts(window: Window) {
-    let normal = chrome::font(window.host, false);
-    let strong = chrome::font(window.host, true);
-    for (control, font) in [
-        (window.left_label, strong),
-        (window.right_label, strong),
-        (window.status, normal),
-        (window.editor_tab, normal),
-        (window.preview_tab, normal),
-        (window.split_tab, normal),
-        (window.menu_button, normal),
-        (window.open_button, normal),
-        (window.save_button, normal),
-        (window.find_button, normal),
-        (window.appearance_button, normal),
-        (window.sidebar.workspace_tab, normal),
-        (window.sidebar.recent_tab, normal),
-        (window.sidebar.outline_tab, normal),
-        (window.sidebar.toggle, normal),
-        (window.sidebar.open_folder, strong),
-        (window.sidebar.workspace, normal),
-        (window.sidebar.recent, normal),
-        (window.sidebar.outline, normal),
+    let font = chrome::font(window.host);
+    // Match the regular toolbar weight to avoid heavy mixed-script captions.
+    for control in [
+        window.left_label,
+        window.right_label,
+        window.status,
+        window.editor_tab,
+        window.preview_tab,
+        window.split_tab,
+        window.menu_button,
+        window.open_button,
+        window.save_button,
+        window.find_button,
+        window.appearance_button,
+        window.sidebar.workspace_tab,
+        window.sidebar.recent_tab,
+        window.sidebar.outline_tab,
+        window.sidebar.toggle,
+        window.sidebar.open_folder,
+        window.sidebar.workspace,
+        window.sidebar.recent,
+        window.sidebar.outline,
     ] {
         unsafe {
             SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
         }
     }
-    let height = Geometry::of(window.host).map_or(30, |area| area.scale(30));
+    let area = Geometry::of(window.host);
+    let height = area.as_ref().map_or(30, |area| area.scale(30));
+    // Reserve the marker gap in TreeView itself so hit testing follows the icons.
+    let indent = area.map_or(24, |area| area.scale(24));
+    for tree in [window.sidebar.workspace, window.sidebar.outline] {
+        unsafe {
+            SendMessageW(
+                tree,
+                windows::Win32::UI::Controls::TVM_SETINDENT,
+                Some(WPARAM(indent as usize)),
+                None,
+            );
+        }
+    }
     sidebar::update_icons(
         unsafe { GetDpiForWindow(window.host) }.max(96) as i32,
         appearance::current(),

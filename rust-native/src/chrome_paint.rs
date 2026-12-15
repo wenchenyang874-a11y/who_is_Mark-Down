@@ -544,6 +544,7 @@ pub enum Icon {
     Document,
     ChevronDown,
     ChevronUp,
+    ChevronRight,
 }
 
 impl Icon {
@@ -559,6 +560,7 @@ impl Icon {
             Self::Document => 7,
             Self::ChevronDown => 8,
             Self::ChevronUp => 9,
+            Self::ChevronRight => 10,
         }
     }
 
@@ -576,6 +578,9 @@ impl Icon {
             Self::Document => include_str!("../assets/icons/ic_fluent_document_20_regular.svg"),
             Self::ChevronDown => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 8L10 13L15 8" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::ChevronRight => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M8 5L13 10L8 15" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
             }
             Self::ChevronUp => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 12L10 7L15 12" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
@@ -911,6 +916,9 @@ mod tests {
             Icon::Shirt,
             Icon::PanelLeft,
             Icon::Document,
+            Icon::ChevronRight,
+            Icon::ChevronDown,
+            Icon::ChevronUp,
         ] {
             for size in [16, 20, 24] {
                 let coverage = render_icon(icon, size).expect("icon renders");

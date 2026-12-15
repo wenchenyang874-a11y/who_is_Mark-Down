@@ -13,7 +13,6 @@ use crate::appearance;
 struct Fonts {
     dpi: i32,
     normal: HFONT,
-    strong: HFONT,
     theme_label: HFONT,
 }
 
@@ -21,7 +20,6 @@ impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(self.normal.into());
-            let _ = DeleteObject(self.strong.into());
             let _ = DeleteObject(self.theme_label.into());
         }
     }
@@ -35,11 +33,8 @@ fn dpi(window: HWND) -> i32 {
     unsafe { GetDpiForWindow(window) }.max(96) as i32
 }
 
-pub fn font(window: HWND, strong: bool) -> HGDIOBJ {
-    cached_font(
-        window,
-        |entry| if strong { entry.strong } else { entry.normal },
-    )
+pub fn font(window: HWND) -> HGDIOBJ {
+    cached_font(window, |entry| entry.normal)
 }
 
 pub fn theme_label_font(window: HWND) -> HGDIOBJ {
@@ -52,9 +47,8 @@ fn cached_font(window: HWND, select: impl FnOnce(&Fonts) -> HFONT) -> HGDIOBJ {
         if !fonts.iter().any(|entry| entry.dpi == dpi) {
             fonts.push(Fonts {
                 dpi,
-                normal: appearance::ui_font(dpi, false),
-                strong: appearance::ui_font(dpi, true),
-                theme_label: appearance::interface_font(dpi, 16, false),
+                normal: appearance::interface_font(dpi, 14),
+                theme_label: appearance::interface_font(dpi, 16),
             });
         }
         let entry = fonts

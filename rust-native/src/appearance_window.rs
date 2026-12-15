@@ -402,7 +402,7 @@ fn set_theme(window: HWND, theme: Theme) {
 }
 
 fn apply_fonts(window: HWND) {
-    let normal = chrome::font(window, false);
+    let normal = chrome::font(window);
     let theme_label = chrome::theme_label_font(window);
     for id in FIELDS
         .into_iter()

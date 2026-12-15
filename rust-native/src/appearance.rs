@@ -781,22 +781,14 @@ pub fn set_tab(window: HWND, active: bool) {
     }
 }
 
-pub fn ui_font(dpi: i32, bold: bool) -> HFONT {
-    interface_font(dpi, 14, bold)
-}
-
-pub fn interface_font(dpi: i32, height: i32, bold: bool) -> HFONT {
+pub fn interface_font(dpi: i32, height: i32) -> HFONT {
     unsafe {
         CreateFontW(
             -height * dpi / 96,
             0,
             0,
             0,
-            if bold {
-                FW_SEMIBOLD.0 as i32
-            } else {
-                FW_NORMAL.0 as i32
-            },
+            FW_NORMAL.0 as i32,
             0,
             0,
             0,
@@ -923,15 +915,16 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let id = item.CtlID as usize;
     let bounds = item.rcItem;
     let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
-    let icon_only =
-        id == crate::sidebar::SIDEBAR_TOGGLE && bounds.right - bounds.left < 40 * dpi / 96;
+    // Keep the accessible name on the HWND even in the collapsed layout.
+    let icon_only = id == crate::sidebar::SIDEBAR_TOGGLE;
     let sidebar_control = matches!(
         id,
         crate::WORKSPACE
             | crate::sidebar::WORKSPACE_TAB
             | crate::sidebar::RECENT_TAB
             | crate::sidebar::OUTLINE_TAB
-    ) || icon_only;
+    ) || (icon_only
+        && bounds.right - bounds.left <= crate::sidebar::CLOSE_WIDTH * dpi / 96);
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
     let selected = style == 2;
     let primary = style == ButtonRole::Primary as isize && !disabled;
@@ -1028,13 +1021,7 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
                     x: if icon_only {
                         (bounds.left + bounds.right) / 2 - slot / 2
                     } else {
-                        bounds.left
-                            + if id == crate::sidebar::SIDEBAR_TOGGLE {
-                                6
-                            } else {
-                                12
-                            } * dpi
-                                / 96
+                        bounds.left + 12 * dpi / 96
                     },
                     y: (bounds.top + bounds.bottom) / 2 - slot / 2,
                 };
@@ -1047,13 +1034,7 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
                 if let Some(icon) = toolbar_icon(id) {
                     chrome_paint::icon(dc, &slot, icon, color);
                 }
-                text_bounds.left = bounds.left
-                    + if id == crate::sidebar::SIDEBAR_TOGGLE {
-                        24
-                    } else {
-                        34
-                    } * dpi
-                        / 96;
+                text_bounds.left = bounds.left + 34 * dpi / 96;
                 align = DT_LEFT;
             }
             if !icon_only {

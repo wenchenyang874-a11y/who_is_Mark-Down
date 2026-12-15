@@ -36,6 +36,8 @@ const ROW_RADIUS: f32 = 4.0;
 pub const WORKSPACE_TAB: usize = 150;
 pub const RECENT_TAB: usize = 151;
 pub const OUTLINE_TAB: usize = 152;
+pub const TOGGLE_END: i32 = 44;
+pub const CLOSE_WIDTH: i32 = 28;
 pub const SIDEBAR_TOGGLE: usize = 153;
 pub const WORKSPACE_TREE: usize = 154;
 pub const RECENT_TREE: usize = 155;
@@ -195,7 +197,7 @@ pub fn arrange(
     });
     RESTACK.with(|flag| flag.set(restack));
     let bar = area.scale(42);
-    let toggle_width = area.scale(68);
+    let toggle_width = area.scale(TOGGLE_END);
     let put = |control, x, y, width, height, display| {
         crate::placement::place(
             control,
@@ -218,7 +220,7 @@ pub fn arrange(
         (area.height - toolbar - footer - 1).max(0),
         drawn,
     );
-    let close_width = area.scale(28);
+    let close_width = area.scale(CLOSE_WIDTH);
     let button_width = (width - 2 * padding - close_width).max(0) / 3;
     for (index, (button, selected)) in [
         (controls.workspace_tab, mode == SidebarMode::Workspace),
@@ -272,7 +274,7 @@ pub fn arrange(
     let label = if drawn {
         w!("隐藏侧栏")
     } else {
-        w!("侧栏")
+        w!("展开侧栏")
     };
     unsafe {
         let mut current = [0_u16; 32];
@@ -479,7 +481,7 @@ fn paint_row(
             };
             chrome_paint::rounded(dc, &marker, 1.0, area.dpi, palette.accent, None);
         }
-        let font = crate::chrome::font(tree, false);
+        let font = crate::chrome::font(tree);
         SelectObject(dc, font);
         let images = HIMAGELIST(handle(tree, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0));
         let mut icon_left = rect.left;
@@ -503,19 +505,23 @@ fn paint_row(
             }
         }
         if item.cChildren.0 != 0 {
-            let x = icon_left - area.scale(10);
+            // Keep both directions clear of the active marker and inside the
+            // native expand button slot reserved by TVM_SETINDENT.
+            let x = icon_left - area.scale(9);
             let y = (rect.top + rect.bottom) / 2;
-            let extent = area.scale(3);
-            let pen = CreatePen(PS_SOLID, 1, palette.muted.rgb());
-            let old = SelectObject(dc, pen.into());
-            let delta = if item.state.0 & TVIS_EXPANDED.0 != 0 {
-                [(x - extent, y - 1), (x, y + 2), (x + extent, y - 1)]
-            } else {
-                [(x - 1, y - extent), (x + 2, y), (x - 1, y + extent)]
+            let half = area.scale(8);
+            let slot = RECT {
+                left: x - half,
+                right: x + half,
+                top: y - half,
+                bottom: y + half,
             };
-            let _ = Polyline(dc, &delta.map(|(x, y)| POINT { x, y }));
-            SelectObject(dc, old);
-            let _ = DeleteObject(pen.into());
+            let icon = if item.state.0 & TVIS_EXPANDED.0 != 0 {
+                chrome_paint::Icon::ChevronDown
+            } else {
+                chrome_paint::Icon::ChevronRight
+            };
+            chrome_paint::icon(dc, &slot, icon, if current { ink } else { palette.muted });
         }
         rect.right = bounds.right - area.scale(7);
         rect.left = rect.left.max(bounds.left + area.scale(3));

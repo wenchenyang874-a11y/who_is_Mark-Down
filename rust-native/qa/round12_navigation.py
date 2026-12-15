@@ -35,6 +35,18 @@ def click_row_whitespace(tree, index):
     message(tree, 0x0202, 0, coordinates)
 
 
+def check_disclosure(tree, root, host, output):
+    # Hit the painted chevron rather than sending TVM_EXPAND directly.
+    scale = USER32.GetDpiForWindow(tree) / 96
+    xy = (message(tree, 0x111C) // 2) << 16 | round(15 * scale)
+    for expanded in (False, True):
+        message(tree, 0x0201, 1, xy)
+        message(tree, 0x0202, 0, xy)
+        assert bool(message(tree, TV_STATE, root, 32) & 32) == expanded
+        if not expanded:
+            shot(host, output)
+
+
 def shot(host, output):
     assert USER32.RedrawWindow(host, None, None, 0x0185)
     assert capture(host, output)
@@ -67,6 +79,11 @@ def exercise(exe, out):
         workspace, recent, outline = [item(control) for control in (154, 155, 156)]
         toggle, folder_button = item(153), item(107)
         assert all((workspace, recent, outline, toggle, folder_button))
+        regular = message(item(102), 0x31)
+        assert regular and message(folder_button, 0x31) == regular
+        for title in ("Markdown 源文", "预览"):
+            label = USER32.FindWindowExW(host, None, "Static", title)
+            assert label and message(label, 0x31) == regular
         settings = begin(child, host)
         select_theme(settings, 1)
         assert apply(child, settings, log, close=True)["palette"] == "light"
@@ -78,6 +95,7 @@ def exercise(exe, out):
         file_dialog(child, folder, folder=True)
         wait_until(lambda: message(workspace, TV_COUNT) == 3, child)
         root = tree_children(workspace, 0)[0]
+        check_disclosure(workspace, root, host, out / "workspace-folded.png")
         first, second = tree_children(workspace, root)
         assert not tree_children(workspace, first) and not tree_children(workspace, second)
         message(workspace, TV_EXPAND, 2, first)
@@ -117,10 +135,12 @@ def exercise(exe, out):
         click(item(152))
         wait_until(lambda: USER32.IsWindowVisible(outline) and message(outline, TV_COUNT) == 4, child)
         shot(host, out / "outline-dark.png")
+        check_disclosure(outline, tree_children(outline, 0)[0], host, out / "outline-folded.png")
 
         assert USER32.MoveWindow(host, 48, 48, 610, 620, True)
         wait_until(lambda: not USER32.IsWindowVisible(outline), child)
-        assert text(toggle) == "侧栏"
+        assert text(toggle) == "展开侧栏"
+        shot(host, out / "collapsed.png")
         click(toggle)
         wait_until(lambda: USER32.IsWindowVisible(outline), child)
         assert text(toggle) == "隐藏侧栏"
@@ -135,10 +155,20 @@ def exercise(exe, out):
         wait_until(lambda: focus_of(host) == editor, child)
         assert USER32.PostMessageW(outline, 0x0100, 0x1B, 0)
         wait_until(lambda: not USER32.IsWindowVisible(outline), child)
-        assert text(toggle) == "侧栏"
+        assert text(toggle) == "展开侧栏"
         wait_until(lambda: event(log, "sidebar_visibility", lambda row:
                    row["details"] == {"overlay": True, "visible": False}), child)
-        return {"native_folder_button": True, "lazy_tree_and_active_document": True,
+        # An icon-only toggle must still respond to keyboard activation.
+        for visible in (True, False):
+            assert USER32.PostMessageW(toggle, 0x0100, 0x20, 1)
+            assert USER32.PostMessageW(toggle, 0x0101, 0x20, 0xC0000001)
+            wait_until(lambda: bool(USER32.IsWindowVisible(outline)) == visible, child)
+        assert USER32.PostMessageW(host, 0x0112, 0xF030, 0)
+        wait_until(lambda: USER32.IsZoomed(host), child)
+        shot(host, out / "maximized.png")
+        return {"regular_labels": True, "disclosure_clicks": True,
+                "toggle_space": True,
+                "native_folder_button": True, "lazy_tree_and_active_document": True,
                 "duplicate_name_and_recent_order": True, "icon_palette_switch": True,
                 "workspace_and_recent_click_in_blank_space": True,
                 "narrow_overlay_drawn_above_editor": True, "narrow_overlay_tab_and_escape": True}

@@ -280,7 +280,7 @@ fn draw_label(window: HWND, dc: HDC, index: usize, area: RECT, selected: bool, d
                 Some(LPARAM(label.as_mut_ptr() as isize)),
             );
             let saved = SaveDC(dc);
-            SelectObject(dc, chrome::font(window, false));
+            SelectObject(dc, chrome::font(window));
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(
                 dc,
@@ -350,7 +350,7 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, index: usize) -> LRESULT {
         };
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, palette.muted.rgb());
-        SelectObject(dc, chrome::font(draw.hwndItem, false));
+        SelectObject(dc, chrome::font(draw.hwndItem));
         render(
             ["编辑区示例", "预览区示例", "代码块 / 行内代码"][index],
             10,
