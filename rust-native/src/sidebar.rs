@@ -211,13 +211,13 @@ pub fn arrange(
             false,
         );
     };
-    let padding = area.scale(8);
+    let padding = area.scale(10);
     put(
         controls.panel,
         0,
-        toolbar + 1,
+        toolbar,
         width,
-        (area.height - toolbar - footer - 1).max(0),
+        (area.height - toolbar - footer - area.scale(5)).max(0),
         drawn,
     );
     let close_width = area.scale(CLOSE_WIDTH);
@@ -266,7 +266,7 @@ pub fn arrange(
             padding,
             top,
             (width - 2 * padding).max(0),
-            (area.height - top - footer - area.scale(7)).max(0),
+            (area.height - top - footer - area.scale(10)).max(0),
             drawn && selected,
         );
     }
@@ -698,14 +698,20 @@ unsafe extern "system" fn row_hover(
 
 pub fn paint_panel(item: &DRAWITEMSTRUCT) {
     let palette = appearance::current();
-    // Buffered for the same reason as the buttons: the sidebar is a large flat
-    // surface, so an erase followed by the divider line is visible as a flash.
-    chrome_paint::buffered(item.hDC, &item.rcItem, palette.navigation(), |dc| {
-        let divider = RECT {
-            left: item.rcItem.right - 1,
-            ..item.rcItem
-        };
-        appearance::fill(dc, &divider, palette.border);
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(item.hwndItem) }.max(96) as i32;
+    chrome_paint::buffered(item.hDC, &item.rcItem, palette.chrome, |dc| {
+        let edge = 5 * dpi / 96;
+        chrome_paint::frame(
+            dc,
+            RECT {
+                left: edge,
+                right: item.rcItem.right - edge,
+                ..item.rcItem
+            },
+            dpi,
+            palette.navigation(),
+            palette.border,
+        );
     });
 }
 

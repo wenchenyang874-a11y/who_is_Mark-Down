@@ -292,6 +292,67 @@ impl Drop for Scratch {
     }
 }
 
+/// Tile a small rounded mask at the corners instead of rasterizing a
+/// window-sized bitmap for each intermediate split position.
+pub fn frame(dc: HDC, rect: RECT, dpi: i32, fill: Color, border: Color) {
+    use windows::Win32::Graphics::Gdi::{IntersectClipRect, RectVisible};
+    let RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    } = rect;
+    let c = 12 * dpi / 96;
+    if r - l < 2 * c || b - t < 2 * c || !unsafe { RectVisible(dc, &rect) }.as_bool() {
+        return;
+    }
+    let strip = |left, top, right, bottom, color| {
+        appearance::fill(
+            dc,
+            &RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            color,
+        )
+    };
+    let w = (dpi / 96).max(1);
+    strip(l + c, t, r - c, b, fill);
+    strip(l, t + c, l + c, b - c, fill);
+    strip(r - c, t + c, r, b - c, fill);
+    strip(l + c, t, r - c, t + w, border);
+    strip(l + c, b - w, r - c, b, border);
+    strip(l, t + c, l + w, b - c, border);
+    strip(r - w, t + c, r, b - c, border);
+    for (x, u) in [(l, l), (r - c, r - 2 * c)] {
+        for (y, v) in [(t, t), (b - c, b - 2 * c)] {
+            unsafe {
+                let saved = SaveDC(dc);
+                if saved == 0 {
+                    continue;
+                }
+                let _ = IntersectClipRect(dc, x, y, x + c, y + c);
+                rounded(
+                    dc,
+                    &RECT {
+                        left: u,
+                        top: v,
+                        right: u + 2 * c,
+                        bottom: v + 2 * c,
+                    },
+                    10.0,
+                    dpi,
+                    fill,
+                    Some(border),
+                );
+                let _ = RestoreDC(dc, saved);
+            }
+        }
+    }
+}
+
 /// Draws a rounded rectangle whose visible outline is exactly `rect`.
 ///
 /// `radius_dip` is in device-independent pixels and is clamped to half of the

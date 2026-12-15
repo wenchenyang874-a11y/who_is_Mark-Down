@@ -17,6 +17,7 @@ const SCI_SETTEXT: u32 = 2181;
 const SCI_GETTEXT: u32 = 2182;
 const SCI_GETTEXTLENGTH: u32 = 2183;
 const SCI_SETCODEPAGE: u32 = 2037;
+const SCI_SETMARGINLEFT: u32 = 2155;
 const SCI_SETMARGINTYPEN: u32 = 2240;
 const SCI_SETMARGINWIDTHN: u32 = 2242;
 const SCI_STYLESETFORE: u32 = 2051;
@@ -77,7 +78,7 @@ pub fn configure(editor: HWND) {
     call(editor, SCI_STYLECLEARALL, 0, 0);
     call(editor, SCI_SETMARGINS, 1, 0);
     call(editor, SCI_SETMARGINTYPEN, 0, 1);
-    call(editor, SCI_SETMARGINWIDTHN, 0, 45);
+    update_gutter(editor, true);
     call(editor, SCI_SETWRAPMODE, 1, 0);
     call(editor, SCI_SETVSCROLLBAR, 0, 0);
     call(editor, SCI_SETHSCROLLBAR, 0, 0);
@@ -128,9 +129,31 @@ pub fn set_font(editor: HWND, font: &Font) {
         call(editor, SCI_STYLESETFONT, style, family.as_ptr() as isize);
         call(editor, SCI_STYLESETSIZE, style, font.points as isize);
     }
-    let width = call(editor, SCI_TEXTWIDTH, 33, c"99999 ".as_ptr() as isize);
-    call(editor, SCI_SETMARGINWIDTHN, 0, (width + 5).max(45));
+    update_gutter(editor, true);
     scroll_to_source(editor, first);
+}
+
+// Default settings can skip set_font. Both startup and later changes must
+// leave space after the digits. Only remeasure when the digit count changes.
+pub fn update_gutter(editor: HWND, force: bool) {
+    thread_local! {
+        static DIGITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let lines = call(editor, SCI_GETLINECOUNT, 0, 0).max(1);
+    let digits = (lines.ilog10() + 1).max(4);
+    if DIGITS.replace(digits) == digits && !force {
+        return;
+    }
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(editor) }.max(96) as isize;
+    let sample = CString::new("9".repeat(digits as usize)).unwrap();
+    let width = call(editor, SCI_TEXTWIDTH, 33, sample.as_ptr() as isize);
+    call(
+        editor,
+        SCI_SETMARGINWIDTHN,
+        0,
+        (width + 2).max(40 * dpi / 96),
+    );
+    call(editor, SCI_SETMARGINLEFT, 0, 1 + 5 * dpi / 96);
 }
 
 pub fn set_palette(editor: HWND, palette: Palette) {

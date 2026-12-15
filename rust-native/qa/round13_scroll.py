@@ -40,10 +40,33 @@ def split_pixels(host, split, path):
         return [image.getpixel((x, y)) for y in range(rect.top - whole.top, rect.bottom - whole.top)]
 
 
-def assert_centered_grip(colors):
-    ink = [index for index, color in enumerate(colors) if color == (101, 117, 129)]
-    assert len(ink) >= 16
-    assert abs((min(ink) + max(ink)) / 2 - len(colors) / 2) <= 2
+def check_splitter(host, split, out, name):
+    # The old permanent central grip is gone. Exercise the full-height
+    # highlight while captured and its release back to the empty gap.
+    rect = bounds(split)
+    xy = point((rect.right - rect.left) // 2, (rect.bottom - rect.top) // 2)
+    message(split, 0x0201, 1, xy)
+    try:
+        active = split_pixels(host, split, out / f"{name}-active.png")
+        ink = [i for i, color in enumerate(active) if color != active[0]]
+        assert len(ink) > len(active) * .8
+        assert abs(min(ink) + max(ink) + 1 - len(active)) <= 2
+    finally:
+        message(split, 0x0202, 0, xy)
+    sleep(.2)
+    idle = split_pixels(host, split, out / f"{name}.png")
+    assert len(set(idle)) == 1
+    if name.startswith("split-"):
+        # WS_CLIPCHILDREN can erase both frame edges even if the splitter
+        # itself is painted correctly. Check both sides after drag and resize.
+        whole = bounds(host)
+        x = (rect.left + rect.right) // 2 - whole.left
+        y = (rect.top + rect.bottom) // 2 - whole.top
+        radius = round(8 * USER32.GetDpiForWindow(split) / 96)
+        with Image.open(out / f"{name}.png") as image:
+            for direction in (-1, 1):
+                assert any(image.getpixel((x + direction * dx, y)) != idle[0]
+                           for dx in range(1, radius + 1)), name
 
 
 def exercise(exe, out):
@@ -89,19 +112,21 @@ def exercise(exe, out):
         wait_until(lambda: message(editor, 2152) == 0, child)
 
         split = USER32.FindWindowExW(host, None, "WimdNativeSplitter", "分隔条")
-        assert_centered_grip(split_pixels(host, split, out / "split-initial.png"))
+        check_splitter(host, split, out, "split-initial")
         area = bounds(split)
         y = (area.bottom - area.top) // 2
         drag(split, 4, y, 65, y)
         assert bounds(split).left > area.left
-        assert_centered_grip(split_pixels(host, split, out / "split-released.png"))
+        check_splitter(host, split, out, "split-released")
         assert USER32.MoveWindow(host, 48, 48, 1110, 820, True)
-        assert_centered_grip(split_pixels(host, split, out / "split-resized.png"))
+        check_splitter(host, split, out, "split-resized")
 
         side = USER32.GetDlgItem(host, 158)
+        check_splitter(host, side, out, "sidebar-split")
         left = bounds(side).left
         drag(side, 3, 45, 79, 45)
         assert bounds(side).left >= left + 65
+        check_splitter(host, side, out, "sidebar-released")
         shot(host, out / "wider-sidebar.png")
         recent = USER32.GetDlgItem(host, 155)
         whole, tree = bounds(host), bounds(recent)

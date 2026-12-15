@@ -784,6 +784,15 @@ fn layout(host: HWND) {
     layout_window(host, false);
 }
 
+// Leave one DIP between each frame and the splitter HWND. A child
+// covering the stroke clips it even when the splitter is transparent-looking.
+const SPLIT_GAP: i32 = 20;
+const SPLIT_PAD: i32 = 6;
+thread_local! {
+    // Erase can run synchronously during placement. Never reborrow App here.
+    static FRAMES: std::cell::Cell<[RECT; 3]> = std::cell::Cell::new([RECT::default(); 3]);
+}
+
 fn layout_window(host: HWND, split_only: bool) {
     let Some(area) = Geometry::of(host) else {
         return;
@@ -868,7 +877,7 @@ fn layout_window(host: HWND, split_only: bool) {
         let title_top = toolbar + area.scale(9);
         let top = toolbar + area.scale(40);
         let inset = area.scale(10);
-        let split_width = if both { area.scale(8) } else { 0 };
+        let split_width = if both { area.scale(SPLIT_GAP) } else { 0 };
         let usable = (area.width - dock - split_width - inset * 2).max(0);
         let left_width = if both {
             let minimum = area.scale(230).min(usable / 2);
@@ -881,7 +890,42 @@ fn layout_window(host: HWND, split_only: bool) {
         let right_left = dock + inset + left_width + split_width;
         let right_width = (area.width - right_left - inset).max(0);
         let rail_width = area.scale(scrollbar::WIDTH);
-        let pane_height = (area.height - footer - top - area.scale(7)).max(0);
+        let pane_height = (area.height - footer - top - area.scale(10)).max(0);
+        let edge = area.scale(5);
+        let frame = |x: i32, width: i32, visible: bool| {
+            if visible {
+                RECT {
+                    left: x - edge,
+                    top: toolbar,
+                    right: x + width + edge,
+                    bottom: area.height - footer - edge,
+                }
+            } else {
+                RECT::default()
+            }
+        };
+        let frames = [
+            RECT {
+                left: edge,
+                top: edge,
+                right: area.width - edge,
+                bottom: toolbar - area.scale(6),
+            },
+            frame(dock + inset, left_width, show_editor),
+            frame(right_left, right_width, show_preview),
+        ];
+        let old_frames = FRAMES.replace(frames);
+        // On a resize the host may only invalidate the newly exposed strip.
+        // Erase old borders too, without disturbing any child surfaces.
+        for (old, new) in old_frames.into_iter().zip(frames) {
+            if old != new {
+                for rect in [old, new] {
+                    if rect.right > rect.left {
+                        repaint::exposed(host, &rect, false);
+                    }
+                }
+            }
+        }
         let find_height = find_controls
             .filter(|_| !split_only || find_mode.is_some())
             .map_or(0, |controls| {
@@ -967,15 +1011,15 @@ fn layout_window(host: HWND, split_only: bool) {
             ),
             (
                 window.splitter,
-                dock + inset + left_width,
-                top,
-                split_width,
-                pane_height,
+                dock + inset + left_width + area.scale(SPLIT_PAD),
+                toolbar,
+                area.scale(SPLIT_GAP - 2 * SPLIT_PAD),
+                (area.height - footer - edge - toolbar).max(0),
                 both,
             ),
             (
                 window.left_label,
-                header_start + inset,
+                header_start + inset + area.scale(6),
                 title_top,
                 (dock + left_width - header_start - inset).clamp(0, area.scale(180)),
                 area.scale(24),
@@ -983,7 +1027,7 @@ fn layout_window(host: HWND, split_only: bool) {
             ),
             (
                 window.right_label,
-                right_left.max(header_start) + area.scale(3),
+                right_left.max(header_start) + area.scale(6),
                 title_top,
                 (area.width - right_left.max(header_start) - inset).clamp(0, area.scale(110)),
                 area.scale(24),
@@ -1093,9 +1137,9 @@ fn layout_window(host: HWND, split_only: bool) {
         position(
             window.sidebar_splitter,
             side_width - area.scale(3),
-            toolbar + 1,
+            toolbar,
             area.scale(7),
-            (area.height - toolbar - footer - 1).max(0),
+            (area.height - toolbar - footer - edge).max(0),
             dock != 0 || overlay_drawn,
         );
         if (dock != 0 || overlay_drawn) && sidebar::restack() {
@@ -1286,16 +1330,27 @@ unsafe extern "system" fn main_proc(
                 if GetClientRect(window, &mut area).is_ok() {
                     FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
                     let dpi = GetDpiForWindow(window).max(96) as i32;
-                    let y = TOOLBAR_HEIGHT * dpi / 96;
-                    appearance::fill(
-                        HDC(wparam.0 as *mut _),
-                        &RECT {
-                            top: y,
-                            bottom: y + 1,
-                            ..area
-                        },
-                        appearance::current().border,
-                    );
+                    let dc = HDC(wparam.0 as *mut _);
+                    let palette = appearance::current();
+                    for (index, frame) in FRAMES.get().into_iter().enumerate() {
+                        if frame.right <= frame.left {
+                            continue;
+                        }
+                        chrome_paint::frame(dc, frame, dpi, palette.chrome, palette.border);
+                        if index != 0 {
+                            let y = frame.top + 37 * dpi / 96;
+                            appearance::fill(
+                                dc,
+                                &RECT {
+                                    left: frame.left + 1,
+                                    right: frame.right - 1,
+                                    top: y,
+                                    bottom: y + 1,
+                                },
+                                palette.border,
+                            );
+                        }
+                    }
                     chrome::footer_line(
                         HDC(wparam.0 as *mut _),
                         area,
@@ -1345,6 +1400,7 @@ unsafe extern "system" fn main_proc(
                 );
                 if let Some(windows) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) {
                     apply_chrome_fonts(windows);
+                    editor::update_gutter(windows.editor, true);
                 }
                 // Coverage masks and icon bitmaps are rasterized for one
                 // physical scale; drop them so the new monitor rebuilds its
@@ -1363,6 +1419,7 @@ unsafe extern "system" fn main_proc(
                             .is_some_and(|app| app.window.editor.0 as isize == lparam.0)
                     }) =>
                     {
+                        editor::update_gutter(HWND(lparam.0 as *mut _), false);
                         app::edited()
                     }
                     _ => (),
@@ -1533,8 +1590,8 @@ fn queue_split_drag(host: HWND, splitter: HWND, area: &Geometry, x: i32) {
                 sidebar::width(area, app.settings.sidebar_width) + area.scale(4)
             })
     });
-    let usable = (area.width - dock - 2 * area.scale(10) - area.scale(8)).max(1);
-    let left = x - dock - area.scale(10) - drag.grab;
+    let usable = (area.width - dock - 2 * area.scale(10) - area.scale(SPLIT_GAP)).max(1);
+    let left = x - dock - area.scale(10) - area.scale(SPLIT_PAD) - drag.grab;
     let ratio = ((left * 1000 + usable / 2) / usable).clamp(180, 820) as u32;
     let already_pending = drag.pending.replace((host, ratio)).is_some();
     drag.moves += 1;
@@ -1575,6 +1632,20 @@ fn finish_split_drag(splitter: HWND, released: bool) {
     }
 }
 
+const SPLIT_FADE_TIMER: usize = 2;
+const FADE_STEPS: isize = 6;
+
+// Animate only the narrow splitter HWND. The drag timer owns layout separately.
+fn fade_splitter(window: HWND, inside: bool, renew: bool) {
+    let previous = repaint::hot(window);
+    repaint::hover(window, inside, renew);
+    if previous != repaint::hot(window) {
+        unsafe {
+            SetTimer(Some(window), SPLIT_FADE_TIMER, 16, None);
+        }
+    }
+}
+
 unsafe extern "system" fn splitter_proc(
     window: HWND,
     message: u32,
@@ -1606,13 +1677,30 @@ unsafe extern "system" fn splitter_proc(
                 }
                 crate::repaint::control(window);
             }
-            WM_TIMER if !is_sidebar && wparam.0 == SPLIT_DRAG_TIMER => flush_split_drag(window),
-            WM_CAPTURECHANGED => {
-                if !is_sidebar {
+            WM_TIMER if wparam.0 == SPLIT_FADE_TIMER => {
+                let hot = repaint::hot(window);
+                let step = (GetWindowLongPtrW(window, GWLP_USERDATA) + if hot { 1 } else { -1 })
+                    .clamp(0, FADE_STEPS);
+                SetWindowLongPtrW(window, GWLP_USERDATA, step);
+                if step == 0 || step == FADE_STEPS {
+                    let _ = KillTimer(Some(window), SPLIT_FADE_TIMER);
+                }
+                repaint::control(window);
+            }
+            WM_MOUSELEAVE | WM_CAPTURECHANGED => {
+                if message == WM_CAPTURECHANGED && !is_sidebar {
                     finish_split_drag(window, false);
                 }
-                crate::repaint::control(window);
+                let mut cursor = POINT::default();
+                let inside = GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == window;
+                fade_splitter(window, inside, true);
+                repaint::control(window);
             }
+            WM_NCDESTROY => {
+                repaint::forget(window);
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_TIMER if !is_sidebar && wparam.0 == SPLIT_DRAG_TIMER => flush_split_drag(window),
             WM_SIZE => {
                 crate::repaint::control(window);
             }
@@ -1640,6 +1728,7 @@ unsafe extern "system" fn splitter_proc(
                     queue_split_drag(host, window, &geometry, cursor.x);
                 }
             }
+            WM_MOUSEMOVE => fade_splitter(window, true, false),
             WM_KEYDOWN if wparam.0 == 0x25 || wparam.0 == 0x27 => {
                 let current = APP.with_borrow(|slot| {
                     slot.as_ref().map(|app| {
@@ -1669,40 +1758,27 @@ unsafe extern "system" fn splitter_proc(
                 if GetClientRect(window, &mut area).is_ok() {
                     let palette = appearance::current();
                     chrome_paint::buffered(dc, &area, palette.chrome, |dc| {
-                        let middle = area.right / 2;
-                        let active =
-                            windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window;
-                        let line = RECT {
-                            left: middle,
-                            right: middle + 1 + i32::from(active),
-                            ..area
-                        };
-                        let color = if active {
-                            palette.accent
+                        let step = if GetCapture() == window {
+                            FADE_STEPS
                         } else {
-                            palette.border.mix(palette.chrome, 48)
+                            GetWindowLongPtrW(window, GWLP_USERDATA)
                         };
-                        appearance::fill(dc, &line, color);
-                        let center = area.bottom / 2;
-                        let dpi = GetDpiForWindow(window).max(96) as i32;
-                        let grip = RECT {
-                            left: middle - dpi / 96,
-                            right: middle + 3 * dpi / 96,
-                            top: center - 14 * dpi / 96,
-                            bottom: center + 14 * dpi / 96,
-                        };
-                        chrome_paint::rounded(
-                            dc,
-                            &grip,
-                            2.0,
-                            dpi,
-                            if active {
-                                palette.accent
-                            } else {
-                                palette.muted
-                            },
-                            None,
-                        );
+                        if step > 0 {
+                            let dpi = GetDpiForWindow(window).max(96) as i32;
+                            let width = (3 * dpi / 96).max(2);
+                            let left = (area.right - width) / 2;
+                            let inset = 10 * dpi / 96;
+                            let line = RECT {
+                                left,
+                                right: left + width,
+                                top: inset,
+                                bottom: area.bottom - inset,
+                            };
+                            let ink = palette
+                                .chrome
+                                .mix(palette.accent, (step * 100 / FADE_STEPS) as u16);
+                            chrome_paint::rounded(dc, &line, 1.5, dpi, ink, None);
+                        }
                     });
                 }
                 let _ = EndPaint(window, &paint);
