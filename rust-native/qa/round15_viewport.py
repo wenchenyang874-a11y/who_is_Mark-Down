@@ -63,7 +63,7 @@ def delayed_picture(exe, out):
             wait_until(lambda: event(log, "preview_graphics_drawn", lambda row: row["details"]["count"] == 1), child)
             after = preview_picture(host, preview, out / "image-ready.png")
             scale = USER32.GetDpiForWindow(preview) / 96
-            stable = (0, round(234 * scale), after.width, after.height)
+            stable = (0, round(254 * scale), after.width, after.height)
             assert before.crop(stable).tobytes() == after.crop(stable).tobytes()
             full = colors_box(after, green)
             assert full and full[3] - full[1] >= 175 * scale

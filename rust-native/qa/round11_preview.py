@@ -8,7 +8,7 @@ from pathlib import Path
 
 from round2 import command, event, message, spawn
 from round3_interactions import click
-from round4_render import light_code_rail, preview_picture, repaint
+from round4_render import light_code_rail, preview_margin, preview_picture, repaint
 from round8_appearance import apply, begin, select_theme
 from round10_workspace import close
 from smoke import USER32, wait_until
@@ -53,7 +53,7 @@ def code_controls(exe, output):
         dpi = USER32.GetDpiForWindow(preview)
         assert USER32.GetClientRect(preview, ct.byref(pane))
         width = pane.right * 96 / dpi
-        margin = max(24.0, (width - 740.0) / 2.0)
+        margin = preview_margin(width)
         right = width - margin - 12
         _, track, y = light_code_rail(before, dpi / 96)
         at_track = (y << 16) | track
@@ -64,7 +64,7 @@ def code_controls(exe, output):
         repaint(preview)
         after = preview_picture(host, preview, output / "code-scrolled.png")
         assert before.tobytes() != after.tobytes()
-        click(preview, right - 15, 42)
+        click(preview, right - 15, 62)
         copied = wait_until(lambda: event(log, "preview_code_copy"), child)["details"]
         assert copied["bytes"] == len(code.encode()) and source.read_bytes() == original
         assert copied["success"] or copied["hresult"] == -2147024891, copied

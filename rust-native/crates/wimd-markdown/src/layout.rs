@@ -315,6 +315,12 @@ impl ViewportFlow {
         }
     }
 
+    pub fn with_margins(mut self, horizontal: f32, top: f32) -> Self {
+        self.margin = horizontal;
+        self.top = top;
+        self
+    }
+
     pub fn with_width_limit(mut self, content_width: f32) -> Self {
         self.margin = self.margin.max((self.width - content_width) / 2.0);
         self

@@ -1748,10 +1748,10 @@ unsafe extern "system" fn preview_proc(
                         let start = Instant::now();
                         if app.renderer.is_none() {
                             let font = &app.appearance.preview;
-                            let renderer = Preview::new(font).or_else(|error| {
+                            let renderer = Preview::new(font, &app.appearance.code).or_else(|error| {
                                 if fonts::bundled(&font.family).is_none() { return Err(error); }
                                 app.diagnostics.log.event("appearance_preview_font_failed", json!({"hresult": error.code().0}));
-                                Preview::new(&appearance::Font::new("Microsoft YaHei UI", font.points))
+                                Preview::new(&appearance::Font::new("Microsoft YaHei UI", font.points), &app.appearance.code)
                             });
                             match renderer {
                                 Ok(renderer) => {

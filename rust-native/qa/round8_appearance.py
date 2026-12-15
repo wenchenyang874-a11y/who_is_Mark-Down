@@ -154,6 +154,15 @@ def exercise(exe, output):
         assert result["layouts_built"] == 0 and result["layout_hits"] > 0, result
         assert {(27, 33, 46), (43, 52, 72)} <= colors(preview_picture(host, preview, output / "dark.png"))
 
+        message(settings, 0x0111, 431)
+        mono = ct.create_unicode_buffer("JetBrains Mono")
+        index = message(item(settings, 425), 0x014D, (1 << (8 * ct.sizeof(ct.c_size_t))) - 1,
+                        ct.addressof(mono))
+        assert index < 4096
+        set_text(item(settings, 426), "15")
+        code = apply(child, settings, log)
+        assert not code["editor_font_changed"] and code["preview_font_changed"]
+        assert paint_evidence(log, child, code["operation"])["layouts_built"] > 0
         choose_editor_font(settings)
         set_text(item(settings, 404), "16")
         set_text(item(settings, 405), "20")
@@ -172,6 +181,7 @@ def exercise(exe, output):
         stored = json.loads(profile.read_text(encoding="utf-8"))
         assert stored["theme"] == "dark" and stored["editor"] == {"family": "Lucida Console", "points": 16}, stored
         assert stored["preview"] == {"family": "Microsoft YaHei UI", "points": 20}
+        assert stored["code"] == {"family": "wimd:jetbrains-mono", "points": 15}
         select_theme(settings, 1)
         set_text(item(settings, 404), "99")
         command(settings, 407)

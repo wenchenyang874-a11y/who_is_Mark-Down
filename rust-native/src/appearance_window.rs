@@ -61,16 +61,23 @@ const BG_AMOUNT: usize = 421;
 const BG_UNIT: usize = 422;
 const EDITOR_SAMPLE: usize = 423;
 const PREVIEW_SAMPLE: usize = 424;
+const CODE_FONT: usize = 425;
+const CODE_SIZE: usize = 426;
+const CODE_LABEL: usize = 427;
+const CODE_UNIT: usize = 428;
+const CODE_SAMPLE: usize = 429;
 const FIRST_PAGE: usize = 430;
 const SAVE_PROGRESS_TIMER: usize = 1;
 const SAVE_PROGRESS_DELAY: Duration = Duration::from_millis(200);
 const PAGES: [PCWSTR; 3] = [w!("主题"), w!("字体"), w!("预览背景")];
 const FIRST_CARD: usize = 450;
-const FIELDS: [usize; 11] = [
+const FIELDS: [usize; 13] = [
     EDITOR_FONT,
     PREVIEW_FONT,
     EDITOR_SIZE,
     PREVIEW_SIZE,
+    CODE_FONT,
+    CODE_SIZE,
     APPLY,
     SAVE,
     CANCEL,
@@ -111,7 +118,7 @@ struct State {
     scroll: [i32; 3],
     background: background::Edit,
     syncing: bool,
-    samples: [Font; 2],
+    samples: [Font; 3],
 }
 
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
@@ -229,6 +236,8 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
             for (id, title) in [
                 (EDITOR_LABEL, w!("编辑区")),
                 (PREVIEW_LABEL, w!("预览区")),
+                (CODE_LABEL, w!("预览代码")),
+                (CODE_UNIT, w!("pt")),
                 (EDITOR_UNIT, w!("pt")),
                 (PREVIEW_UNIT, w!("pt")),
                 (STATUS, PCWSTR::null()),
@@ -250,14 +259,20 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                     appearance::BUTTON,
                 )?;
             }
-            for id in [EDITOR_FONT, PREVIEW_FONT, EDITOR_SIZE, PREVIEW_SIZE] {
-                let numeric = matches!(id, EDITOR_SIZE | PREVIEW_SIZE);
+            for id in [
+                EDITOR_FONT,
+                PREVIEW_FONT,
+                CODE_FONT,
+                EDITOR_SIZE,
+                PREVIEW_SIZE,
+                CODE_SIZE,
+            ] {
+                let numeric = matches!(id, EDITOR_SIZE | PREVIEW_SIZE | CODE_SIZE);
                 let combo = child(
                     w!("COMBOBOX"),
                     PCWSTR::null(),
                     id,
                     WS_TABSTOP
-                        | WS_VSCROLL
                         | WS_CLIPCHILDREN
                         | WINDOW_STYLE(
                             (CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS)
@@ -277,7 +292,7 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                     }
                 }
             }
-            for id in [EDITOR_SAMPLE, PREVIEW_SAMPLE] {
+            for id in [EDITOR_SAMPLE, PREVIEW_SAMPLE, CODE_SAMPLE] {
                 child(w!("STATIC"), PCWSTR::null(), id, crate::SS_OWNERDRAW)?;
             }
             for (id, title) in [
@@ -321,7 +336,11 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                 scroll: [0; 3],
                 background: background::Edit::Keep,
                 syncing: false,
-                samples: [draft.editor.clone(), draft.preview.clone()],
+                samples: [
+                    draft.editor.clone(),
+                    draft.preview.clone(),
+                    draft.code.clone(),
+                ],
             })
         });
         apply_fonts(window);
@@ -392,6 +411,8 @@ fn apply_fonts(window: HWND) {
             PREVIEW_LABEL,
             EDITOR_UNIT,
             PREVIEW_UNIT,
+            CODE_LABEL,
+            CODE_UNIT,
             STATUS,
             BG_NAME,
             BG_AMOUNT,
@@ -409,7 +430,10 @@ fn apply_fonts(window: HWND) {
             unsafe {
                 SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
             }
-            if matches!(id, EDITOR_FONT | PREVIEW_FONT | EDITOR_SIZE | PREVIEW_SIZE) {
+            if matches!(
+                id,
+                EDITOR_FONT | PREVIEW_FONT | CODE_FONT | EDITOR_SIZE | PREVIEW_SIZE | CODE_SIZE
+            ) {
                 appearance_fields::set_heights(control);
             }
         }
@@ -436,7 +460,10 @@ fn layout(window: HWND) -> Option<RECT> {
     let card_width = ((width - 2 * margin - (columns - 1) * gap) / columns).max(100);
     let rows = (Theme::ALL.len() as i32 + columns - 1) / columns;
     let samples_stacked = width < 540;
-    let license_y = if samples_stacked { 447 } else { 308 };
+    // Keep the footer visible at the default size after adding the code row.
+    let sample_height = 82;
+    let sample_step = sample_height + 10;
+    let license_y = 223 + sample_height + 6 + if samples_stacked { 2 * sample_step } else { 0 };
     let (page, offset, footer, height) = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
         let minimum = match state.page {
@@ -507,6 +534,7 @@ fn layout(window: HWND) -> Option<RECT> {
     for (row, label, combo, size, unit) in [
         (0, EDITOR_LABEL, EDITOR_FONT, EDITOR_SIZE, EDITOR_UNIT),
         (1, PREVIEW_LABEL, PREVIEW_FONT, PREVIEW_SIZE, PREVIEW_UNIT),
+        (2, CODE_LABEL, CODE_FONT, CODE_SIZE, CODE_UNIT),
     ] {
         let y = 76 + row * 50;
         put(label, margin, y + 8, 62, 24, page == 1);
@@ -524,9 +552,12 @@ fn layout(window: HWND) -> Option<RECT> {
     let sample_width = if samples_stacked {
         width - 2 * margin
     } else {
-        (width - 2 * margin - gap) / 2
+        (width - 2 * margin - 2 * gap) / 3
     };
-    for (index, id) in [EDITOR_SAMPLE, PREVIEW_SAMPLE].into_iter().enumerate() {
+    for (index, id) in [EDITOR_SAMPLE, PREVIEW_SAMPLE, CODE_SAMPLE]
+        .into_iter()
+        .enumerate()
+    {
         let index = index as i32;
         put(
             id,
@@ -536,9 +567,13 @@ fn layout(window: HWND) -> Option<RECT> {
                 } else {
                     index * (sample_width + gap)
                 },
-            173 + if samples_stacked { index * 139 } else { 0 },
+            223 + if samples_stacked {
+                index * sample_step
+            } else {
+                0
+            },
             sample_width,
-            129,
+            sample_height,
             page == 1,
         );
     }
@@ -576,9 +611,16 @@ fn layout(window: HWND) -> Option<RECT> {
     }
     let dirty = placement::batch(&placements);
     if page == 1 {
-        for id in [EDITOR_FONT, PREVIEW_FONT, EDITOR_SIZE, PREVIEW_SIZE] {
+        for id in [
+            EDITOR_FONT,
+            PREVIEW_FONT,
+            CODE_FONT,
+            EDITOR_SIZE,
+            PREVIEW_SIZE,
+            CODE_SIZE,
+        ] {
             if let Some(control) = item(window, id) {
-                if matches!(id, EDITOR_FONT | PREVIEW_FONT) {
+                if matches!(id, EDITOR_FONT | PREVIEW_FONT | CODE_FONT) {
                     unsafe {
                         SendMessageW(
                             control,
@@ -662,7 +704,11 @@ fn sync(window: HWND, draft: &Appearance) {
         state.background = background::Edit::Keep;
         Some(std::mem::replace(
             &mut state.samples,
-            [draft.editor.clone(), draft.preview.clone()],
+            [
+                draft.editor.clone(),
+                draft.preview.clone(),
+                draft.code.clone(),
+            ],
         ))
     });
     if let Some(label) = item(window, BG_NAME) {
@@ -681,6 +727,7 @@ fn sync(window: HWND, draft: &Appearance) {
     for (id, value) in [
         (EDITOR_SIZE, draft.editor.points),
         (PREVIEW_SIZE, draft.preview.points),
+        (CODE_SIZE, draft.code.points),
     ] {
         if let Some(control) = item(window, id)
             && font_points(control) != Some(value)
@@ -696,7 +743,11 @@ fn sync(window: HWND, draft: &Appearance) {
             appearance_fields::reset_edit_selection(control);
         }
     }
-    for (id, font) in [(EDITOR_FONT, &draft.editor), (PREVIEW_FONT, &draft.preview)] {
+    for (id, font) in [
+        (EDITOR_FONT, &draft.editor),
+        (PREVIEW_FONT, &draft.preview),
+        (CODE_FONT, &draft.code),
+    ] {
         let Some(combo) = item(window, id) else {
             continue;
         };
@@ -726,7 +777,10 @@ fn sync(window: HWND, draft: &Appearance) {
         });
         update_combo(window, id, "", selection);
     }
-    if let Some([editor, preview]) = old_samples {
+    if let Some([editor, preview, code]) = old_samples {
+        if code != draft.code {
+            refresh_sample(window, CODE_SAMPLE);
+        }
         if editor != draft.editor {
             refresh_sample(window, EDITOR_SAMPLE);
         }
@@ -847,9 +901,7 @@ fn update_combo(window: HWND, id: usize, query: &str, choice: Option<usize>) {
             SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
             appearance_fields::reset_edit_selection(combo);
         } else {
-            if open {
-                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
-            }
+            SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(open as usize)), None);
             text(combo, query);
             if selection.0 >= 0 {
                 SendMessageW(combo, CB_SETEDITSEL, None, Some(LPARAM(selection.0)));
@@ -897,16 +949,16 @@ fn refresh_sample(window: HWND, id: usize) {
     }
 }
 
-fn paint_sample(window: HWND, draw: &DRAWITEMSTRUCT, editor: bool) -> LRESULT {
-    let (family, points) = if editor {
-        (EDITOR_FONT, EDITOR_SIZE)
-    } else {
-        (PREVIEW_FONT, PREVIEW_SIZE)
+fn paint_sample(window: HWND, draw: &DRAWITEMSTRUCT) -> LRESULT {
+    let (index, family, points) = match draw.CtlID as usize {
+        EDITOR_SAMPLE => (0, EDITOR_FONT, EDITOR_SIZE),
+        PREVIEW_SAMPLE => (1, PREVIEW_FONT, PREVIEW_SIZE),
+        _ => (2, CODE_FONT, CODE_SIZE),
     };
     let family = selected_font(window, family);
     let points = item(window, points).and_then(font_points);
     let font = STATE.with_borrow_mut(|slot| {
-        let sample = &mut slot.as_mut()?.samples[usize::from(!editor)];
+        let sample = &mut slot.as_mut()?.samples[index];
         if let Some(family) = family {
             sample.family = family;
         }
@@ -916,7 +968,7 @@ fn paint_sample(window: HWND, draw: &DRAWITEMSTRUCT, editor: bool) -> LRESULT {
         Some(sample.clone())
     });
     font.map_or(LRESULT(0), |font| {
-        appearance_fields::sample(draw, &font, editor)
+        appearance_fields::sample(draw, &font, index)
     })
 }
 
@@ -936,6 +988,7 @@ fn submit(window: HWND, close: bool) {
     for (font, faces, size) in [
         (&mut draft.editor, EDITOR_FONT, EDITOR_SIZE),
         (&mut draft.preview, PREVIEW_FONT, PREVIEW_SIZE),
+        (&mut draft.code, CODE_FONT, CODE_SIZE),
     ] {
         let Some(family) = selected_font(window, faces) else {
             select_page(window, 1);
@@ -1079,6 +1132,9 @@ pub fn message(message: &MSG) -> bool {
     let Some(window) = window() else {
         return false;
     };
+    if !saving() && appearance_fields::dropdown::message(window, message) {
+        return true;
+    }
     if message.hwnd != window && !unsafe { IsChild(window, message.hwnd).as_bool() } {
         return false;
     }
@@ -1132,6 +1188,10 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_MOVE | WM_ACTIVATE if message == WM_MOVE || wparam.0 & 0xffff == 0 => {
+                appearance_fields::dropdown::close();
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_TIMER if wparam.0 == SAVE_PROGRESS_TIMER => {
                 // KillTimer does not remove an already queued WM_TIMER. Check
                 // the start of this save before displaying a previous timer's progress.
@@ -1152,8 +1212,11 @@ unsafe extern "system" fn procedure(
                 if draw.CtlType == ODT_COMBOBOX {
                     return appearance_fields::list_item(draw);
                 }
-                if matches!(draw.CtlID as usize, EDITOR_SAMPLE | PREVIEW_SAMPLE) {
-                    return paint_sample(window, draw, draw.CtlID as usize == EDITOR_SAMPLE);
+                if matches!(
+                    draw.CtlID as usize,
+                    EDITOR_SAMPLE | PREVIEW_SAMPLE | CODE_SAMPLE
+                ) {
+                    return paint_sample(window, draw);
                 }
                 if let Some(theme) = card(draw.CtlID as usize) {
                     let selected = STATE.with_borrow(|slot| {
@@ -1179,6 +1242,7 @@ unsafe extern "system" fn procedure(
                 );
             }
             WM_SIZE => {
+                appearance_fields::dropdown::close();
                 layout(window);
             }
             WM_GETMINMAXINFO => {
@@ -1238,7 +1302,7 @@ unsafe extern "system" fn procedure(
                     }
                     return LRESULT(0);
                 }
-                if matches!(id, EDITOR_FONT | PREVIEW_FONT)
+                if matches!(id, EDITOR_FONT | PREVIEW_FONT | CODE_FONT)
                     && notification == CBN_EDITCHANGE
                     && let Some(combo) = item(window, id)
                 {
@@ -1251,14 +1315,19 @@ unsafe extern "system" fn procedure(
                     {
                         update_combo(window, id, &read_text(combo), None);
                     }
-                } else if matches!(id, EDITOR_FONT | PREVIEW_FONT | EDITOR_SIZE | PREVIEW_SIZE) {
+                } else if matches!(
+                    id,
+                    EDITOR_FONT | PREVIEW_FONT | CODE_FONT | EDITOR_SIZE | PREVIEW_SIZE | CODE_SIZE
+                ) {
                     if matches!(
                         notification,
                         CBN_SELCHANGE | CBN_SELENDOK | CBN_EDITCHANGE | CBN_CLOSEUP
                     ) {
                         refresh_sample(
                             window,
-                            if matches!(id, EDITOR_FONT | EDITOR_SIZE) {
+                            if matches!(id, CODE_FONT | CODE_SIZE) {
+                                CODE_SAMPLE
+                            } else if matches!(id, EDITOR_FONT | EDITOR_SIZE) {
                                 EDITOR_SAMPLE
                             } else {
                                 PREVIEW_SAMPLE
@@ -1266,6 +1335,9 @@ unsafe extern "system" fn procedure(
                         );
                     }
                     if let Some(control) = item(window, id) {
+                        if notification == CBN_KILLFOCUS {
+                            appearance_fields::dropdown::show(control, false);
+                        }
                         if matches!(notification, CBN_KILLFOCUS | CBN_CLOSEUP) {
                             appearance_fields::reset_edit_selection(control);
                         }

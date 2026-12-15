@@ -39,8 +39,12 @@ def preview_picture(host, preview, output):
                              pane.right - frame.left, pane.bottom - frame.top))
 
 
+def preview_margin(width):
+    return max(34.0, min(50.0, width * 0.075), (width - 740.0) / 2.0)
+
+
 def light_code_rail(picture, scale):
-    margin = max(24.0, (picture.width / scale - 740.0) / 2.0)
+    margin = preview_margin(picture.width / scale)
     left, right = round((margin + 12) * scale), picture.width - round((margin + 12) * scale)
     start, end = left + round(7 * scale), left + round(17 * scale)
     track = right - round(15 * scale)
@@ -111,7 +115,8 @@ def copy_while_clipboard_is_busy(exe, out):
             raise ct.WinError(ct.get_last_error())
         before = USER32.GetClipboardSequenceNumber()
         try:
-            click(preview, pane.right / scale - 46, 32)
+            width = pane.right / scale
+            click(preview, width - preview_margin(width) - 27, 62)
             copy = wait_until(lambda: event(log, "preview_code_copy"), child)
             assert not copy["details"]["success"] and copy["details"]["hresult"]
             assert copy["details"]["bytes"] == len("let value = 42;\n")

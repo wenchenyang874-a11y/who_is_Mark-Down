@@ -280,7 +280,8 @@ impl App {
             .last()
             .and_then(|row| self.preview_extents.get(row))
             .map_or(0.0, |&extent| {
-                (extent - self.preview_height + 22.0).clamp(0.0, (extent - 1.0).max(0.0))
+                (extent - self.preview_height + crate::preview::VERTICAL_SPACE)
+                    .clamp(0.0, (extent - 1.0).max(0.0))
             })
     }
 
@@ -1440,7 +1441,7 @@ fn apply_appearance(
     let work = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut().filter(|app| !app.closing)?;
         let editor_changed = app.appearance.editor != value.editor;
-        let preview_changed = app.appearance.preview != value.preview;
+        let preview_changed = app.appearance.preview != value.preview || app.appearance.code != value.code;
         let mut background_changed = app.appearance.background != value.background;
         if let background::Update::Replace(image) = background {
             app.background_image = image;
@@ -1452,7 +1453,7 @@ fn apply_appearance(
             app.preview_extents.clear();
             app.preview_fits = false;
             if let Some(renderer) = app.renderer.as_mut()
-                && let Err(error) = renderer.set_font(&app.appearance.preview) {
+                && let Err(error) = renderer.set_font(&app.appearance.preview, &app.appearance.code) {
                 app.diagnostics.log.event("appearance_preview_font_failed", json!({"operation": operation, "hresult": error.code().0}));
             }
             app.preview_frame = Frame::default();

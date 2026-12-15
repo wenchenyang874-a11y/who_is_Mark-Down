@@ -542,6 +542,8 @@ pub enum Icon {
     Shirt,
     PanelLeft,
     Document,
+    ChevronDown,
+    ChevronUp,
 }
 
 impl Icon {
@@ -555,6 +557,8 @@ impl Icon {
             Self::Shirt => 5,
             Self::PanelLeft => 6,
             Self::Document => 7,
+            Self::ChevronDown => 8,
+            Self::ChevronUp => 9,
         }
     }
 
@@ -570,6 +574,12 @@ impl Icon {
             Self::Shirt => include_str!("../assets/icons/ic_fluent_shirt_20_regular.svg"),
             Self::PanelLeft => include_str!("../assets/icons/ic_fluent_panel_left_20_regular.svg"),
             Self::Document => include_str!("../assets/icons/ic_fluent_document_20_regular.svg"),
+            Self::ChevronDown => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 8L10 13L15 8" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::ChevronUp => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 12L10 7L15 12" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
         }
     }
 }

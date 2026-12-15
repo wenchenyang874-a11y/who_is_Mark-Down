@@ -11,7 +11,7 @@ from PIL import Image, ImageChops
 
 from capture_hwnd import capture
 from round2 import command, event, message, spawn
-from round4_render import light_code_rail, preview_picture, repaint
+from round4_render import light_code_rail, preview_margin, preview_picture, repaint
 from round8_appearance import item, set_text
 from round9_appearance import filter_font, text
 from round10_workspace import close
@@ -139,10 +139,10 @@ def code_controls(exe, out):
         scale = USER32.GetDpiForWindow(preview) / 96
         repaint(preview)
         before = preview_picture(host, preview, out / "code-initial.png")
-        margin = round(max(24.0, (before.width / scale - 740.0) / 2.0) * scale)
+        margin = round(preview_margin(before.width / scale) * scale)
         left, right = margin + round(12 * scale), before.width - margin - round(12 * scale)
-        button_x, button_y = right - round(15 * scale), round(42 * scale)
-        card = (right - round(31 * scale), round(28 * scale), right, round(55 * scale))
+        button_x, button_y = right - round(15 * scale), round(62 * scale)
+        card = (right - round(31 * scale), round(48 * scale), right, round(75 * scale))
         initial_icon = before.crop(card)
         move_pointer(host, preview, button_x, button_y, child)
         message(preview, 0x0200, 0, point(button_x, button_y))

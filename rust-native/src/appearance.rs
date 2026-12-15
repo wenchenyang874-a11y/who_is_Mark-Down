@@ -160,6 +160,7 @@ pub struct Appearance {
     pub theme: Theme,
     pub editor: Font,
     pub preview: Font,
+    pub code: Font,
     pub background: Background,
 }
 
@@ -169,6 +170,7 @@ impl Default for Appearance {
             theme: Theme::System,
             editor: Font::new("Consolas", 12),
             preview: Font::new("Microsoft YaHei UI", 12),
+            code: Font::new("Consolas", 11),
             background: Background::default(),
         }
     }
@@ -198,6 +200,7 @@ fn decode(bytes: &[u8]) -> Option<Appearance> {
     for (name, font) in [
         ("editor", &mut appearance.editor),
         ("preview", &mut appearance.preview),
+        ("code", &mut appearance.code),
     ] {
         let data = &value[name];
         if let Some(family) = data["family"].as_str().filter(|name| {
@@ -222,6 +225,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_profile_gets_independent_code_defaults() {
+        let old = decode(br#"{"preview":{"points":20}}"#).unwrap();
+        assert_eq!(old.preview.points, 20);
+        assert_eq!(old.code, Font::new("Consolas", 11));
+    }
+
+    #[test]
     fn simultaneous_settings_edit_merges_fields_in_the_native_profile() {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("native");
@@ -232,6 +242,7 @@ mod tests {
         };
         let mut large = old.clone();
         large.preview.points = 18;
+        large.code = Font::new("wimd:jetbrains-mono", 14);
         assert_eq!(load(&profile).unwrap(), (old.clone(), false));
         assert_eq!(
             save(
@@ -259,6 +270,7 @@ mod tests {
         .value;
         assert_eq!(merged.theme, Theme::Dark);
         assert_eq!(merged.preview.points, 18);
+        assert_eq!(merged.code, Font::new("wimd:jetbrains-mono", 14));
         assert_eq!(merged.editor, old.editor);
         assert_eq!(load(&profile).unwrap(), (merged, false));
         assert!(!profile.join("window.json").exists());
@@ -338,6 +350,7 @@ pub fn save(
     for (stored, old, next) in [
         (&mut result.editor, previous.editor, draft.editor),
         (&mut result.preview, previous.preview, draft.preview),
+        (&mut result.code, previous.code, draft.code),
     ] {
         if next.family != old.family {
             stored.family = next.family;
@@ -364,6 +377,7 @@ pub fn save(
     let encoded = json!({"theme": result.theme.key(),
         "editor": {"family": result.editor.family, "points": result.editor.points},
         "preview": {"family": result.preview.family, "points": result.preview.points},
+        "code": {"family": result.code.family, "points": result.code.points},
         "background": {"asset": result.background.asset, "opacity": result.background.opacity}})
     .to_string();
     if bytes.as_deref() != Some(encoded.as_bytes()) {

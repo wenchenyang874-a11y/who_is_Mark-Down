@@ -1,5 +1,8 @@
 //! Themed drawing for editable native combo boxes and font samples.
 
+#[path = "appearance_dropdown.rs"]
+pub(super) mod dropdown;
+
 use std::ffi::OsStr;
 
 use windows::{
@@ -148,23 +151,27 @@ fn field(combo: HWND, dc: HDC) {
             );
             let x = (info.rcButton.left + info.rcButton.right) / 2;
             let y = (rect.top + rect.bottom) / 2;
-            let direction = if expanded { -1 } else { 1 };
-            let pen = CreatePen(
-                PS_SOLID,
-                px(1).max(1),
+
+            let half = px(9);
+            chrome_paint::icon(
+                dc,
+                &RECT {
+                    left: x - half,
+                    top: y - half,
+                    right: x + half,
+                    bottom: y + half,
+                },
+                if expanded {
+                    chrome_paint::Icon::ChevronUp
+                } else {
+                    chrome_paint::Icon::ChevronDown
+                },
                 if active || hover {
                     palette.ink
                 } else {
                     palette.muted
-                }
-                .rgb(),
+                },
             );
-            let previous = SelectObject(dc, pen.into());
-            let _ = MoveToEx(dc, x - px(4), y - direction * px(2), None);
-            let _ = LineTo(dc, x, y + direction * px(2));
-            let _ = LineTo(dc, x + px(5), y - direction * px(2) - direction);
-            SelectObject(dc, previous);
-            let _ = DeleteObject(pen.into());
         });
     }
 }
@@ -179,6 +186,25 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     unsafe {
         match message {
+            // Native dropdown animation stalls each press. Treat double-click as
+            // another press and keep the editable child in charge of text input.
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                dropdown::toggle(combo);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => return LRESULT(0),
+            CB_GETDROPPEDSTATE => return LRESULT(dropdown::opened(combo) as isize),
+            CB_SHOWDROPDOWN => {
+                dropdown::show(combo, wparam.0 != 0);
+                return LRESULT(1);
+            }
+            WM_MOUSEWHEEL if dropdown::opened(combo) => {
+                dropdown::wheel(wparam);
+                return LRESULT(0);
+            }
+            WM_WINDOWPOSCHANGED | WM_KILLFOCUS | WM_CANCELMODE if dropdown::opened(combo) => {
+                dropdown::close();
+            }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 field(combo, BeginPaint(combo, &mut paint));
@@ -198,6 +224,7 @@ unsafe extern "system" fn procedure(
                 crate::repaint::hover(combo, inside, message == WM_MOUSELEAVE);
             }
             WM_NCDESTROY => {
+                dropdown::show(combo, false);
                 crate::repaint::forget(combo);
                 let _ = RemoveWindowSubclass(combo, Some(procedure), id);
             }
@@ -224,52 +251,66 @@ pub fn list_item(draw: &DRAWITEMSTRUCT) -> LRESULT {
     } else {
         palette.editor
     };
-    chrome_paint::buffered(draw.hDC, &draw.rcItem, background, |dc| unsafe {
+    chrome_paint::buffered(draw.hDC, &draw.rcItem, background, |dc| {
         if draw.itemID != u32::MAX {
-            let index = Some(WPARAM(draw.itemID as usize));
-            let length = SendMessageW(window, CB_GETLBTEXTLEN, index, None).0;
-            if length > 0 {
-                let mut label = vec![0; length as usize + 1];
-                SendMessageW(
-                    window,
-                    CB_GETLBTEXT,
-                    index,
-                    Some(LPARAM(label.as_mut_ptr() as isize)),
-                );
-                let saved = SaveDC(dc);
-                SelectObject(dc, chrome::font(window, false));
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(
-                    dc,
-                    (if disabled {
-                        palette.muted
-                    } else if selected {
-                        palette.selected_ink
-                    } else {
-                        palette.ink
-                    })
-                    .rgb(),
-                );
-                let inset = 10 * dpi(window) / 96;
-                let mut rect = RECT {
-                    left: draw.rcItem.left + inset,
-                    right: draw.rcItem.right - inset,
-                    ..draw.rcItem
-                };
-                DrawTextW(
-                    dc,
-                    &mut label[..length as usize],
-                    &mut rect,
-                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-                let _ = RestoreDC(dc, saved);
-            }
+            draw_label(
+                window,
+                dc,
+                draw.itemID as usize,
+                draw.rcItem,
+                selected,
+                disabled,
+            );
         }
     });
     LRESULT(1)
 }
 
-pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
+fn draw_label(window: HWND, dc: HDC, index: usize, area: RECT, selected: bool, disabled: bool) {
+    unsafe {
+        let palette = appearance::current();
+        let index = Some(WPARAM(index));
+        let length = SendMessageW(window, CB_GETLBTEXTLEN, index, None).0;
+        if length > 0 {
+            let mut label = vec![0; length as usize + 1];
+            SendMessageW(
+                window,
+                CB_GETLBTEXT,
+                index,
+                Some(LPARAM(label.as_mut_ptr() as isize)),
+            );
+            let saved = SaveDC(dc);
+            SelectObject(dc, chrome::font(window, false));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(
+                dc,
+                (if disabled {
+                    palette.muted
+                } else if selected {
+                    palette.selected_ink
+                } else {
+                    palette.ink
+                })
+                .rgb(),
+            );
+            let inset = 10 * dpi(window) / 96;
+            let mut rect = RECT {
+                left: area.left + inset,
+                right: area.right - inset,
+                ..area
+            };
+            DrawTextW(
+                dc,
+                &mut label[..length as usize],
+                &mut rect,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+}
+
+pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, index: usize) -> LRESULT {
     let palette = appearance::current();
     let dpi = dpi(draw.hwndItem);
     let px = |n| n * dpi / 96;
@@ -285,7 +326,7 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
             &rc,
             appearance::CARD_RADIUS,
             dpi,
-            if editor {
+            if index == 0 {
                 palette.editor
             } else {
                 palette.preview
@@ -311,11 +352,7 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
         SetTextColor(dc, palette.muted.rgb());
         SelectObject(dc, chrome::font(draw.hwndItem, false));
         render(
-            if editor {
-                "编辑区示例"
-            } else {
-                "预览区示例"
-            },
+            ["编辑区示例", "预览区示例", "代码块 / 行内代码"][index],
             10,
             32,
             DT_END_ELLIPSIS,
@@ -341,13 +378,9 @@ pub fn sample(draw: &DRAWITEMSTRUCT, font: &Font, editor: bool) -> LRESULT {
         }
         SetTextColor(dc, palette.ink.rgb());
         render(
-            if editor {
-                "中文 Aa 0123"
-            } else {
-                "阅读 Aa 0123"
-            },
+            ["中文 Aa 0123", "阅读 Aa 0123", "fn sum(x: i32)"][index],
             32,
-            121,
+            (rc.bottom - rc.top) * 96 / dpi - 4,
             DT_VCENTER | DT_END_ELLIPSIS,
         );
         let _ = RestoreDC(dc, saved);

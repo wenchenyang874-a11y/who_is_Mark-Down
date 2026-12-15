@@ -23,7 +23,7 @@ use windows::{
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         },
     },
-    core::{BOOL, Result, w},
+    core::{BOOL, Interface, Result, w},
 };
 use windows_numerics::Vector2;
 
@@ -32,6 +32,16 @@ use crate::{
     images::Pixels,
     preview_selection::{Position, Selection},
 };
+
+#[path = "preview_table.rs"]
+mod table;
+
+const PAGE_EDGE: f32 = 12.0;
+const CONTENT_WIDTH: f32 = 740.0;
+const CONTENT_TOP: f32 = PAGE_EDGE + 30.0;
+// The last row extent already includes the trailing 14 DIP paragraph gap.
+const END_SPACE: f32 = CONTENT_TOP - 14.0;
+pub(crate) const VERTICAL_SPACE: f32 = CONTENT_TOP + END_SPACE;
 
 pub struct Preview {
     graphics: ID2D1Factory,
@@ -43,7 +53,9 @@ pub struct Preview {
 }
 
 struct Typography {
-    system_fonts: Option<IDWriteFontCollection>,
+    latin_bold: Option<windows::core::PCWSTR>,
+    code_collection: Option<IDWriteFontCollection>,
+    code_family: Vec<u16>,
     body: IDWriteTextFormat,
     bold: IDWriteTextFormat,
     code: IDWriteTextFormat,
@@ -514,6 +526,7 @@ impl<'a> TextSpec<'a> {
 /// invalidate it, and retained text has both a size and an entry budget.
 #[derive(Default)]
 struct TextCache {
+    tables: table::Columns,
     context: Option<(Option<u64>, u64, u32, u32)>,
     entries: HashMap<TextKey, (Rc<MeasuredText>, usize)>,
     order: VecDeque<TextKey>,
@@ -548,11 +561,11 @@ impl TextCache {
 }
 
 impl Preview {
-    pub fn new(font: &Font) -> Result<Self> {
+    pub fn new(font: &Font, code_font: &Font) -> Result<Self> {
         unsafe {
             let graphics = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let text_factory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let typography = Typography::new(&text_factory, font)?;
+            let typography = Typography::new(&text_factory, font, code_font)?;
             Ok(Self {
                 graphics,
                 text_factory,
@@ -564,15 +577,59 @@ impl Preview {
         }
     }
 
-    pub fn set_font(&mut self, font: &Font) -> Result<()> {
-        self.typography = Typography::new(&self.text_factory, font)?;
+    pub fn set_font(&mut self, font: &Font, code_font: &Font) -> Result<()> {
+        self.typography = Typography::new(&self.text_factory, font, code_font)?;
         *self.layouts.get_mut() = TextCache::default();
         Ok(())
     }
 }
 
 impl Typography {
-    fn new(text_factory: &IDWriteFactory, font: &Font) -> Result<Self> {
+    fn strong(
+        &self,
+        layout: &IDWriteTextLayout,
+        text: &[u16],
+        range: DWRITE_TEXT_RANGE,
+    ) -> Result<()> {
+        unsafe {
+            layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+        }
+        // The legacy default stack uses Segoe for Latin and YaHei for Chinese.
+        // Apply this only to ASCII spans, keeping UTF-16 surrogate pairs intact.
+        if let Some(face) = self.latin_bold {
+            let start = range.startPosition as usize;
+            let units = &text[start..start + range.length as usize];
+            let mut cursor = range.startPosition;
+            for span in units.chunk_by(|a, b| (*a < 128) == (*b < 128)) {
+                let length = span.len() as u32;
+                if span[0] < 128 {
+                    unsafe {
+                        layout.SetFontFamilyName(
+                            face,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: cursor,
+                                length,
+                            },
+                        )?;
+                    }
+                }
+                cursor += length;
+            }
+        }
+        Ok(())
+    }
+
+    fn inline_font(&self, layout: &IDWriteTextLayout, range: DWRITE_TEXT_RANGE) -> Result<()> {
+        unsafe {
+            if let Some(collection) = &self.code_collection {
+                layout.SetFontCollection(collection, range)?;
+            }
+            layout.SetFontFamilyName(windows::core::PCWSTR(self.code_family.as_ptr()), range)?;
+            layout.SetFontSize(self.code.GetFontSize(), range)
+        }
+    }
+
+    fn new(text_factory: &IDWriteFactory, font: &Font, code_font: &Font) -> Result<Self> {
         let bundled = crate::fonts::bundled(&font.family);
         let family = crate::wide(std::ffi::OsStr::new(
             bundled.map_or(font.family.as_str(), |font| font.family),
@@ -582,18 +639,47 @@ impl Typography {
             let custom = bundled
                 .map(|font| font.collection(text_factory))
                 .transpose()?;
-            let mut system_fonts = None;
-            if custom.is_some() {
-                text_factory.GetSystemFontCollection(&mut system_fonts, false)?;
+            // Inline code must switch collections even when only the body uses a bundled face.
+            let local = crate::fonts::bundled(&code_font.family);
+            let mut code_collection = local.and_then(|face| face.collection(text_factory).ok());
+            let code_name = match local {
+                Some(face) if code_collection.is_some() => face.family,
+                Some(_) => "Consolas",
+                None => code_font.family.as_str(),
+            };
+            let code_family = crate::wide(std::ffi::OsStr::new(code_name));
+            if custom.is_some() && code_collection.is_none() {
+                text_factory.GetSystemFontCollection(&mut code_collection, false)?;
             }
+            let latin_bold = if font.family == "Microsoft YaHei UI" {
+                let mut system = None;
+                text_factory.GetSystemFontCollection(&mut system, false)?;
+                let mut found = BOOL(0);
+                let mut index = 0;
+                let variable = w!("Segoe UI Variable Text");
+                if let Some(collection) = system {
+                    collection.FindFamilyName(variable, &mut index, &mut found)?;
+                }
+                Some(if found.as_bool() {
+                    variable
+                } else {
+                    w!("Segoe UI")
+                })
+            } else {
+                None
+            };
             let format = |size, bold, code| {
                 text_factory.CreateTextFormat(
                     if code {
-                        w!("Consolas")
+                        windows::core::PCWSTR(code_family.as_ptr())
                     } else {
                         windows::core::PCWSTR(family.as_ptr())
                     },
-                    if code { None } else { custom.as_ref() },
+                    if code {
+                        code_collection.as_ref()
+                    } else {
+                        custom.as_ref()
+                    },
                     if bold {
                         DWRITE_FONT_WEIGHT_SEMI_BOLD
                     } else {
@@ -601,13 +687,13 @@ impl Typography {
                     },
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    size * scale,
+                    if code { size } else { size * scale },
                     w!("zh-CN"),
                 )
             };
             let body = format(16.0, false, false)?;
             let bold = format(16.0, true, false)?;
-            let code = format(15.0, false, true)?;
+            let code = format(code_font.dips(), false, true)?;
             let headings = [
                 format(34.0, true, false)?,
                 format(26.0, true, false)?,
@@ -661,7 +747,9 @@ impl Typography {
                 label("图表无法显示", 152.0)?,
             ];
             Ok(Self {
-                system_fonts,
+                latin_bold,
+                code_collection,
+                code_family,
                 body,
                 bold,
                 code,
@@ -733,6 +821,21 @@ impl Preview {
                 let target = self
                     .graphics
                     .CreateHwndRenderTarget(&properties, &window_properties)?;
+                // Match the neutral text edges of the transparent WebView preview.
+                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                if let Ok(factory) = self.text_factory.cast::<IDWriteFactory2>()
+                    && let Ok(params) = factory.CreateCustomRenderingParams(
+                        1.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        DWRITE_PIXEL_GEOMETRY_FLAT,
+                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                        DWRITE_GRID_FIT_MODE_DISABLED,
+                    )
+                {
+                    target.SetTextRenderingParams(&params);
+                }
                 let ink = target.CreateSolidColorBrush(&palette.ink.d2d(1.0), None)?;
                 let border = target.CreateSolidColorBrush(&palette.border.d2d(1.0), None)?;
                 let muted = target.CreateSolidColorBrush(&palette.muted.d2d(1.0), None)?;
@@ -793,12 +896,14 @@ impl Preview {
         dpi: f32,
         scene: Scene<'_>,
     ) -> Result<Frame> {
-        let mut flow = ViewportFlow::new(
-            size.width as f32 * 96.0 / dpi,
-            size.height as f32 * 96.0 / dpi,
-        )
-        .with_width_limit(740.0)
-        .with_offset(scene.offset);
+        let width = size.width as f32 * 96.0 / dpi;
+        let height = size.height as f32 * 96.0 / dpi;
+        // Reserve space for the heading toggle without squeezing narrow tables.
+        let margin = (width * 0.075).clamp(34.0, 50.0);
+        let mut flow = ViewportFlow::new(width, height)
+            .with_margins(margin, CONTENT_TOP)
+            .with_width_limit(CONTENT_WIDTH)
+            .with_offset(scene.offset);
         let mut frame = Frame {
             selection: scene.selection,
             ..Frame::default()
@@ -929,12 +1034,12 @@ impl Preview {
                     cells,
                     align,
                 } => {
-                    let cell_width = ViewportFlow::column_width(width, cells.len());
+                    let widths = self.table_columns(scene.layout, row, width, cells.len())?;
                     let mut layouts = Vec::with_capacity(cells.len());
-                    let padding = (cell_width / 5.0).min(11.0);
-                    let text_width = (cell_width - 2.0 * padding).max(1.0);
-                    let mut row_height: f32 = 30.0;
+                    let mut row_height: f32 = 32.0;
                     for (index, cell) in cells.iter().enumerate() {
+                        let padding = table::padding(width, widths.len()).min(widths[index] * 0.2);
+                        let text_width = (widths[index] - 2.0 * padding).max(1.0);
                         let layout = self.measure(
                             (row, index),
                             TextSpec {
@@ -949,8 +1054,8 @@ impl Preview {
                             &mut frame,
                             scene.images,
                         )?;
-                        row_height = row_height.max(layout.height + 12.0);
-                        layouts.push(layout);
+                        row_height = row_height.max(layout.height + 16.0);
+                        layouts.push((layout, padding, text_width));
                     }
                     let row_bounds = D2D_RECT_F {
                         left: x,
@@ -958,43 +1063,17 @@ impl Preview {
                         right: x + width,
                         bottom: y + row_height,
                     };
-                    unsafe {
-                        if *header {
-                            surface
-                                .target
-                                .FillRectangle(&row_bounds, &surface.code_background);
-                        } else if row % 2 == 0 && !surface.palette.high_contrast() {
-                            surface
-                                .target
-                                .FillRectangle(&row_bounds, &surface.soft_panel);
-                        }
-                    }
-                    if *header {
-                        surface.horizontal_line(x, x + width, y + 0.5);
-                    }
-                    surface.horizontal_line(x, x + width, y + row_height - 0.5);
-                    for (index, cell) in layouts.iter().enumerate() {
-                        let left = x + index as f32 * cell_width;
-                        if surface.palette.high_contrast() {
-                            let bounds = D2D_RECT_F {
-                                left,
-                                top: y,
-                                right: left + cell_width,
-                                bottom: y + row_height,
-                            };
-                            unsafe {
-                                surface
-                                    .target
-                                    .DrawRectangle(&bounds, &surface.border, 1.0, None);
-                            }
-                        }
+                    surface.table_row(row_bounds, *header, gap != 0.0, &widths);
+                    let mut left = x;
+                    for ((cell, padding, text_width), span) in layouts.iter().zip(widths.iter()) {
                         surface.draw_text(
                             &mut frame,
                             cell,
                             left + padding,
                             y + (row_height - cell.height) / 2.0,
-                            text_width,
+                            *text_width,
                         );
+                        left += span;
                     }
                     flow.advance_with_gap(row_height, gap);
                 }
@@ -1291,11 +1370,40 @@ impl Preview {
             frame.row_extents.push((row, flow.cursor() - y));
             frame.count += 1;
         }
-        let height = size.height as f32 * 96.0 / dpi;
+        // The border belongs to the document. A fixed viewport clip would
+        // hide the first pixels of partially scrolled images and text.
+        if width > 48.0 && height > 48.0 {
+            let inset = ((width - CONTENT_WIDTH) * 0.5 - margin).max(0.0) + PAGE_EDGE;
+            let top = if start == 0 {
+                (PAGE_EDGE - scene.offset).max(-14.0)
+            } else {
+                -14.0
+            };
+            let bottom = if start + frame.count == scene.visible_rows.len() {
+                (height.max(flow.cursor() + END_SPACE)) - PAGE_EDGE
+            } else {
+                height + 14.0
+            };
+            let page = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: inset,
+                    top,
+                    right: width - inset,
+                    bottom,
+                },
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            unsafe {
+                surface
+                    .target
+                    .DrawRoundedRectangle(&page, &surface.border, 1.0, None);
+            }
+        }
         frame.content_fits = start == 0
             && scene.offset == 0.0
             && frame.count == scene.visible_rows.len()
-            && flow.cursor() <= height;
+            && flow.cursor() + END_SPACE <= height;
         frame.keyboard_targets(height);
         if let Some(hit) = scene
             .keyboard_index
@@ -1391,7 +1499,7 @@ impl Preview {
                 let range = offsets.range(&run.display);
                 unsafe {
                     if run.style.strong {
-                        layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+                        self.typography.strong(&layout, &text, range)?;
                     }
                     if run.style.emphasis {
                         layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
@@ -1400,10 +1508,7 @@ impl Preview {
                         layout.SetStrikethrough(true, range)?;
                     }
                     if run.style.monospace {
-                        if let Some(system) = &self.typography.system_fonts {
-                            layout.SetFontCollection(system, range)?;
-                        }
-                        layout.SetFontFamilyName(w!("Consolas"), range)?;
+                        self.typography.inline_font(&layout, range)?;
                         code_ranges.push(range);
                     }
                 }
