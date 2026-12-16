@@ -117,9 +117,25 @@ pub fn palette(window: HWND, immediate: bool) -> windows::core::Result<()> {
     unsafe { RedrawWindow(Some(window), None, None, flags).ok() }
 }
 
-pub fn page(window: HWND, tabs: [Option<HWND>; 2], layout: impl FnOnce() -> Option<RECT>) {
-    let frame = crate::theme_frame::ThemeFrame::begin_page(window);
-    if let Some(area) = layout() {
+// The settings window already composites its GDI children. Invalidate the
+// tabs and exchanged controls together so a single paint presents both.
+// Capturing the entire client and waiting for DWM twice stalled every click.
+pub fn page(window: HWND, layout: impl FnOnce() -> Option<RECT>) {
+    use windows::Win32::{
+        Foundation::WPARAM,
+        UI::WindowsAndMessaging::{SendMessageW, WM_SETREDRAW},
+    };
+    // A combo initially occupies its expanded height during WM_WINDOWPOSCHANGED.
+    // Suppress those intermediate paints until all embedded edits are fitted.
+    unsafe {
+        SendMessageW(window, WM_SETREDRAW, Some(WPARAM(0)), None);
+    }
+    let dirty = layout();
+    unsafe {
+        SendMessageW(window, WM_SETREDRAW, Some(WPARAM(1)), None);
+    }
+    if let Some(mut area) = dirty {
+        area.top = 0;
         unsafe {
             let _ = RedrawWindow(
                 Some(window),
@@ -128,12 +144,6 @@ pub fn page(window: HWND, tabs: [Option<HWND>; 2], layout: impl FnOnce() -> Opti
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
         }
-    }
-    for tab in tabs.into_iter().flatten() {
-        flush(tab);
-    }
-    if let Some(frame) = frame {
-        frame.present_page();
     }
 }
 

@@ -283,6 +283,47 @@ impl Scratch {
     }
 }
 
+/// Blend a bounded premultiplied BGRA sample with its anti-aliased corners.
+pub(crate) fn blend_image(dc: HDC, r: &RECT, width: i32, height: i32, pixels: &[u8]) {
+    SCRATCH.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Scratch::new();
+        }
+        let Some(s) = slot.as_mut() else { return };
+        if !s.ensure(width, height) {
+            return;
+        }
+        let stride = s.stride();
+        for (dst, src) in s
+            .pixels()
+            .chunks_exact_mut(stride)
+            .zip(pixels.chunks_exact(width as usize * 4))
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        unsafe {
+            let _ = AlphaBlend(
+                dc,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                s.dc,
+                0,
+                0,
+                width,
+                height,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+        }
+    })
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         unsafe {
@@ -537,7 +578,7 @@ fn build_mask(key: MaskKey) -> Option<Mask> {
 }
 
 /// Anti-aliased coverage of a rounded rectangle inset by `inset` pixels.
-fn coverage(width: u32, height: u32, inset: f32, radius: f32) -> Option<Vec<u8>> {
+pub(crate) fn coverage(width: u32, height: u32, inset: f32, radius: f32) -> Option<Vec<u8>> {
     let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
     let left = inset;
     let top = inset;

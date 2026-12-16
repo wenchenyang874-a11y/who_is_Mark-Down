@@ -1910,7 +1910,7 @@ impl Surface {
             self.target.DrawBitmap(
                 bitmap,
                 Some(&rect),
-                f32::from(opacity) * 0.0036,
+                crate::background::strength(opacity),
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );

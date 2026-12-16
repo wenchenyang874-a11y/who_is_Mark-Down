@@ -226,7 +226,7 @@ impl App {
         }
     }
 
-    fn operation(&mut self) -> u64 {
+    pub(crate) fn operation(&mut self) -> u64 {
         self.next_operation += 1;
         self.next_operation
     }
@@ -951,6 +951,9 @@ pub fn receive_work() {
         match reply {
             Response::Found(generation, revision, action, outcome) => {
                 find_bar::complete(generation, revision, action, outcome)
+            }
+            Response::BackgroundSample(operation, result) => {
+                appearance_window::sample_ready(operation, result.ok())
             }
             Response::ImageImported(revision, selection, doc, result) => {
                 let target = APP.with_borrow(|s| {

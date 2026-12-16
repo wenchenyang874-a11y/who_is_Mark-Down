@@ -40,6 +40,11 @@ pub enum Update {
     Replace(Option<Pixels>),
 }
 
+// The settings sample and Direct2D page must use the same readability cap.
+pub fn strength(opacity: u8) -> f32 {
+    f32::from(opacity) * 0.0036
+}
+
 pub fn valid_asset(name: &str) -> bool {
     name.strip_prefix("background-")
         .and_then(|tail| tail.strip_suffix(".asset"))

@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub enum Response {
+    BackgroundSample(u64, Result<images::Pixels, Failure>),
     ImageImported(
         u64,
         crate::editing::Selection,
@@ -144,6 +145,16 @@ impl Worker {
         let (lock, wake) = &*self.queue;
         lock.lock().unwrap().pending = Some((revision, text));
         wake.notify_one();
+    }
+
+    pub fn background_sample(&self, operation: u64, path: PathBuf) {
+        self.perform(move |log|{
+            let t=Instant::now();
+            log.event("background_sample_started",json!({"operation":operation}));
+            let result=images::background(&path).map(|(_,pixels)|pixels);
+            log.event("background_sample_finished",json!({"operation":operation,"ms":t.elapsed().as_secs_f64()*1000.0,"success":result.is_ok()}));
+            Response::BackgroundSample(operation,result)
+        });
     }
 
     pub fn import_image(

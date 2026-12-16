@@ -53,6 +53,9 @@ const PREVIEW_LABEL: usize = 413;
 const EDITOR_UNIT: usize = 414;
 const PREVIEW_UNIT: usize = 415;
 const LICENSE: usize = 416;
+mod backdrop;
+const BG_SAMPLE: usize = 433;
+const BG_SLIDER: usize = 434;
 const BG_CHOOSE: usize = 417;
 const BG_CLEAR: usize = 418;
 const BG_OPACITY: usize = 419;
@@ -117,6 +120,8 @@ struct State {
     page: usize,
     scroll: [i32; 3],
     background: background::Edit,
+    sample_op: Option<u64>,
+    sample_image: Option<crate::images::Pixels>,
     syncing: bool,
     samples: [Font; 3],
 }
@@ -243,9 +248,18 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                 (STATUS, PCWSTR::null()),
                 (BG_NAME, PCWSTR::null()),
                 (BG_AMOUNT, w!("背景强度")),
-                (BG_UNIT, w!("% · 0 为隐藏")),
+                (BG_UNIT, w!("%")),
             ] {
-                child(w!("STATIC"), title, id, WINDOW_STYLE(0))?;
+                child(
+                    w!("STATIC"),
+                    title,
+                    id,
+                    if id == BG_NAME {
+                        WINDOW_STYLE(0x4000) // SS_ENDELLIPSIS
+                    } else {
+                        WINDOW_STYLE(0)
+                    },
+                )?;
             }
             for (index, title) in PAGES.into_iter().enumerate() {
                 child(w!("BUTTON"), title, FIRST_PAGE + index, appearance::BUTTON)?;
@@ -313,11 +327,24 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                     },
                 );
             }
+            child(
+                w!("STATIC"),
+                w!("背景效果示意"),
+                BG_SAMPLE,
+                crate::SS_OWNERDRAW,
+            )?;
+            let slider = child(
+                w!("STATIC"),
+                w!("背景强度"),
+                BG_SLIDER,
+                crate::SS_OWNERDRAW | WINDOW_STYLE(0x100),
+            )?;
+            backdrop::attach(slider);
             let opacity = child(
                 w!("EDIT"),
                 PCWSTR::null(),
                 BG_OPACITY,
-                WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_NUMBER | ES_RIGHT) as u32),
+                WS_TABSTOP | WINDOW_STYLE((ES_NUMBER | ES_CENTER) as u32),
             )?;
             SendMessageW(opacity, EM_SETLIMITTEXT, Some(WPARAM(3)), None);
             Ok::<(), Error>(())
@@ -335,6 +362,8 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                 page: 0,
                 scroll: [0; 3],
                 background: background::Edit::Keep,
+                sample_op: None,
+                sample_image: None,
                 syncing: false,
                 samples: [
                     draft.editor.clone(),
@@ -469,7 +498,7 @@ fn layout(window: HWND) -> Option<RECT> {
         let minimum = match state.page {
             0 => 84 + rows * 66,
             1 => license_y + 32,
-            _ => 221,
+            _ => 308,
         };
         let footer = (area.bottom * 96 / dpi - 48).max(minimum + 28);
         let height = px(footer + 48, dpi);
@@ -578,19 +607,38 @@ fn layout(window: HWND) -> Option<RECT> {
         );
     }
     put(LICENSE, margin, license_y, 92, 32, page == 1);
+    let right = width - margin;
+    let sample_height = (footer - 64 - 144).clamp(100, 340);
+    let controls = 64 + sample_height + 12;
+    put(
+        BG_SAMPLE,
+        margin,
+        64,
+        width - 2 * margin,
+        sample_height,
+        page == 2,
+    );
     put(
         BG_NAME,
         margin,
-        73,
-        (width - 2 * margin - 187).max(70),
-        26,
+        controls + 7,
+        (width - 2 * margin - 190).max(60),
+        24,
         page == 2,
     );
-    put(BG_CHOOSE, width - margin - 174, 66, 108, 34, page == 2);
-    put(BG_CLEAR, width - margin - 59, 66, 59, 34, page == 2);
-    put(BG_AMOUNT, margin, 126, 77, 24, page == 2);
-    put(BG_OPACITY, margin + 85, 120, 48, 30, page == 2);
-    put(BG_UNIT, margin + 141, 125, 145, 24, page == 2);
+    put(BG_CHOOSE, right - 174, controls, 108, 32, page == 2);
+    put(BG_CLEAR, right - 59, controls, 59, 32, page == 2);
+    put(BG_AMOUNT, margin, controls + 55, 74, 24, page == 2);
+    put(
+        BG_SLIDER,
+        margin + 81,
+        controls + 49,
+        (width - 2 * margin - 170).max(48),
+        30,
+        page == 2,
+    );
+    put(BG_OPACITY, right - 66, controls + 55, 36, 19, page == 2);
+    put(BG_UNIT, right - 18, controls + 54, 18, 24, page == 2);
     put(
         STATUS,
         margin,
@@ -639,14 +687,13 @@ fn layout(window: HWND) -> Option<RECT> {
 }
 
 fn select_page(window: HWND, page: usize) {
-    let old = STATE.with_borrow(|slot| {
+    if !STATE.with_borrow(|slot| {
         slot.as_ref()
-            .filter(|state| state.page != page && state.pending.is_none())
-            .map(|state| state.page)
-    });
-    let Some(old) = old else { return };
-    let tabs = [old, page].map(|index| item(window, FIRST_PAGE + index));
-    crate::repaint::page(window, tabs, || {
+            .is_some_and(|s| s.page != page && s.pending.is_none())
+    }) {
+        return;
+    }
+    crate::repaint::page(window, || {
         STATE.with_borrow_mut(|slot| {
             if let Some(state) = slot.as_mut() {
                 state.page = page;
@@ -680,11 +727,35 @@ fn choose_background(window: HWND) {
 fn set_background(window: HWND, edit: background::Edit, label: &str) {
     STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut().filter(|state| state.pending.is_none()) {
+            state.sample_op = None;
+            state.sample_image = None;
+            if let background::Edit::Import(path) = &edit {
+                state.sample_op = app::APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    let op = app.operation();
+                    app.worker.background_sample(op, path.clone());
+                    Some(op)
+                });
+            }
             state.background = edit;
         }
     });
     if let Some(control) = item(window, BG_NAME) {
         text(control, label);
+    }
+    backdrop::invalidate(window);
+}
+
+// A replacement, removal, Apply or reopened dialog invalidates the old request.
+pub fn sample_ready(op: u64, image: Option<crate::images::Pixels>) {
+    let window = STATE.with_borrow_mut(|slot| {
+        let state = slot.as_mut().filter(|s| s.sample_op == Some(op))?;
+        state.sample_op = None;
+        state.sample_image = image;
+        Some(state.window)
+    });
+    if let Some(h) = window {
+        backdrop::invalidate(h);
     }
 }
 
@@ -702,6 +773,8 @@ fn sync(window: HWND, draft: &Appearance) {
     let old_samples = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
         state.background = background::Edit::Keep;
+        state.sample_op = None;
+        state.sample_image = None;
         Some(std::mem::replace(
             &mut state.samples,
             [
@@ -777,6 +850,7 @@ fn sync(window: HWND, draft: &Appearance) {
         });
         update_combo(window, id, "", selection);
     }
+    backdrop::invalidate(window);
     if let Some([editor, preview, code]) = old_samples {
         if code != draft.code {
             refresh_sample(window, CODE_SAMPLE);
@@ -1209,6 +1283,9 @@ unsafe extern "system" fn procedure(
                     return LRESULT(0);
                 }
                 let draw = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if matches!(draw.CtlID as usize, BG_SAMPLE | BG_SLIDER) {
+                    return backdrop::paint(window, draw);
+                }
                 if draw.CtlType == ODT_COMBOBOX {
                     return appearance_fields::list_item(draw);
                 }
@@ -1232,6 +1309,17 @@ unsafe extern "system" fn procedure(
                     &client(window),
                     appearance::brush(false),
                 );
+                if let Some((rect, focus)) = backdrop::field(window) {
+                    let colors = appearance::current();
+                    crate::chrome_paint::rounded(
+                        HDC(wparam.0 as *mut _),
+                        &rect,
+                        6.,
+                        dpi(window),
+                        colors.editor,
+                        Some(if focus { colors.accent } else { colors.border }),
+                    );
+                }
                 return LRESULT(1);
             }
             WM_CTLCOLORBTN => return appearance::button_background(),
@@ -1291,6 +1379,16 @@ unsafe extern "system" fn procedure(
             WM_COMMAND => {
                 let id = wparam.0 & 0xffff;
                 let notification = (wparam.0 >> 16) as u32;
+                if id == BG_OPACITY
+                    && matches!(notification, EN_SETFOCUS | EN_KILLFOCUS)
+                    && let Some((rect, _)) = backdrop::field(window)
+                {
+                    crate::repaint::exposed(window, &rect, false);
+                }
+                if id == BG_OPACITY && notification == EN_CHANGE {
+                    backdrop::invalidate(window);
+                    return LRESULT(0);
+                }
                 // Owner-drawn buttons can also notify on double-click (down).
                 // Only activation may persist the draft or destroy the window.
                 if matches!(id, APPLY | SAVE | CANCEL) && notification != BN_CLICKED {
@@ -1370,7 +1468,6 @@ unsafe extern "system" fn procedure(
             WM_DESTROY => {
                 placement::forget_children(window);
                 STATE.with_borrow_mut(Option::take);
-                crate::theme_frame::ThemeFrame::forget_page_device();
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }

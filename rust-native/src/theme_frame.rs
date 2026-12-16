@@ -1,4 +1,4 @@
-use std::{cell::RefCell, ffi::c_void, ptr::NonNull, time::Instant};
+use std::{ffi::c_void, ptr::NonNull, time::Instant};
 
 use windows::{
     Win32::{
@@ -30,10 +30,6 @@ use windows::{
 const CLIENT_FRAME: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | 2);
 const MAX_FRAME_PIXELS: u32 = 16 * 1024 * 1024;
 const UNDRAWN: [u8; 4] = [0x91, 0x0b, 0xd5, 0];
-
-thread_local! {
-    static PAGE_GPU: RefCell<Option<ID3D11Device>> = const { RefCell::new(None) };
-}
 
 struct ClientFrame {
     dc: HDC,
@@ -192,33 +188,6 @@ impl ThemeFrame {
         result.ok()
     }
 
-    pub fn begin_page(window: HWND) -> Option<Self> {
-        let started = Instant::now();
-        let gpu = PAGE_GPU
-            .with_borrow(|slot| slot.clone())
-            .map_or_else(create_gpu, Ok);
-        let result = gpu.and_then(|gpu| {
-            let frame = Self::retain([Some(window), None, None], &gpu)?;
-            PAGE_GPU.with_borrow_mut(|slot| *slot = Some(gpu));
-            Ok(frame)
-        });
-        if result.is_err() {
-            Self::forget_page_device();
-        }
-        crate::app::log_event(
-            "appearance_page_retained",
-            serde_json::json!({
-                "hresult": result.as_ref().err().map(|error| error.code().0),
-                "ms": started.elapsed().as_secs_f64() * 1000.0,
-            }),
-        );
-        result.ok()
-    }
-
-    pub fn forget_page_device() {
-        PAGE_GPU.with_borrow_mut(|slot| *slot = None);
-    }
-
     fn retain(windows: [Option<HWND>; 3], gpu: &ID3D11Device) -> Result<Self> {
         unsafe {
             let dxgi: IDXGIDevice = gpu.cast()?;
@@ -251,18 +220,6 @@ impl ThemeFrame {
 
     pub fn retains(&self, hwnd: HWND) -> bool {
         self.windows.iter().any(|target| target.hwnd == hwnd)
-    }
-
-    pub fn present_page(mut self) {
-        let started = Instant::now();
-        let result = unsafe { DwmFlush() }.and(self.release());
-        crate::app::log_event(
-            "appearance_page_presented",
-            serde_json::json!({
-                "hresult": result.err().map(|error| error.code().0),
-                "ms": started.elapsed().as_secs_f64() * 1000.0,
-            }),
-        );
     }
 
     pub fn present(mut self, operation: Option<u64>, update_captions: impl FnOnce()) {
