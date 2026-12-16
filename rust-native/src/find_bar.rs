@@ -6,11 +6,10 @@ use std::sync::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
-        Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{EM_SETCUEBANNER, EM_SETSEL},
-            Input::KeyboardAndMouse::SetFocus,
+            Controls::{EM_GETLINECOUNT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETSEL},
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -25,16 +24,43 @@ use crate::{
     search::{Action, Outcome, Request},
 };
 
+const SCI_SCROLLRANGE: u32 = 2569;
+
+const SCI_SETINDICATORCURRENT: u32 = 2500;
+const SCI_INDICATORCLEARRANGE: u32 = 2505;
+const SCI_INDICATORFILLRANGE: u32 = 2504;
+const SCI_GETLENGTH: u32 = 2006;
+const SCI_INDICSETSTYLE: u32 = 2080;
+const SCI_INDICSETFORE: u32 = 2082;
+const SCI_INDICSETUNDER: u32 = 2510;
+const SCI_INDICSETALPHA: u32 = 2523;
+const SCI_INDICSETOUTLINEALPHA: u32 = 2558;
+
 pub const TIMER: usize = 3;
 pub const QUERY: usize = 180;
 pub const VALUE: usize = 181;
 pub const PREVIOUS: usize = 182;
 pub const NEXT: usize = 183;
+pub const REGEX: usize = 208;
 pub const CASE: usize = 184;
-pub const CLOSE: usize = 185;
-pub const REPLACE: usize = 186;
-pub const REPLACE_ALL: usize = 187;
+// IDs 185..187 belong to the scroll rails. GetDlgItem would otherwise
+// move or hide Replace All while positioning the sidebar rail.
+pub const CLOSE: usize = 205;
+pub const REPLACE: usize = 206;
+pub const REPLACE_ALL: usize = 207;
 const COUNT: usize = 188;
+pub const PANEL: usize = 201;
+pub const SOURCE: usize = 202;
+pub const RENDERED: usize = 203;
+pub const TOGGLE: usize = 204;
+#[derive(Clone, Default)]
+pub struct Matches {
+    pub hits: std::rc::Rc<Vec<crate::search::Hit>>,
+    pub continuations: std::rc::Rc<Vec<(crate::search::Hit, usize)>>,
+    pub current: usize,
+    pub rows: usize,
+}
+
 const CENTER_STATIC_VERTICALLY: WINDOW_STYLE = WINDOW_STYLE(0x0200);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -51,15 +77,35 @@ pub struct State {
     active: Option<(u64, Arc<AtomicBool>)>,
     pending: Option<Action>,
     waiting: bool,
+    pub preview: bool,
+    pub position: Option<(i32, i32)>,
+    drag: Option<(i32, i32)>,
+    layer: Option<HWND>,
+    limits: RECT,
+    regex: bool,
+    pub matches: Matches,
+    pub reveal: bool,
+    pub miss: bool,
+    anchor_line: Option<usize>,
+    passive: bool,
+    lines: [i32; 2],
+    painted: Option<(usize, usize, usize)>,
+    pub case_sensitive: bool,
 }
 
 #[derive(Clone, Copy)]
 pub struct Controls {
+    panel: HWND,
+    tips: HWND,
+    source: HWND,
+    rendered: HWND,
+    toggle: HWND,
     pub query: HWND,
     value: HWND,
     previous: HWND,
     next: HWND,
     match_case: HWND,
+    regex: HWND,
     close: HWND,
     replace: HWND,
     replace_all: HWND,
@@ -69,14 +115,14 @@ pub struct Controls {
 impl Controls {
     fn new(host: HWND) -> Result<Self> {
         let module = unsafe { GetModuleHandleW(None)? };
-        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+        let font = crate::chrome::font(host);
         let mut children = Vec::new();
         let mut child = |class, title, id: usize, style, ex_style| unsafe {
             let window = CreateWindowExW(
                 ex_style,
                 class,
                 title,
-                WS_CHILD | style,
+                WS_CHILD | WS_CLIPSIBLINGS | style,
                 0,
                 0,
                 0,
@@ -97,10 +143,57 @@ impl Controls {
             Ok::<_, windows::core::Error>(window)
         };
         let result = (|| {
-            let text_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+            let text_style = WS_TABSTOP
+                | WINDOW_STYLE(
+                    (ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_MULTILINE | ES_WANTRETURN) as u32,
+                );
             Ok(Self {
-                query: child(w!("EDIT"), w!(""), QUERY, text_style, WS_EX_CLIENTEDGE)?,
-                value: child(w!("EDIT"), w!(""), VALUE, text_style, WS_EX_CLIENTEDGE)?,
+                tips: unsafe {
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                        windows::Win32::UI::Controls::TOOLTIPS_CLASSW,
+                        None,
+                        WS_POPUP | WINDOW_STYLE(windows::Win32::UI::Controls::TTS_NOPREFIX),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(host),
+                        None,
+                        Some(module.into()),
+                        None,
+                    )?
+                },
+                panel: child(
+                    w!("STATIC"),
+                    w!(""),
+                    PANEL,
+                    crate::SS_OWNERDRAW | WINDOW_STYLE(0x100),
+                    WINDOW_EX_STYLE(0),
+                )?,
+                source: child(
+                    w!("BUTTON"),
+                    w!("编辑"),
+                    SOURCE,
+                    crate::appearance::BUTTON,
+                    WINDOW_EX_STYLE(0),
+                )?,
+                rendered: child(
+                    w!("BUTTON"),
+                    w!("预览"),
+                    RENDERED,
+                    crate::appearance::BUTTON,
+                    WINDOW_EX_STYLE(0),
+                )?,
+                toggle: child(
+                    w!("BUTTON"),
+                    w!("展开或收起替换"),
+                    TOGGLE,
+                    crate::appearance::BUTTON,
+                    WINDOW_EX_STYLE(0),
+                )?,
+                query: child(w!("EDIT"), w!(""), QUERY, text_style, WINDOW_EX_STYLE(0))?,
+                value: child(w!("EDIT"), w!(""), VALUE, text_style, WINDOW_EX_STYLE(0))?,
                 previous: child(
                     w!("BUTTON"),
                     w!("上一个"),
@@ -115,11 +208,18 @@ impl Controls {
                     crate::appearance::BUTTON,
                     WINDOW_EX_STYLE(0),
                 )?,
+                regex: child(
+                    w!("BUTTON"),
+                    w!(".*"),
+                    REGEX,
+                    crate::appearance::BUTTON,
+                    WINDOW_EX_STYLE(0),
+                )?,
                 match_case: child(
                     w!("BUTTON"),
-                    w!("区分大小写"),
+                    w!("Aa"),
                     CASE,
-                    WS_TABSTOP | WINDOW_STYLE((BS_PUSHLIKE | BS_AUTOCHECKBOX) as u32),
+                    crate::appearance::BUTTON,
                     WINDOW_EX_STYLE(0),
                 )?,
                 close: child(
@@ -147,27 +247,25 @@ impl Controls {
                     w!("STATIC"),
                     w!(""),
                     COUNT,
-                    CENTER_STATIC_VERTICALLY,
+                    CENTER_STATIC_VERTICALLY | WINDOW_STYLE(1),
                     WINDOW_EX_STYLE(0),
                 )?,
             })
         })();
         match result {
             Ok(controls) => {
-                unsafe {
-                    SendMessageW(
-                        controls.query,
-                        EM_SETCUEBANNER,
-                        Some(WPARAM(1)),
-                        Some(LPARAM(w!("查找文字").0 as isize)),
-                    );
-                    SendMessageW(
-                        controls.value,
-                        EM_SETCUEBANNER,
-                        Some(WPARAM(1)),
-                        Some(LPARAM(w!("替换为").0 as isize)),
-                    );
+                controls.install_tips(host);
+                for b in [
+                    controls.previous,
+                    controls.next,
+                    controls.close,
+                    controls.replace,
+                    controls.replace_all,
+                ] {
+                    crate::appearance::set_button_role(b, crate::appearance::ButtonRole::Quiet);
                 }
+                crate::appearance::set_tab(controls.match_case, false);
+                crate::appearance::set_tab(controls.regex, false);
                 Ok(controls)
             }
             Err(error) => {
@@ -181,115 +279,571 @@ impl Controls {
         }
     }
 
+    fn install_tips(self, host: HWND) {
+        use windows::Win32::UI::Controls::*;
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+                self.panel,
+                Some(panel_proc),
+                1,
+                host.0 as usize,
+            );
+            for h in [self.query, self.value] {
+                let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+                    h,
+                    Some(edit_proc),
+                    1,
+                    host.0 as usize,
+                );
+            }
+            // Keep native hover tracking and keyboard focus on the edit.
+            SendMessageW(
+                self.tips,
+                TTM_SETDELAYTIME,
+                Some(WPARAM(TTDT_INITIAL as usize)),
+                Some(LPARAM(400)),
+            );
+            for (button, label) in [
+                (self.replace, w!("替换当前匹配项 (Enter)")),
+                (self.replace_all, w!("全部替换")),
+                (self.previous, w!("上一个匹配项 (Shift+F3)")),
+                (self.next, w!("下一个匹配项 (F3)")),
+                (self.close, w!("关闭 (Esc)")),
+                (self.toggle, w!("展开或收起替换 (Ctrl+H)")),
+                (self.regex, w!("使用正则表达式")),
+                (self.match_case, w!("区分大小写")),
+                (self.query, w!("查找 (Ctrl+Enter 换行)")),
+                (self.value, w!("替换为 (Ctrl+Enter 换行)")),
+            ] {
+                let tool = TTTOOLINFOW {
+                    // Unmanifested comctl32 rejects the v6-only reserved tail.
+                    cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                    hwnd: host,
+                    uId: button.0 as usize,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    lpszText: windows::core::PWSTR(label.0.cast_mut()),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.tips,
+                    TTM_ADDTOOLW,
+                    None,
+                    Some(LPARAM(&tool as *const _ as isize)),
+                );
+            }
+        }
+    }
+    fn style_tips(self, area: &Geometry) {
+        use windows::Win32::{Graphics::Dwm::*, UI::Controls::*};
+        let colors = crate::appearance::current();
+        let margin = RECT {
+            left: area.scale(7),
+            right: area.scale(7),
+            top: area.scale(4),
+            bottom: area.scale(4),
+        };
+        unsafe {
+            let font = crate::chrome::font(self.query);
+            SendMessageW(self.tips, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+            SendMessageW(
+                self.tips,
+                TTM_SETMARGIN,
+                None,
+                Some(LPARAM(&margin as *const _ as isize)),
+            );
+            for (msg, color) in [
+                (TTM_SETTIPBKCOLOR, colors.chrome),
+                (TTM_SETTIPTEXTCOLOR, colors.ink),
+            ] {
+                SendMessageW(self.tips, msg, Some(WPARAM(color.rgb().0 as usize)), None);
+            }
+            for (attr, value) in [
+                (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL.0 as u32),
+                (DWMWA_BORDER_COLOR, colors.border.rgb().0),
+            ] {
+                let _ = DwmSetWindowAttribute(self.tips, attr, (&raw const value).cast(), 4);
+            }
+        }
+    }
     fn tab_order(self, mode: Mode) -> Vec<HWND> {
-        let mut order = vec![self.query, self.previous, self.next, self.match_case];
+        let mut order = vec![
+            self.query,
+            self.previous,
+            self.next,
+            self.match_case,
+            self.regex,
+        ];
         if mode == Mode::Replace {
             order.extend([self.value, self.replace, self.replace_all]);
         }
-        order.push(self.close);
+        order.extend([self.source, self.rendered, self.toggle, self.close]);
         order
     }
 
-    pub fn owns(self, control: HWND) -> bool {
-        self.tab_order(Mode::Replace).contains(&control)
+    fn windows(self) -> [HWND; 14] {
+        [
+            self.panel,
+            self.query,
+            self.value,
+            self.previous,
+            self.next,
+            self.close,
+            self.match_case,
+            self.regex,
+            self.count,
+            self.replace,
+            self.replace_all,
+            self.source,
+            self.rendered,
+            self.toggle,
+        ]
     }
+    pub fn arrange(
+        self,
+        area: &Geometry,
+        pane: RECT,
+        mode: Option<Mode>,
+        split: bool,
+        preview: bool,
+        position: Option<(i32, i32)>,
+    ) {
+        let mut places = Vec::new();
+        let all = self.windows();
+        if APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.find.layer.is_some())) {
+            return;
+        }
+        if let Some(mode) = mode {
+            self.style_tips(area);
+            let dip = |n| area.scale(n);
+            let pad = dip(8);
+            let gap = dip(4);
+            let width = (pane.right - pane.left - 2 * pad).min(dip(408)).max(1);
+            let left = position
+                .map_or(pane.right - pad - width, |(x, _)| dip(x))
+                .clamp(pad, (area.width - width - pad).max(pad));
+            let x = left + dip(19);
+            let r = left + width - pad;
 
-    pub fn arrange(self, area: &Geometry, x: i32, y: i32, width: i32, mode: Option<Mode>) -> i32 {
-        // A sidebar layout also visits this bar. Commit only changed children
-        // together, so unrelated tab changes cannot repaint the search fields.
-        let mut placements = Vec::with_capacity(9);
-        let Some(mode) = mode else {
-            for control in self
-                .tab_order(Mode::Replace)
-                .into_iter()
-                .chain([self.count])
-            {
-                placements.push((control, RECT::default(), false));
+            let compact = width < dip(387);
+            let narrow = width < dip(310);
+            let separate = split || compact || mode == Mode::Replace;
+            let field = dip(30);
+            let btn = dip(27);
+            let step = field + gap;
+            let replace = mode == Mode::Replace;
+            let rows = 1 + i32::from(separate) + i32::from(narrow && split) + i32::from(replace);
+            let base = 2 * pad + rows * step - gap;
+            let line = dip(21).max(1);
+            let available = ((pane.bottom - pane.top - base - 2 * pad) / line).max(0);
+            let [mut q, mut v] = line_counts(self);
+            q -= 1;
+            v = if replace { v - 1 } else { 0 };
+            // Keep both inputs reachable when the pane is short.
+            if q + v > available {
+                q = q.min((available - v).max((available + 1) / 2));
+                v = v.min(available - q);
             }
-            crate::placement::batch(&placements);
-            return 0;
-        };
-        let dip = |value| area.scale(value);
-        let compact = width < dip(385);
-        let row = dip(31);
-        let inset = dip(6);
-        let mut content_top = y + dip(2);
-        let mut left = x + inset;
-        let right = x + width - inset;
-        let gap = dip(4);
-        let mut place = |control, x, y, width: i32| {
-            placements.push((
-                control,
-                RECT {
-                    left: x,
-                    top: y,
-                    right: x + width.max(1),
-                    bottom: y + dip(25),
-                },
-                true,
-            ));
-        };
-        let button_total = dip(46) * 2 + dip(78) + gap * 3;
-        let close_width = dip(38);
-        let count_width = dip(72);
-        let query_width = right
-            - left
-            - close_width
-            - gap
-            - count_width
-            - if compact { gap } else { button_total };
-        place(self.query, left, content_top, query_width);
-        place(self.close, right - close_width, content_top, close_width);
-        if compact {
-            place(
-                self.count,
-                right - close_width - gap - count_width,
-                content_top,
-                count_width,
+            let height = base + (q + v) * line;
+            let top = position.map_or(pane.top + pad, |(_, y)| dip(y)).clamp(
+                pane.top + pad,
+                (pane.bottom - height - pad).max(pane.top + pad),
             );
-            content_top += row;
-        } else {
-            left += query_width + gap;
-        }
-        for (control, width) in [
-            (self.previous, dip(46)),
-            (self.next, dip(46)),
-            (self.match_case, dip(78)),
-        ] {
-            place(control, left, content_top, width);
-            left += width + gap;
-        }
-        if !compact {
-            place(
-                self.count,
-                left,
-                content_top,
-                (right - left - close_width - gap).min(count_width),
+            APP.with_borrow_mut(|s| {
+                if let Some(a) = s.as_mut() {
+                    a.find.limits = RECT {
+                        left: pad,
+                        top: pane.top + pad,
+                        right: (area.width - width - pad).max(pad),
+                        bottom: (pane.bottom - height - pad).max(pane.top + pad),
+                    };
+                }
+            });
+            let mut y = top + pad;
+            let mut put = |hwnd, left, top, width: i32, height: i32| {
+                places.push((
+                    hwnd,
+                    RECT {
+                        left,
+                        top,
+                        right: left + width.max(1),
+                        bottom: top + height,
+                    },
+                    true,
+                ))
+            };
+            put(self.panel, left, top, width, height);
+            put(self.close, r - btn, y, btn, field);
+            let mut right = r - btn - gap;
+            if split {
+                let segment = if narrow { dip(48) } else { dip(54) };
+                put(self.source, x, y, segment, field);
+                put(self.rendered, x + segment + gap, y, segment, field);
+                if narrow {
+                    y += step;
+                    right = r;
+                }
+            }
+            let case = dip(34);
+            put(self.next, right - btn, y, btn, field);
+            put(self.previous, right - 2 * btn, y, btn, field);
+            let end = right - 2 * btn - gap;
+            let count = if separate {
+                (end - x - if split && !narrow { dip(114) } else { 0 }).min(dip(86))
+            } else {
+                dip(76)
+            };
+            put(self.count, end - count, y, count, field);
+            let query_right = if separate {
+                y += step;
+                r
+            } else {
+                end - count - gap
+            };
+            let input = if preview { x } else { x + btn };
+            if !preview {
+                put(self.toggle, x, y, btn, field);
+            }
+            let edit_h = line;
+            let inset = (field - edit_h) / 2;
+            // Reserve identical trailing columns so toggling replacement
+            // never crowds the header or shifts the query options.
+            let input_right = query_right - case - btn;
+            let query_y = y + q * line / 2;
+            put(self.regex, input_right, query_y, btn, field);
+            put(self.match_case, input_right + btn, query_y, case, field);
+            put(
+                self.query,
+                input + pad,
+                y + inset,
+                input_right - gap - input - 2 * pad,
+                edit_h + q * line,
             );
+            if replace {
+                y += step + q * line;
+                let value_y = y + v * line / 2;
+                put(self.replace, input_right, value_y, btn, field);
+                put(self.replace_all, input_right + btn, value_y, case, field);
+                put(
+                    self.value,
+                    input + pad,
+                    y + inset,
+                    input_right - gap - input - 2 * pad,
+                    edit_h + v * line,
+                );
+            }
+            crate::appearance::set_tab(self.source, !preview);
+            crate::appearance::set_tab(self.rendered, preview);
+            crate::appearance::set_tab(self.toggle, mode == Mode::Replace);
         }
-        if mode == Mode::Replace {
-            content_top += row;
-            let replace_left = right - dip(53) - dip(75) - gap;
-            place(
-                self.value,
-                x + inset,
-                content_top,
-                replace_left - x - inset - gap,
-            );
-            place(self.replace, replace_left, content_top, dip(53));
-            place(self.replace_all, right - dip(75), content_top, dip(75));
-        } else {
-            for control in [self.value, self.replace, self.replace_all] {
-                placements.push((control, RECT::default(), false));
+        for hwnd in all {
+            if !places.iter().any(|(h, _, _)| *h == hwnd) {
+                places.push((hwnd, RECT::default(), false));
             }
         }
-        crate::placement::batch(&placements);
-        row * (1 + i32::from(compact) + i32::from(mode == Mode::Replace))
+        if mode.is_none() {
+            unsafe {
+                SendMessageW(self.tips, windows::Win32::UI::Controls::TTM_POP, None, None);
+            }
+        }
+        let showing = mode.is_some() && !unsafe { IsWindowVisible(self.panel) }.as_bool();
+        if showing {
+            // Keep the controls as host children for native edit/IME routing.
+            // Raise once, in paint order, never on every keystroke or resize.
+            for h in all {
+                unsafe {
+                    let _ = SetWindowPos(
+                        h,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        if crate::placement::batch(&places).is_some() && mode.is_some() {
+            let font = crate::chrome::font(self.query);
+            for h in all {
+                unsafe {
+                    SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+                }
+                crate::repaint::control(h);
+            }
+        }
     }
 }
 
+// Repainting every sibling on each mouse move exposes erased strips over
+// Scintilla and Direct2D. Composite only our own controls once per drag.
+fn drag_layer(host: HWND, controls: Controls, panel: RECT) -> Option<HWND> {
+    use windows::Win32::{
+        Foundation::{POINT, SIZE},
+        Graphics::Gdi::*,
+    };
+    let size = SIZE {
+        cx: panel.right - panel.left,
+        cy: panel.bottom - panel.top,
+    };
+    crate::chrome_paint::with_bitmap(size.cx, size.cy, |dc| unsafe {
+        let mut parked = Vec::new();
+        crate::appearance::fill(
+            dc,
+            &RECT {
+                right: size.cx,
+                bottom: size.cy,
+                ..Default::default()
+            },
+            crate::appearance::current().chrome,
+        );
+        for hwnd in controls.windows() {
+            if !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).ok()?;
+            let x = rect.left - panel.left;
+            let y = rect.top - panel.top;
+            let saved = SaveDC(dc);
+            let _ = SetViewportOrgEx(dc, x, y, None);
+            IntersectClipRect(dc, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+            SendMessageW(
+                hwnd,
+                WM_PRINT,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize)),
+            );
+            let _ = RestoreDC(dc, saved);
+            // Keep focus, capture and IME on the original HWNDs while parked.
+            let left = x - size.cx - 8;
+            parked.push((
+                hwnd,
+                RECT {
+                    left,
+                    top: y,
+                    right: left + rect.right - rect.left,
+                    bottom: y + rect.bottom - rect.top,
+                },
+                true,
+            ));
+        }
+        let layer = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            Some(host),
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        let dst = POINT {
+            x: panel.left,
+            y: panel.top,
+        };
+        if UpdateLayeredWindow(
+            layer,
+            None,
+            Some(&dst),
+            Some(&size),
+            Some(dc),
+            Some(&POINT::default()),
+            Default::default(),
+            None,
+            ULW_OPAQUE,
+        )
+        .is_err()
+        {
+            let _ = DestroyWindow(layer);
+            return None;
+        }
+        let _ = ShowWindow(layer, SW_SHOWNOACTIVATE);
+        crate::placement::batch(&parked);
+        Some(layer)
+    })
+}
+
+// Drag the panel background as a unit. Keep the request in host DIPs so
+// result navigation and reflow never overwrite the user's chosen position.
+unsafe extern "system" fn panel_proc(
+    h: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    host: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::{
+        Foundation::{LRESULT, POINT},
+        Graphics::Gdi::ScreenToClient,
+        UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Shell::{DefSubclassProc, RemoveWindowSubclass},
+        },
+    };
+    let host = HWND(host as *mut _);
+    let x = l.0 as i16 as i32;
+    let y = (l.0 >> 16) as i16 as i32;
+    unsafe {
+        match msg {
+            WM_SETCURSOR => {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
+                    SetCursor(Some(cursor));
+                    return LRESULT(1);
+                }
+            }
+            WM_LBUTTONDOWN => {
+                APP.with_borrow_mut(|s| {
+                    if let Some(a) = s.as_mut() {
+                        a.find.drag = Some((x, y));
+                    }
+                });
+                SetCapture(h);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if w.0 & 1 != 0 => {
+                if let Some(((dx, dy), controls, layer, limits)) = APP.with_borrow(|s| {
+                    let f = &s.as_ref()?.find;
+                    Some((f.drag?, f.controls?, f.layer, f.limits))
+                }) {
+                    let mut rect = RECT::default();
+                    let _ = GetWindowRect(h, &mut rect);
+                    let mut origin = POINT::default();
+                    let _ = ScreenToClient(host, &mut origin);
+                    let left = (rect.left + x - dx + origin.x).clamp(limits.left, limits.right);
+                    let top = (rect.top + y - dy + origin.y).clamp(limits.top, limits.bottom);
+                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(host).max(96) as i32;
+                    let layer = layer.or_else(|| drag_layer(host, controls, rect));
+                    APP.with_borrow_mut(|s| {
+                        if let Some(a) = s.as_mut() {
+                            a.find.layer = layer;
+                            a.find.position =
+                                Some(((left * 96 + dpi / 2) / dpi, (top * 96 + dpi / 2) / dpi));
+                        }
+                    });
+                    if let Some(layer) = layer {
+                        let _ = SetWindowPos(
+                            layer,
+                            None,
+                            left - origin.x,
+                            top - origin.y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    } else {
+                        layout(host);
+                    }
+                }
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+                let drag = APP.with_borrow_mut(|s| {
+                    let f = &mut s.as_mut()?.find;
+                    f.drag.take()?;
+                    Some(f.layer.take())
+                });
+                if let Some(layer) = drag {
+                    if msg != WM_CAPTURECHANGED {
+                        let _ = ReleaseCapture();
+                    }
+                    if let Some(layer) = layer {
+                        layout(host);
+                        let _ = DestroyWindow(layer);
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(h, Some(panel_proc), 1);
+            }
+            _ => (),
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+}
+
+pub fn paint(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
+    use crate::{appearance, chrome_paint};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    let Some((controls, empty)) = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        Some((app.find.controls?, app.find.miss))
+    }) else {
+        return;
+    };
+    let palette = appearance::current();
+    let dpi = Geometry::of(item.hwndItem).map_or(96, |a| a.dpi);
+    let px = |n| n * dpi / 96;
+    let rect = item.rcItem;
+    chrome_paint::buffered(item.hDC, &rect, palette.chrome, |dc| {
+        let mut panel = rect;
+        panel.bottom -= px(2);
+        chrome_paint::rounded(
+            dc,
+            &rect,
+            9.0,
+            dpi,
+            palette.chrome.mix(palette.ink, 14),
+            None,
+        );
+        chrome_paint::rounded(dc, &panel, 9.0, dpi, palette.chrome, Some(palette.border));
+        for x in [7, 11] {
+            for y in [-5, 0, 5] {
+                let left = px(x);
+                let top = panel.bottom / 2 + px(y);
+                chrome_paint::rounded(
+                    dc,
+                    &RECT {
+                        left,
+                        top,
+                        right: left + px(2),
+                        bottom: top + px(2),
+                    },
+                    1.0,
+                    dpi,
+                    palette.muted,
+                    None,
+                );
+            }
+        }
+        unsafe {
+            let mut parent = RECT::default();
+            let _ = GetWindowRect(item.hwndItem, &mut parent);
+            for edit in [controls.query, controls.value] {
+                let mut b = RECT::default();
+                if !IsWindowVisible(edit).as_bool() || GetWindowRect(edit, &mut b).is_err() {
+                    continue;
+                }
+                let top = b.top - parent.top - (px(30) - px(21)) / 2;
+                let field = RECT {
+                    left: b.left - parent.left - px(8),
+                    top,
+                    right: b.right - parent.left + px(8),
+                    bottom: top + px(30) + b.bottom - b.top - px(21),
+                };
+                let edge = if empty && edit == controls.query {
+                    palette.ink.mix(palette.accent, 50)
+                } else if GetFocus() == edit {
+                    palette.accent
+                } else {
+                    palette.border
+                };
+                chrome_paint::rounded(dc, &field, 6.0, dpi, palette.editor, Some(edge));
+            }
+        }
+    });
+}
 pub fn open(mode: Mode) {
-    let Some(window) = app::editing_window() else {
+    let Some(window) = (if mode == Mode::Replace {
+        app::editing_window()
+    } else {
+        APP.with_borrow(|slot| slot.as_ref().filter(|a| a.can_search()).map(|a| a.window))
+    }) else {
         return;
     };
     let existing = APP.with_borrow(|slot| slot.as_ref().and_then(|app| app.find.controls));
@@ -300,11 +854,20 @@ pub fn open(mode: Mode) {
             return;
         }
     };
+    let focus = unsafe { GetFocus() };
     let already_open = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return false;
         };
+        app.sidebar_overlay = false;
         app.find.controls = Some(controls);
+        let preview = mode == Mode::Find
+            && app.show_preview
+            && (!app.show_editor
+                || focus == window.preview
+                || (focus != window.editor && app.find.preview));
+        app.find.scope(preview, &app.layout);
+
         app.find.mode.replace(mode).is_some()
     });
     layout(window.host);
@@ -314,14 +877,29 @@ pub fn open(mode: Mode) {
         "find_layout",
         serde_json::json!({"open": true, "restack": crate::sidebar::restack()}),
     );
-    if !already_open && editor::single_selection(window.editor) {
+    let preview = APP.with_borrow(|slot| slot.as_ref().unwrap().find.preview);
+    if preview && !already_open {
+        if let Some(selected) = APP
+            .with_borrow(|slot| {
+                let a = slot.as_ref()?;
+                crate::preview_selection::preview_text(
+                    &a.layout,
+                    &a.visible_rows,
+                    Some(a.preview_selection?),
+                    4096,
+                )
+            })
+            .filter(|s| !s.is_empty())
+        {
+            set_text(controls.query, &edit_text(&selected));
+        }
+    } else if !preview && !already_open && editor::single_selection(window.editor) {
         let range = editor::selection(window.editor).range();
         if !range.is_empty()
             && range.len() <= 4096
             && let Some(selected) = editor::snapshot(window.editor).get(range)
-            && !selected.contains(['\r', '\n'])
         {
-            set_text(controls.query, selected);
+            set_text(controls.query, &edit_text(selected));
         }
     }
     unsafe {
@@ -332,9 +910,21 @@ pub fn open(mode: Mode) {
 }
 
 pub fn close() {
+    if let Some(panel) = APP.with_borrow(|s| {
+        let f = &s.as_ref()?.find;
+        f.drag?;
+        Some(f.controls?.panel)
+    }) {
+        unsafe {
+            SendMessageW(panel, WM_CANCELMODE, None, None);
+        }
+    }
     let window = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         app.find.mode = None;
+        app.find.anchor_line = None;
+        app.find.matches = Matches::default();
+        app.find.reveal = false;
         app.find.invalidate();
         app.find.pending = None;
         app.find.waiting = false;
@@ -346,11 +936,42 @@ pub fn close() {
             "find_layout",
             serde_json::json!({"open": false, "restack": crate::sidebar::restack()}),
         );
-        app::focus_current();
+        refresh();
+        let preview = APP.with_borrow(|slot| slot.as_ref().unwrap().find.preview);
+        unsafe {
+            let _ = SetFocus(Some(if preview {
+                window.preview
+            } else {
+                window.editor
+            }));
+        }
     }
 }
 
 impl State {
+    // A pane switch may change both the number and length of matches.
+    // Carry a source line, never reuse a byte offset as a UTF-16 index.
+    pub fn scope(&mut self, preview: bool, layout: &wimd_markdown::Layout) {
+        if self.preview == preview {
+            return;
+        }
+        self.anchor_line = self.matches.hits.get(self.matches.current).and_then(|h| {
+            if preview {
+                Some(h.row as usize)
+            } else {
+                layout
+                    .blocks()
+                    .get(h.row as usize)
+                    .map(|b| b.source.start_line)
+            }
+        });
+        self.preview = preview;
+
+        if preview && self.mode.is_some() {
+            self.mode = Some(Mode::Find);
+        }
+    }
+
     fn invalidate(&mut self) {
         self.generation += 1;
         if let Some((_, active)) = &self.active {
@@ -359,12 +980,128 @@ impl State {
     }
 }
 
+// The multiline EDIT control does not send EN_CHANGE on WM_SETTEXT.
+// Refresh programmatic selection fills just like typing or native paste.
+unsafe extern "system" fn edit_proc(
+    h: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    host: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(edit_proc), 1);
+        }
+        if msg == WM_PASTE
+            && let Some(value) = paste_text(h)
+        {
+            let wide = crate::wide(std::ffi::OsStr::new(&value));
+            return SendMessageW(
+                h,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+        let result = DefSubclassProc(h, msg, wparam, lparam);
+        if msg == WM_SETTEXT && result.0 != 0 {
+            changed(HWND(host as *mut _), h, GetDlgCtrlID(h) == QUERY as i32);
+        }
+        result
+    }
+}
+
+// LF-only clipboard data needs conversion before Win32 lays out the edit.
+// Read only on an explicit paste, without changing the clipboard.
+fn paste_text(owner: HWND) -> Option<String> {
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{
+            DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let value = GetClipboardData(CF_UNICODETEXT.0 as u32)
+            .ok()
+            .and_then(|handle| {
+                let memory = HGLOBAL(handle.0);
+                let size = GlobalSize(memory) / 2;
+                let ptr = GlobalLock(memory).cast::<u16>();
+                if ptr.is_null() {
+                    return None;
+                }
+                let units = std::slice::from_raw_parts(ptr, size);
+                let end = units.iter().position(|v| *v == 0).unwrap_or(size);
+                let s = String::from_utf16_lossy(&units[..end]);
+                let _ = GlobalUnlock(memory);
+                Some(edit_text(&s))
+            });
+        let _ = CloseClipboard();
+        value
+    }
+}
+
+fn edit_text(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
+fn line_counts(c: Controls) -> [i32; 2] {
+    [c.query, c.value]
+        .map(|h| unsafe { SendMessageW(h, EM_GETLINECOUNT, None, None).0.clamp(1, 5) as i32 })
+}
+
+pub fn changed(host: HWND, control: HWND, query: bool) {
+    let Some(c) = APP.with_borrow(|s| s.as_ref()?.find.controls) else {
+        return;
+    };
+    let counts = line_counts(c);
+    if APP.with_borrow_mut(|s| {
+        std::mem::replace(&mut s.as_mut().unwrap().find.lines, counts) != counts
+    }) {
+        layout(host);
+        unsafe {
+            SendMessageW(control, EM_SCROLLCARET, None, None);
+        }
+    }
+    if query {
+        request(Action::Count, true);
+    }
+}
+
+pub fn newline(h: HWND) -> bool {
+    if !APP.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|a| a.find.controls)
+            .is_some_and(|c| h == c.query || h == c.value)
+    }) {
+        return false;
+    }
+    unsafe {
+        SendMessageW(
+            h,
+            EM_REPLACESEL,
+            Some(WPARAM(1)),
+            Some(LPARAM(w!("\r\n").0 as isize)),
+        );
+    }
+    true
+}
+
 pub fn tab_or_enter(control: HWND, backwards: bool, tab: bool) -> Option<usize> {
     let (controls, mode) = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
         Some((app.find.controls?, app.find.mode?))
     })?;
-    let order = controls.tab_order(mode);
+    let mut order = controls.tab_order(mode);
+    order.retain(|h| unsafe { IsWindowVisible(*h).as_bool() });
     let index = order.iter().position(|&item| item == control)?;
     if tab {
         let next = if backwards {
@@ -391,24 +1128,60 @@ pub fn tab_or_enter(control: HWND, backwards: bool, tab: bool) -> Option<usize> 
 
 pub fn is_open(host: HWND) -> bool {
     APP.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|app| {
-            app.window.host == host && app.show_editor && app.find.mode.is_some()
-        })
+        slot.as_ref()
+            .is_some_and(|app| app.window.host == host && app.find.mode.is_some())
     })
 }
 
+pub fn document_changed() {
+    schedule(Action::Count, true, true);
+}
+
 pub fn request(action: Action, debounce: bool) {
+    schedule(action, debounce, false);
+}
+
+fn schedule(action: Action, debounce: bool, passive: bool) {
+    if matches!(action, Action::Next | Action::Previous)
+        && APP.with_borrow_mut(|slot| {
+            let Some(a) = slot.as_mut() else { return false };
+            let m = &mut a.find.matches;
+            let n = m.hits.len();
+            if n == 0 || a.find.pending.is_some() || a.find.active.is_some() {
+                return false;
+            }
+            m.current = (m.current + if action == Action::Next { 1 } else { n - 1 }) % n;
+            true
+        })
+    {
+        show_hit(true);
+        return;
+    }
     let window = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
-        if app.find.mode.is_none() || !app.show_editor || !app.can_search() {
+        if app.find.mode.is_none()
+            || !app.can_search()
+            || (matches!(action, Action::Replace | Action::ReplaceAll)
+                && (app.find.preview || app.find.mode != Some(Mode::Replace)))
+        {
             return None;
         }
         app.find.invalidate();
         app.find.pending = Some(action);
+        app.find.passive = passive;
+        if passive {
+            app.find.anchor_line = None;
+        }
+        app.find.miss = false;
+        app.find.reveal = false;
+        if action != Action::Replace {
+            app.find.matches = Matches::default();
+        }
         app.find.waiting = debounce;
         Some((app.window.host, app.find.controls?.count))
     });
     if let Some((host, count)) = window {
+        refresh();
         set_text(count, "查找中…");
         unsafe {
             let _ = KillTimer(Some(host), TIMER);
@@ -432,13 +1205,21 @@ pub fn timer() {
     dispatch();
 }
 
+pub fn focus_changed() {
+    if let Some(c) = APP.with_borrow(|s| s.as_ref()?.find.controls) {
+        crate::repaint::control(c.panel);
+    }
+}
+pub fn parsed() {
+    dispatch();
+}
 fn dispatch() {
     let task = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         if app.find.mode.is_none()
             || app.find.active.is_some()
             || app.find.waiting
-            || !app.show_editor
+            || (app.find.preview && app.parsed_revision != Some(app.revision))
             || !app.can_search()
         {
             return None;
@@ -454,9 +1235,11 @@ fn dispatch() {
             generation,
             action,
             cancel,
+            app.find.preview.then(|| app.layout.clone()),
+            app.find.matches.hits.get(app.find.matches.current).copied(),
         ))
     });
-    let Some((editor, controls, revision, generation, action, cancel)) = task else {
+    let Some((editor, controls, revision, generation, action, cancel, preview, hit)) = task else {
         return;
     };
     let query = text(controls.query);
@@ -471,9 +1254,25 @@ fn dispatch() {
     }
     let request = Request {
         query,
-        replacement: text(controls.value),
-        selection: editor::selection(editor),
-        document: editor::snapshot(editor),
+        replacement: if matches!(action, Action::Replace | Action::ReplaceAll) {
+            text(controls.value)
+        } else {
+            String::new()
+        },
+        selection: hit.map_or_else(
+            || editor::selection(editor),
+            |h| crate::editing::Selection {
+                anchor: h.range().start,
+                caret: h.range().end,
+            },
+        ),
+        document: if preview.is_some() {
+            String::new()
+        } else {
+            editor::snapshot(editor)
+        },
+        preview,
+        regex: unsafe { SendMessageW(controls.regex, BM_GETCHECK, None, None).0 != 0 },
         match_case: unsafe { SendMessageW(controls.match_case, BM_GETCHECK, None, None).0 != 0 },
         action,
     };
@@ -504,7 +1303,6 @@ pub fn complete(
         if app.find.generation != generation
             || app.revision != revision
             || app.find.mode.is_none()
-            || !app.show_editor
             || !app.can_search()
         {
             return None;
@@ -513,7 +1311,15 @@ pub fn complete(
     });
     if let Some((editor, controls)) = target {
         match outcome {
-            Ok(Outcome { total: 0, .. }) => set_text(controls.count, "无匹配"),
+            Ok(Outcome { total: 0, .. }) => {
+                APP.with_borrow_mut(|slot| {
+                    let f = &mut slot.as_mut().unwrap().find;
+                    f.miss = true;
+                    f.matches = Default::default();
+                });
+                refresh();
+                set_text(controls.count, "无匹配")
+            }
             Ok(Outcome {
                 total,
                 edit: Some(edit),
@@ -527,6 +1333,45 @@ pub fn complete(
                 } else {
                     app::status("请先结束输入法组词或退出矩形、多重选区，再执行替换。");
                 }
+            }
+            Ok(Outcome {
+                hits,
+                rows,
+                continuations,
+                ..
+            }) if !hits.is_empty() => {
+                let cursor = editor::selection(editor).range().start;
+                APP.with_borrow_mut(|slot| {
+                    let a = slot.as_mut().unwrap();
+                    let f = &mut a.find;
+                    let anchor_line = f.anchor_line.take();
+                    let index = hits.partition_point(|h| {
+                        if let Some(line) = anchor_line {
+                            let row = if f.preview {
+                                a.layout.row_at_line(line)
+                            } else {
+                                line
+                            };
+                            (h.row as usize) < row
+                        } else if f.preview {
+                            (h.row as usize) < a.preview_start
+                        } else {
+                            (h.start as usize) < cursor
+                        }
+                    });
+                    let current = if action == Action::Previous {
+                        (index + hits.len() - 1) % hits.len()
+                    } else {
+                        index % hits.len()
+                    };
+                    f.matches = Matches {
+                        hits: hits.into(),
+                        continuations: continuations.into(),
+                        current,
+                        rows,
+                    };
+                });
+                show_hit(action != Action::Count);
             }
             Ok(Outcome { total, located, .. }) => {
                 if let Some(hit) = located {
@@ -542,12 +1387,209 @@ pub fn complete(
                     set_text(controls.count, &format!("{total} 处"));
                 }
             }
+            Err("regex") => set_text(controls.count, "正则有误"),
             Err("size") => set_text(controls.count, "替换结果过大"),
             Err("cancelled") => (),
             Err(_) => set_text(controls.count, "查找词过长"),
         }
     }
     dispatch();
+}
+
+pub fn button(id: usize) {
+    let Some((w, c, case, regex, changed)) = APP.with_borrow_mut(|slot| {
+        let a = slot.as_mut()?;
+        let f = &mut a.find;
+        let c = f.controls?;
+        let mode = f.mode?;
+        let before = f.preview;
+        match id {
+            REGEX => f.regex = !f.regex,
+            CASE => f.case_sensitive = !f.case_sensitive,
+            TOGGLE if !before => {
+                f.mode = Some(if mode == Mode::Find {
+                    Mode::Replace
+                } else {
+                    Mode::Find
+                })
+            }
+            SOURCE | RENDERED if a.show_editor && a.show_preview => {
+                f.scope(id == RENDERED, &a.layout);
+            }
+            _ => return None,
+        }
+        Some((a.window, c, f.case_sensitive, f.regex, before != f.preview))
+    }) else {
+        return;
+    };
+    crate::appearance::set_tab(c.match_case, case);
+    crate::appearance::set_tab(c.regex, regex);
+    layout(w.host);
+    unsafe {
+        let _ = SetFocus(Some(c.query));
+    }
+    if changed || matches!(id, CASE | REGEX) {
+        request(Action::Count, false);
+    }
+}
+
+fn show_hit(select: bool) {
+    let Some((w, c, preview, hit, label)) = APP.with_borrow_mut(|slot| {
+        let a = slot.as_mut()?;
+        let f = &mut a.find;
+        let m = &f.matches;
+        f.reveal = f.preview && (select || !f.passive);
+        Some((
+            a.window,
+            f.controls?,
+            f.preview,
+            *m.hits.get(m.current)?,
+            format!("{}/{}", m.current + 1, m.hits.len()),
+        ))
+    }) else {
+        return;
+    };
+    set_text(c.count, &label);
+    // Live recounts after typing must not scroll either pane away from the caret.
+    if !select && APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.find.passive)) {
+        refresh();
+        return;
+    }
+    if preview {
+        app::reveal_match(hit.row as usize);
+    } else {
+        let r = hit.range();
+        if select && editor::single_selection(w.editor) && !editor::composing(w.editor) {
+            editor::select(
+                w.editor,
+                crate::editing::Selection {
+                    anchor: r.start,
+                    caret: r.end,
+                },
+            );
+        } else {
+            editor::call(w.editor, SCI_SCROLLRANGE, r.end, r.start as isize);
+        }
+    }
+    refresh();
+}
+fn refresh() {
+    if let Some((w, c)) = APP.with_borrow(|slot| {
+        let a = slot.as_ref()?;
+        Some((a.window, a.find.controls?))
+    }) {
+        for h in [w.preview_scroll, w.editor_scroll, c.panel] {
+            crate::repaint::control(h);
+        }
+        if APP.with_borrow(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.find.preview || a.preview_frame.has_search())
+        }) {
+            crate::repaint::control(w.preview);
+        }
+        paint_source();
+    }
+}
+
+// Scintilla stores indicator ranges in the document. Limit work to visible
+// lines even when the same word occurs throughout a large file.
+pub fn paint_source() {
+    let Some((e, m, old)) = APP.with_borrow(|slot| {
+        let a = slot.as_ref()?;
+        let f = &a.find;
+        if f.painted.is_none() && (f.preview || f.matches.hits.is_empty()) {
+            return None;
+        }
+        Some((
+            a.window.editor,
+            if f.preview {
+                Matches::default()
+            } else {
+                f.matches.clone()
+            },
+            f.painted,
+        ))
+    }) else {
+        return;
+    };
+    let call = |id, w, l| editor::call(e, id, w, l).max(0) as usize;
+    let start = editor::first_source_line(e);
+    let end = call(
+        editor::SCI_DOCLINEFROMVISIBLE,
+        call(editor::SCI_GETFIRSTVISIBLELINE, 0, 0) + call(editor::SCI_LINESONSCREEN, 0, 0) + 1,
+        0,
+    )
+    .max(start + 1);
+    let key = (!m.hits.is_empty()).then_some((start, end, m.current));
+    if key == old {
+        return;
+    }
+    APP.with_borrow_mut(|slot| slot.as_mut().unwrap().find.painted = key);
+    let accent = crate::appearance::current().accent.rgb().0;
+    for id in [8, 9] {
+        call(SCI_SETINDICATORCURRENT, id, 0);
+        call(
+            SCI_INDICATORCLEARRANGE,
+            0,
+            call(SCI_GETLENGTH, 0, 0) as isize,
+        );
+        if key.is_some() {
+            call(SCI_INDICSETSTYLE, id, 7);
+            call(SCI_INDICSETFORE, id, accent as isize);
+            call(SCI_INDICSETUNDER, id, 1);
+            call(SCI_INDICSETALPHA, id, if id == 9 { 105 } else { 48 });
+            call(SCI_INDICSETOUTLINEALPHA, id, if id == 9 { 240 } else { 70 });
+        }
+    }
+    // A multiline match starting above the viewport can still be visible.
+    let from = m
+        .hits
+        .partition_point(|h| (h.row as usize) < start)
+        .saturating_sub(1);
+    for (i, h) in m.hits[from..]
+        .iter()
+        .take_while(|h| h.row as usize <= end)
+        .enumerate()
+    {
+        call(
+            SCI_SETINDICATORCURRENT,
+            8 + usize::from(i + from == m.current),
+            0,
+        );
+        call(
+            SCI_INDICATORFILLRANGE,
+            h.start as usize,
+            (h.end - h.start) as isize,
+        );
+    }
+}
+
+pub fn marks(dc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, preview: bool) {
+    let Some(m) = APP.with_borrow(|slot| {
+        let f = &slot.as_ref()?.find;
+        (f.preview == preview && !f.matches.hits.is_empty()).then(|| f.matches.clone())
+    }) else {
+        return;
+    };
+    let height = rect.bottom.max(1) as usize;
+    let mut i = 0;
+    while let Some(hit) = m.hits.get(i) {
+        let y = hit.row as usize * height / m.rows.max(1);
+        let limit = ((y + 1) * m.rows.max(1)).div_ceil(height);
+        let next = i + m.hits[i..].partition_point(|h| (h.row as usize) < limit);
+        let active = (i..next).contains(&m.current);
+        crate::appearance::fill(
+            dc,
+            &RECT {
+                left: 0,
+                top: y as i32,
+                right: if active { rect.right } else { 3 },
+                bottom: y as i32 + 2,
+            },
+            crate::appearance::current().accent,
+        );
+        i = next;
+    }
 }
 
 fn text(window: HWND) -> String {
@@ -583,19 +1625,51 @@ mod tests {
             )
             .unwrap();
             let bar = Controls::new(host).unwrap();
+            assert_eq!(
+                SendMessageW(
+                    bar.tips,
+                    windows::Win32::UI::Controls::TTM_GETTOOLCOUNT,
+                    None,
+                    None
+                )
+                .0,
+                10
+            );
             let area = Geometry::of(host).unwrap();
             for (width, mode) in [(560, Mode::Find), (310, Mode::Replace), (560, Mode::Find)] {
-                bar.arrange(&area, 0, 0, width, Some(mode));
+                bar.arrange(
+                    &area,
+                    RECT {
+                        right: width,
+                        bottom: 220,
+                        ..Default::default()
+                    },
+                    Some(mode),
+                    true,
+                    false,
+                    None,
+                );
                 assert_eq!(IsWindowVisible(bar.value).as_bool(), mode == Mode::Replace);
                 let _ = ValidateRect(Some(bar.next), None);
-                bar.arrange(&area, 0, 0, width, Some(mode));
+                bar.arrange(
+                    &area,
+                    RECT {
+                        right: width,
+                        bottom: 220,
+                        ..Default::default()
+                    },
+                    Some(mode),
+                    true,
+                    false,
+                    None,
+                );
                 assert!(!GetUpdateRect(bar.next, None, false).as_bool());
             }
             let point = LPARAM((8 << 16) | 8);
             SendMessageW(bar.next, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(point));
             let pressed = SendMessageW(bar.next, BM_GETSTATE, None, None).0 & 4 != 0;
             SendMessageW(bar.next, WM_CANCELMODE, None, None);
-            bar.arrange(&area, 0, 0, 560, None);
+            bar.arrange(&area, RECT::default(), None, false, false, None);
             assert!(!IsWindowVisible(bar.next).as_bool());
             crate::placement::forget_children(host);
             DestroyWindow(host).unwrap();

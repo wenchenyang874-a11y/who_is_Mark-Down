@@ -29,7 +29,7 @@ from smoke import USER32, matching_window, wait_until
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "首屏.md"
 APPEARANCE = "WimdAppearance"
 FIND = 170
-FIND_CLOSE = 185
+FIND_CLOSE = 205
 APPEARANCE_COMMAND = 129
 SIDEBAR_PANEL = 157
 FIRST_CARD = 450

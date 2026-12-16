@@ -99,6 +99,7 @@ pub struct Scene<'a> {
     pub code_hover: &'a CodeHover,
     pub code_copied: &'a HashMap<usize, Instant>,
     pub code_drag_row: Option<usize>,
+    pub matches: crate::find_bar::Matches,
     pub selection: Option<Selection>,
     pub keyboard_index: Option<usize>,
 }
@@ -234,6 +235,8 @@ pub struct Frame {
     text_hits: Vec<TextHit>,
     pictures: Vec<PictureHit>,
     code_rails: Vec<CodeRail>,
+    matches: crate::find_bar::Matches,
+    pub hit_bounds: Option<(usize, D2D_RECT_F)>,
     selection: Option<Selection>,
     keyboard: Vec<Hit>,
 }
@@ -243,6 +246,16 @@ fn contains(bounds: &D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 impl Frame {
+    pub fn has_search(&self) -> bool {
+        !self.matches.hits.is_empty()
+    }
+    pub fn reveal_code(&self, row: usize, bounds: D2D_RECT_F, offset: f32) -> Option<f32> {
+        let rail = self.code_rails.iter().find(|r| r.row == row)?;
+        if bounds.left >= rail.bounds.left && bounds.right <= rail.bounds.right {
+            return None;
+        }
+        Some((offset + bounds.left - rail.bounds.left - 12.0).clamp(0.0, rail.maximum))
+    }
     pub fn code_rail_at(&self, x: f32, y: f32) -> Option<CodeRail> {
         self.code_rails
             .iter()
@@ -905,6 +918,7 @@ impl Preview {
             .with_width_limit(CONTENT_WIDTH)
             .with_offset(scene.offset);
         let mut frame = Frame {
+            matches: scene.matches,
             selection: scene.selection,
             ..Frame::default()
         };
@@ -1916,6 +1930,43 @@ impl Surface {
                 };
                 self.target
                     .FillRoundedRectangle(&panel, &self.code_background);
+            }
+            let hits = &frame.matches.hits;
+            let first = hits.partition_point(|h| h.key() < text.key);
+            let more = &frame.matches.continuations;
+            let at = more.partition_point(|(h, _)| h.key() < text.key);
+            let pieces = hits[first..]
+                .iter()
+                .take_while(|h| h.key() == text.key)
+                .enumerate()
+                .map(|(i, h)| (*h, first + i))
+                .chain(
+                    more[at..]
+                        .iter()
+                        .take_while(|(h, _)| h.key() == text.key)
+                        .copied(),
+                );
+            for (hit, index) in pieces {
+                let active = index == frame.matches.current;
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: hit.start,
+                    length: hit.end - hit.start,
+                };
+                if let Ok(boxes) = inline_code_bounds(&text.layout, &[range], f32::MAX) {
+                    for rect in boxes {
+                        let bounds = D2D_RECT_F {
+                            left: x + rect.left,
+                            right: x + rect.right,
+                            top: y + rect.top,
+                            bottom: y + rect.bottom,
+                        };
+                        self.target.FillRectangle(&bounds, &self.selection);
+                        if active {
+                            frame.hit_bounds.get_or_insert((text.key.0, bounds));
+                            self.target.DrawRectangle(&bounds, &self.accent, 1.0, None);
+                        }
+                    }
+                }
             }
             if let Some(selection) = frame.selection {
                 let range = selection.in_item(text.key.0, text.key.1, text.units);

@@ -39,11 +39,11 @@ const SCI_SETMARGINS: u32 = 2252;
 const SCI_SETEOLMODE: u32 = 2031;
 const SCI_SETSAVEPOINT: u32 = 2014;
 const SCI_GETMODIFY: u32 = 2159;
-const SCI_GETFIRSTVISIBLELINE: u32 = 2152;
-const SCI_DOCLINEFROMVISIBLE: u32 = 2221;
+pub const SCI_GETFIRSTVISIBLELINE: u32 = 2152;
+pub const SCI_DOCLINEFROMVISIBLE: u32 = 2221;
 const SCI_VISIBLEFROMDOCLINE: u32 = 2220;
 const SCI_SETFIRSTVISIBLELINE: u32 = 2613;
-const SCI_LINESONSCREEN: u32 = 2370;
+pub const SCI_LINESONSCREEN: u32 = 2370;
 const SCI_GETLINECOUNT: u32 = 2154;
 const SCI_WRAPCOUNT: u32 = 2235;
 const SCI_SETVSCROLLBAR: u32 = 2280;
@@ -328,6 +328,6 @@ pub fn replace_marker(editor: HWND, offset: usize, value: u8) {
     call(editor, SCI_ENDUNDOACTION, 0, 0);
 }
 
-fn call(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+pub(crate) fn call(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe { SendMessageW(window, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
 }

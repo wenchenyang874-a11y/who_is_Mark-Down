@@ -32,7 +32,6 @@ use crate::{
     preview_assets::Assets,
     preview_selection::{self, Position, Selection},
     repaint::text,
-    search,
     settings::{Mode, PictureWindow, Settings, SidebarMode},
     sidebar, viewer,
     worker::{Response, Worker},
@@ -53,7 +52,7 @@ pub struct App {
     pub diagnostics: Diagnostics,
     pub worker: Worker,
     pub renderer: Option<Preview>,
-    pub layout: Layout,
+    pub layout: Arc<Layout>,
     pub preview_start: usize,
     pub preview_offset: f32,
     preview_extents: HashMap<usize, f32>,
@@ -157,7 +156,7 @@ impl App {
             diagnostics,
             worker,
             renderer: None,
-            layout: Layout::default(),
+            layout: Arc::default(),
             preview_start: 0,
             preview_offset: 0.0,
             preview_extents: HashMap::new(),
@@ -788,7 +787,7 @@ fn apply_text(
             renderer.drop_images();
         }
         app.saving_old_revision = None;
-        app.layout = Layout::default();
+        app.layout = Arc::default();
         app.preview_start = 0;
         app.preview_offset = 0.0;
         app.preview_extents.clear();
@@ -827,7 +826,7 @@ fn apply_text(
         }
     });
     refresh_title();
-    find_bar::request(search::Action::Count, true);
+    find_bar::document_changed();
     if let Some(path) = opened {
         record_recent(path);
     } else {
@@ -851,7 +850,7 @@ pub fn edited() {
             SetTimer(Some(host), PARSE_TIMER, 85, None);
         }
         refresh_title();
-        find_bar::request(search::Action::Count, true);
+        find_bar::document_changed();
     }
 }
 
@@ -920,13 +919,14 @@ pub fn receive_work() {
                     app.preview_selection = None;
                     app.preview_keyboard = None;
                     app.preview_drag = None;
-                    app.layout = layout;
+                    app.layout = Arc::new(layout);
                     app.update_preview_rows();
                     Some((app.show_preview, app.pending_fragment.take().map(|fragment| app.layout.line_for_fragment(&fragment))))
                 });
                 let Some((redraw, fragment)) = result else {
                     continue;
                 };
+                find_bar::parsed();
                 match fragment {
                     Some(Some(line)) => {
                         navigate_to_heading(revision, line, "preview_document_link")
@@ -1638,7 +1638,23 @@ pub fn navigate_heading(revision: u64, line: usize) {
     navigate_to_heading(revision, line, "outline_navigate");
 }
 
+pub fn reveal_match(row: usize) {
+    let target = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        Some((
+            app.revision,
+            app.layout.blocks().get(row)?.source.start_line,
+        ))
+    });
+    if let Some((revision, line)) = target {
+        navigate_to_row(revision, line, "find_preview", Some(row));
+    }
+}
+
 fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
+    navigate_to_row(revision, line, stage, None);
+}
+fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<usize>) {
     let target = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         if app.revision != revision || app.parsed_revision != Some(revision) {
@@ -1647,7 +1663,7 @@ fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
         app.suppress_scroll = true;
         let previously_folded = app.folded.len();
         app.layout.reveal(line, &mut app.folded);
-        app.preview_start = app.layout.row_at_line(line);
+        app.preview_start = row.unwrap_or_else(||app.layout.row_at_line(line));
         app.preview_offset = 0.0;
         app.layout.reveal_details(app.preview_start, &mut app.details);
         app.update_preview_rows();

@@ -916,14 +916,29 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let bounds = item.rcItem;
     let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
     // Keep the accessible name on the HWND even in the collapsed layout.
-    let icon_only = id == crate::sidebar::SIDEBAR_TOGGLE;
+    let find_icon = match id {
+        crate::find_bar::REPLACE => Some(chrome_paint::Icon::Replace),
+        crate::find_bar::REPLACE_ALL => Some(chrome_paint::Icon::ReplaceAll),
+        crate::find_bar::PREVIOUS => Some(chrome_paint::Icon::ChevronUp),
+        crate::find_bar::NEXT => Some(chrome_paint::Icon::ChevronDown),
+        crate::find_bar::CLOSE => Some(chrome_paint::Icon::Dismiss),
+        crate::find_bar::TOGGLE => Some(
+            if unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) } == 2 {
+                chrome_paint::Icon::ChevronDown
+            } else {
+                chrome_paint::Icon::ChevronRight
+            },
+        ),
+        _ => None,
+    };
+    let icon_only = id == crate::sidebar::SIDEBAR_TOGGLE || find_icon.is_some();
     let sidebar_control = matches!(
         id,
         crate::WORKSPACE
             | crate::sidebar::WORKSPACE_TAB
             | crate::sidebar::RECENT_TAB
             | crate::sidebar::OUTLINE_TAB
-    ) || (icon_only
+    ) || (id == crate::sidebar::SIDEBAR_TOGGLE
         && bounds.right - bounds.left <= crate::sidebar::CLOSE_WIDTH * dpi / 96);
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
     let selected = style == 2;
@@ -990,16 +1005,17 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let mut label = [0_u16; 160];
     let count = unsafe { GetWindowTextW(item.hwndItem, &mut label) }.max(0) as usize;
     let font = unsafe { SendMessageW(item.hwndItem, WM_GETFONT, None, None) };
-    let icon = matches!(
-        id,
-        crate::COMMAND_MENU
-            | crate::OPEN
-            | crate::SAVE
-            | crate::FIND
-            | crate::APPEARANCE
-            | crate::WORKSPACE
-            | crate::sidebar::SIDEBAR_TOGGLE
-    ) && style >= 3;
+    let icon = find_icon.is_some()
+        || matches!(
+            id,
+            crate::COMMAND_MENU
+                | crate::OPEN
+                | crate::SAVE
+                | crate::FIND
+                | crate::APPEARANCE
+                | crate::WORKSPACE
+                | crate::sidebar::SIDEBAR_TOGGLE
+        ) && style >= 3;
     // One buffered copy: filling, blending the shape and drawing the label on
     // the window DC in three steps is what made a pressed button flash.
     chrome_paint::buffered(item.hDC, &bounds, base, |dc| {
@@ -1016,7 +1032,13 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
             text_bounds.right -= 5 * dpi / 96;
             let mut align = DT_CENTER;
             if icon {
-                let slot = 16 * dpi / 96;
+                let slot = if matches!(id, crate::find_bar::REPLACE | crate::find_bar::REPLACE_ALL)
+                {
+                    19
+                } else {
+                    16
+                } * dpi
+                    / 96;
                 let origin = POINT {
                     x: if icon_only {
                         (bounds.left + bounds.right) / 2 - slot / 2
@@ -1031,7 +1053,7 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
                     right: origin.x + slot,
                     bottom: origin.y + slot,
                 };
-                if let Some(icon) = toolbar_icon(id) {
+                if let Some(icon) = find_icon.or_else(|| toolbar_icon(id)) {
                     chrome_paint::icon(dc, &slot, icon, color);
                 }
                 text_bounds.left = bounds.left + 34 * dpi / 96;

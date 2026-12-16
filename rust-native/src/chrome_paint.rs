@@ -168,6 +168,14 @@ struct Scratch {
     bits: *mut u8,
 }
 
+pub fn with_bitmap<T>(width: i32, height: i32, draw: impl FnOnce(HDC) -> Option<T>) -> Option<T> {
+    let mut surface = Scratch::new()?;
+    if !surface.ensure(width, height) {
+        return None;
+    }
+    draw(surface.dc)
+}
+
 impl Scratch {
     fn new() -> Option<Self> {
         unsafe {
@@ -606,6 +614,9 @@ pub enum Icon {
     ChevronDown,
     ChevronUp,
     ChevronRight,
+    Dismiss,
+    Replace,
+    ReplaceAll,
 }
 
 impl Icon {
@@ -622,6 +633,9 @@ impl Icon {
             Self::ChevronDown => 8,
             Self::ChevronUp => 9,
             Self::ChevronRight => 10,
+            Self::Dismiss => 11,
+            Self::Replace => 12,
+            Self::ReplaceAll => 13,
         }
     }
 
@@ -639,6 +653,15 @@ impl Icon {
             Self::Document => include_str!("../assets/icons/ic_fluent_document_20_regular.svg"),
             Self::ChevronDown => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 8L10 13L15 8" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::Replace => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g fill="none" stroke="black" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round"><rect x="2" y="2.5" width="7" height="5" rx="1"/><path d="M3 10v4.5h5m-2.5-2.5L8 14.5 5.5 17"/><rect x="11" y="12" width="7" height="5" rx="1" fill="black"/></g></svg>"#
+            }
+            Self::ReplaceAll => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g fill="none" stroke="black" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 2.5H16A1.5 1.5 0 0 1 17.5 4V13.5"/><rect x="2.5" y="5.5" width="12" height="12" rx="1.5"/><path d="M5.5 9v3h6m-2.25-2.25L11.5 12l-2.25 2.25"/></g></svg>"#
+            }
+            Self::Dismiss => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 5L15 15M5 15L15 5" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round"/></svg>"#
             }
             Self::ChevronRight => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M8 5L13 10L8 15" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
@@ -980,6 +1003,9 @@ mod tests {
             Icon::ChevronRight,
             Icon::ChevronDown,
             Icon::ChevronUp,
+            Icon::Dismiss,
+            Icon::Replace,
+            Icon::ReplaceAll,
         ] {
             for size in [16, 20, 24] {
                 let coverage = render_icon(icon, size).expect("icon renders");

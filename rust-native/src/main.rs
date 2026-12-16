@@ -561,6 +561,13 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
     if !control && message.wParam.0 == 0x09 && sidebar_tab(message.hwnd, shift) {
         return true;
     }
+    if control
+        && message.wParam.0 == 0x0d
+        && !editor::composing(message.hwnd)
+        && find_bar::newline(message.hwnd)
+    {
+        return true;
+    }
     if !control
         && matches!(message.wParam.0, 0x09 | 0x0d)
         && !editor::composing(message.hwnd)
@@ -616,7 +623,11 @@ fn command(id: usize) {
         FIND => find_bar::open(find_bar::Mode::Find),
         REPLACE_TEXT => find_bar::open(find_bar::Mode::Replace),
         find_bar::CLOSE => find_bar::close(),
-        find_bar::CASE => find_bar::request(search::Action::Count, true),
+        find_bar::CASE
+        | find_bar::REGEX
+        | find_bar::SOURCE
+        | find_bar::RENDERED
+        | find_bar::TOGGLE => find_bar::button(id),
         find_bar::NEXT | find_bar::PREVIOUS => {
             if !App::host().is_some_and(find_bar::is_open) {
                 find_bar::open(find_bar::Mode::Find);
@@ -809,18 +820,21 @@ fn layout_window(host: HWND, split_only: bool) {
         overlay,
         find_controls,
         find_mode,
-        editor_reappeared,
+        scope_changed,
     )) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let mode = app.settings.mode;
         let narrow = mode == Mode::Split && area.width < area.scale(660);
-        let hidden_editor = !app.show_editor;
+        let old_scope = app.find.preview;
         app.show_editor =
             mode == Mode::Editor || mode == Mode::Split && (!narrow || !app.narrow_preview);
         app.show_preview =
             mode == Mode::Preview || mode == Mode::Split && (!narrow || app.narrow_preview);
         if split_only && !(app.show_editor && app.show_preview) {
             return None;
+        }
+        if !app.show_preview || !app.show_editor {
+            app.find.scope(app.show_preview, &app.layout);
         }
         app.suppress_scroll = true;
         Some((
@@ -835,7 +849,7 @@ fn layout_window(host: HWND, split_only: bool) {
             app.sidebar_overlay,
             app.find.controls,
             app.find.mode,
-            hidden_editor && app.show_editor,
+            old_scope != app.find.preview,
         ))
     })
     else {
@@ -926,17 +940,30 @@ fn layout_window(host: HWND, split_only: bool) {
                 }
             }
         }
-        let find_height = find_controls
-            .filter(|_| !split_only || find_mode.is_some())
-            .map_or(0, |controls| {
-                controls.arrange(
-                    &area,
-                    dock + inset,
-                    top,
-                    left_width,
-                    find_mode.filter(|_| show_editor),
-                )
+        if let Some(controls) = find_controls {
+            let (preview, position) = APP.with_borrow(|slot| {
+                let f = &slot.as_ref().unwrap().find;
+                (f.preview, f.position)
             });
+            let (x, width) = if preview {
+                (right_left, right_width)
+            } else {
+                (dock + inset, left_width)
+            };
+            controls.arrange(
+                &area,
+                RECT {
+                    left: x,
+                    right: x + width - rail_width,
+                    top,
+                    bottom: top + pane_height,
+                },
+                find_mode.filter(|_| !overlay_drawn),
+                both,
+                preview,
+                position,
+            );
+        }
         let position = |control, x, y, width, height, visible| {
             placement::place(
                 control,
@@ -980,9 +1007,9 @@ fn layout_window(host: HWND, split_only: bool) {
             (
                 window.editor,
                 dock + inset,
-                top + find_height,
+                top,
                 (left_width - rail_width).max(0),
-                (pane_height - find_height).max(0),
+                pane_height,
                 show_editor,
             ),
             (
@@ -996,9 +1023,9 @@ fn layout_window(host: HWND, split_only: bool) {
             (
                 window.editor_scroll,
                 dock + inset + left_width - rail_width,
-                top + find_height,
+                top,
                 rail_width,
-                (pane_height - find_height).max(0),
+                pane_height,
                 show_editor,
             ),
             (
@@ -1165,10 +1192,7 @@ fn layout_window(host: HWND, split_only: bool) {
             MF_BYCOMMAND.0,
         )
         .ok();
-        if (old_focus == window.editor
-            || find_controls.is_some_and(|controls| controls.owns(old_focus)))
-            && !show_editor
-        {
+        if old_focus == window.editor && !show_editor {
             let _ = SetFocus(Some(window.preview));
         }
         if old_focus == window.preview && !show_preview {
@@ -1194,7 +1218,7 @@ fn layout_window(host: HWND, split_only: bool) {
         }
     }
     finish_pane_layout(window);
-    if editor_reappeared {
+    if scope_changed {
         find_bar::request(search::Action::Count, true);
     }
 }
@@ -1309,6 +1333,10 @@ unsafe extern "system" fn main_proc(
     unsafe {
         match message {
             WM_DRAWITEM => {
+                if wparam.0 == find_bar::PANEL && lparam.0 != 0 {
+                    find_bar::paint(&*(lparam.0 as *const _));
+                    return LRESULT(1);
+                }
                 if wparam.0 == sidebar::PANEL && lparam.0 != 0 {
                     sidebar::paint_panel(&*(lparam.0 as *const DRAWITEMSTRUCT));
                     return LRESULT(1);
@@ -1411,9 +1439,11 @@ unsafe extern "system" fn main_proc(
             }
             WM_COMMAND if (wparam.0 >> 16) & 0xffff == editor::SCEN_CHANGE && lparam.0 != 0 => {
                 match wparam.0 & 0xffff {
-                    find_bar::QUERY | find_bar::VALUE => {
-                        find_bar::request(search::Action::Count, true)
-                    }
+                    find_bar::QUERY | find_bar::VALUE => find_bar::changed(
+                        window,
+                        HWND(lparam.0 as *mut _),
+                        wparam.0 & 0xffff == find_bar::QUERY,
+                    ),
                     0 if APP.with_borrow(|slot| {
                         slot.as_ref()
                             .is_some_and(|app| app.window.editor.0 as isize == lparam.0)
@@ -1425,11 +1455,15 @@ unsafe extern "system" fn main_proc(
                     _ => (),
                 }
             }
+            WM_COMMAND if matches!(wparam.0 & 0xffff, find_bar::QUERY | find_bar::VALUE) => {
+                find_bar::focus_changed()
+            }
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_NOTIFY if lparam.0 != 0 => {
                 let notification = lparam.0 as *mut NMHDR;
                 if (*notification).code == editor::SCN_UPDATEUI {
                     app::editor_scrolled();
+                    find_bar::paint_source();
                     if let Some(window) =
                         APP.with_borrow(|slot| slot.as_ref().map(|app| app.window))
                     {
@@ -1863,7 +1897,7 @@ unsafe extern "system" fn preview_proc(
                             code_offsets: &app.code_offsets,
                             code_hover: &app.code_hover, code_copied: &app.code_copied,
                             code_drag_row: app.code_drag.map(|(rail, _)| rail.row),
-                            selection: app.preview_selection, keyboard_index: app.preview_keyboard,
+                            matches: if app.find.preview {app.find.matches.clone()}else{Default::default()},selection: app.preview_selection, keyboard_index: app.preview_keyboard,
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {
@@ -1877,7 +1911,21 @@ unsafe extern "system" fn preview_proc(
                                     app.diagnostics.log.event("appearance_background_upload_failed", json!({"hresult": error}));
                                 }
                                 viewport_changed = app.drawn_blocks != frame.count;
-                                if app.record_preview_geometry(&frame) {
+                                let mut changed=app.record_preview_geometry(&frame);
+ if app.find.reveal && app.find.preview && let Some((row,bounds))=frame.hit_bounds{
+ app.find.reveal=false;
+ // A single code block can exceed both viewport dimensions.
+ let safe_bottom=(app.preview_height-110.0).max(app.preview_height*0.5);
+ if bounds.bottom>safe_bottom{
+ app.preview_offset+=(bounds.top-40.0).max(0.0);
+ changed=true;
+ }
+ if let Some(offset)=frame.reveal_code(row,bounds,app.code_offsets.get(&row).copied().unwrap_or_default()){
+ app.code_offsets.insert(row,offset);
+ changed=true;
+ }
+ }
+ if changed {
                                     crate::repaint::control(window);
                                 }
                                 app.drawn_blocks = frame.count;

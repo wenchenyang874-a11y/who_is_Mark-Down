@@ -341,6 +341,9 @@ fn paint(window: HWND) {
                 bottom: bounds.height,
             };
             chrome_paint::buffered(dc, &area, background, |dc| {
+                if !matches!(source, Some(Source::Sidebar(_))) {
+                    crate::find_bar::marks(dc, area, matches!(source, Some(Source::Preview)));
+                }
                 let Some(grip) = grip else {
                     return;
                 };

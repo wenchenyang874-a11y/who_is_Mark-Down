@@ -71,7 +71,7 @@ def cross_display(child, host, query, count):
     wait_until(lambda: USER32.MonitorFromWindow(host, 2) == monitor, child)
     assert USER32.IsWindowVisible(query)
     set_text(query, "中文🙂")
-    wait_until(lambda: text(count) == "2 处", child)
+    wait_until(lambda: text(count).endswith("/2"), child)
     return [dpi, USER32.GetDpiForWindow(host)]
 
 
@@ -98,19 +98,21 @@ def main():
         set_text(value, "$1中文🙂")
         for term in ("私有的测试查找词", "甲", "[x]"):
             set_text(query, term)
-        wait_until(lambda: text(count) == "2 处", child)
+        wait_until(lambda: text(count).endswith("/2"), child)
         assert not message(editor, 2159)
 
-        # Click the native checkbox and use Enter in the search Edit. The main
+        # Click the case toggle and use Enter in the search Edit. The main
         # message loop dispatches the posted key to the same shortcut as input.
         message(USER32.GetDlgItem(host, 184), 0x00F5)
-        wait_until(lambda: text(count) == "1 处", child)
+        wait_until(lambda: text(count) == "1/1", child)
         message(USER32.GetDlgItem(host, 184), 0x00F5)
-        wait_until(lambda: text(count) == "2 处", child)
+        wait_until(lambda: text(count).endswith("/2"), child)
         message(editor, 2160, 0, 0)
         assert USER32.PostMessageW(query, 0x0100, 0x0D, 0)
         a = source.encode().index(b"[x]")
         b = source.encode().index(b"[X]")
+        wait_until(lambda: selected(editor) == (b, b + 3), child)
+        command(host, 182)
         wait_until(lambda: selected(editor) == (a, a + 3), child)
         command(host, 182)
         wait_until(lambda: selected(editor) == (b, b + 3), child)
@@ -118,15 +120,19 @@ def main():
         wait_until(lambda: selected(editor) == (a, a + 3), child)
         assert capture(host, out / "查找替换.png")
 
-        command(host, 186)
+        button = USER32.GetDlgItem(host, 206)
+        assert USER32.IsWindowVisible(button)
+        message(button, 0x00F5)
         one = source.replace("[x]", "$1中文🙂", 1)
         wait_until(lambda: message(editor, 2006) == len(one.encode()), child)
-        wait_until(lambda: text(count) == "1 处", child)
+        wait_until(lambda: text(count) == "1/1", child)
         message(editor, 2176)
         wait_until(lambda: not message(editor, 2159), child)
-        wait_until(lambda: text(count) == "2 处", child)
+        wait_until(lambda: text(count).endswith("/2"), child)
 
-        command(host, 187)
+        button = USER32.GetDlgItem(host, 207)
+        assert USER32.IsWindowVisible(button)
+        message(button, 0x00F5)
         replaced = source.replace("[x]", "$1中文🙂").replace("[X]", "$1中文🙂")
         wait_until(lambda: message(editor, 2006) == len(replaced.encode()), child)
         command(host, 103)

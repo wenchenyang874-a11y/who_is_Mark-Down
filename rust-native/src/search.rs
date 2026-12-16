@@ -31,10 +31,12 @@ impl Action {
 
 pub struct Request {
     pub document: String,
+    pub preview: Option<std::sync::Arc<wimd_markdown::Layout>>,
     pub selection: Selection,
     pub query: String,
     pub replacement: String,
     pub match_case: bool,
+    pub regex: bool,
     pub action: Action,
 }
 
@@ -43,37 +45,264 @@ pub struct Located {
     pub range: Range<usize>,
 }
 
+// Source offsets are UTF-8 bytes for Scintilla. Preview offsets are UTF-16
+// within one DirectWrite layout. Never normalize Markdown in the query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub row: u32,
+    pub column: u32,
+    pub start: u32,
+    pub end: u32,
+}
+impl Hit {
+    pub fn key(self) -> (usize, usize) {
+        (self.row as usize, self.column as usize)
+    }
+    pub fn range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
 #[derive(Default)]
 pub struct Outcome {
+    pub hits: Vec<Hit>,
+    pub continuations: Vec<(Hit, usize)>,
+    pub rows: usize,
     pub total: usize,
     pub located: Option<Located>,
     pub replaced: usize,
     pub edit: Option<Edit>,
 }
 
-pub fn run(request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'static str> {
+// Serialize only multiline preview queries, using the same paragraph and
+// cell boundaries as preview copy. Keep offsets in each DirectWrite layout.
+fn multiline_preview(
+    layout: &wimd_markdown::Layout,
+    matcher: &regex::Regex,
+    cancelled: &AtomicBool,
+) -> Result<Outcome, &'static str> {
+    let mut result = Outcome {
+        rows: layout.blocks().len(),
+        ..Default::default()
+    };
+    let mut body = String::new();
+    let mut pieces = Vec::new();
+    let mut previous = None;
+    for (row, block) in layout.blocks().iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("cancelled");
+        }
+        if matches!(block.content, wimd_markdown::BlockContent::Graphic { .. }) {
+            continue;
+        }
+        for col in 0..block.content.text_items().len().max(1) {
+            let Some(text) = crate::preview_selection::text_at(layout, row, col) else {
+                continue;
+            };
+            if let Some(last) = previous {
+                body.push_str(if last == row { "\t" } else { "\n\n" });
+            }
+            let start = body.len();
+            body.push_str(text);
+            pieces.push((start..body.len(), row, col));
+            previous = Some(row);
+        }
+    }
+    let mut index = 0;
+    let mut offset = 0;
+    let mut units = 0;
+    for m in matcher.find_iter(&body) {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("cancelled");
+        }
+        if m.is_empty() {
+            continue;
+        }
+        let n = result.hits.len();
+        while let Some((r, row, col)) = pieces.get(index) {
+            if r.start >= m.end() {
+                break;
+            }
+            if r.end <= m.start() {
+                index += 1;
+                offset = 0;
+                units = 0;
+                continue;
+            }
+            let a = r.start.max(m.start());
+            let b = r.end.min(m.end());
+            units += body[offset.max(r.start)..a].encode_utf16().count() as u32;
+            let start = units;
+            units += body[a..b].encode_utf16().count() as u32;
+            offset = b;
+            let hit = Hit {
+                row: *row as u32,
+                column: *col as u32,
+                start,
+                end: units,
+            };
+            if result.hits.len() == n {
+                result.hits.push(hit);
+            } else {
+                result.continuations.push((hit, n));
+            }
+            if b == m.end() {
+                break;
+            }
+            index += 1;
+            offset = 0;
+            units = 0;
+        }
+        // A match made up entirely of paragraph separators has no glyph.
+        if n == result.hits.len()
+            && let Some((_, row, col)) = pieces.get(index)
+        {
+            result.hits.push(Hit {
+                row: *row as u32,
+                column: *col as u32,
+                start: 0,
+                end: 0,
+            });
+        }
+    }
+    result.total = result.hits.len();
+    Ok(result)
+}
+
+pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'static str> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("cancelled");
     }
     if request.query.is_empty() {
         return Ok(Outcome::default());
     }
-    let matcher = RegexBuilder::new(&regex::escape(&request.query))
+    // Native EDIT uses CRLF. Accept a logical newline in mixed documents
+    // without interpreting typed backslashes, stars or other metacharacters.
+    let pattern = if request.regex {
+        request.query.replace("\r\n", "\n").replace('\n', r"\r?\n")
+    } else if request.query.contains(['\r', '\n']) {
+        request
+            .query
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            // Never let two adjacent newline tokens split one CRLF.
+            .join(
+                if request.preview.is_none() && !request.document.contains('\n') {
+                    r"\r"
+                } else {
+                    r"\r?\n"
+                },
+            )
+    } else {
+        regex::escape(&request.query)
+    };
+    if request.replacement.contains(['\r', '\n']) {
+        let eol = match request
+            .document
+            .find(['\r', '\n'])
+            .map(|i| &request.document[i..])
+        {
+            Some(s) if s.starts_with("\r\n") => "\r\n",
+            Some(s) if s.starts_with('\r') => "\r",
+            _ => "\n",
+        };
+        request.replacement = request
+            .replacement
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', eol);
+    }
+    let matcher = RegexBuilder::new(&pattern)
         .case_insensitive(!request.match_case)
+        .multi_line(request.regex)
+        .crlf(request.regex)
         .build()
-        .map_err(|_| "query")?;
+        .map_err(|_| if request.regex { "regex" } else { "query" })?;
+    if let Some(layout) = request.preview.as_ref() {
+        if matches!(request.action, Action::Replace | Action::ReplaceAll) {
+            return Err("readonly");
+        }
+        if request.regex || request.query.contains(['\r', '\n']) {
+            return multiline_preview(layout, &matcher, cancelled);
+        }
+        let mut result = Outcome {
+            rows: layout.blocks().len(),
+            ..Default::default()
+        };
+        for (row, block) in layout.blocks().iter().enumerate() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled");
+            }
+            // An image fallback may contain its path. It is not rendered prose.
+            if matches!(block.content, wimd_markdown::BlockContent::Graphic { .. }) {
+                continue;
+            }
+            for column in 0..block.content.text_items().len().max(1) {
+                let Some(text) = crate::preview_selection::text_at(layout, row, column) else {
+                    continue;
+                };
+                let (mut byte, mut unit) = (0, 0u32);
+                for m in matcher.find_iter(text) {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err("cancelled");
+                    }
+                    if m.is_empty() {
+                        continue;
+                    }
+                    unit += text[byte..m.start()].encode_utf16().count() as u32;
+                    let start = unit;
+                    unit += m.as_str().encode_utf16().count() as u32;
+                    byte = m.end();
+                    result.hits.push(Hit {
+                        row: row as u32,
+                        column: column as u32,
+                        start,
+                        end: unit,
+                    });
+                }
+            }
+        }
+        result.total = result.hits.len();
+        return Ok(result);
+    }
+    let line_break = if request.document.contains('\n') {
+        b'\n'
+    } else {
+        b'\r'
+    };
     let cursor = request.selection.range();
+    let mut hits = Vec::new();
+    let mut offset = 0;
+    let mut line = 0u32;
     let mut count = 0usize;
     let mut first = None;
     let mut last = None;
     let mut candidate = None;
     let mut replace_all = Replacement::new(request.selection);
     for matched in matcher.find_iter(&request.document) {
-        if count.is_multiple_of(1024) && cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Relaxed) {
             return Err("cancelled");
+        }
+        if matched.is_empty() {
+            continue;
         }
         count += 1;
         let range = matched.range();
+        if !matches!(request.action, Action::Replace | Action::ReplaceAll) {
+            line += request.document[offset..range.start]
+                .bytes()
+                .filter(|b| *b == line_break)
+                .count() as u32;
+            offset = range.start;
+            hits.push(Hit {
+                row: line,
+                column: 0,
+                start: range.start as u32,
+                end: range.end as u32,
+            });
+        }
         match request.action {
             Action::Count => continue,
             Action::Previous => {
@@ -95,6 +324,13 @@ pub fn run(request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'static
         }
     }
     let mut result = Outcome {
+        rows: line as usize
+            + 1
+            + request.document[offset..]
+                .bytes()
+                .filter(|b| *b == line_break)
+                .count(),
+        hits,
         total: count,
         ..Outcome::default()
     };
@@ -194,12 +430,99 @@ mod tests {
     fn request(document: &str, query: &str, action: Action) -> Request {
         Request {
             document: document.into(),
+            preview: None,
             query: query.into(),
             action,
             selection: Selection::default(),
             replacement: String::new(),
             match_case: false,
+            regex: false,
         }
+    }
+
+    #[test]
+    fn multiline_keeps_newlines_and_literal_metacharacters() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let doc = format!("甲*{eol}乙{eol}甲*{eol}乙");
+            for (value, expected) in [
+                ("一\r\n二", format!("一{eol}二{eol}一{eol}二")),
+                ("", eol.to_owned()),
+            ] {
+                let mut req = request(&doc, "甲*\r\n乙", Action::ReplaceAll);
+                req.replacement = value.into();
+                let out = run(req, &AtomicBool::new(false)).unwrap();
+                assert_eq!(out.replaced, 2);
+                assert_eq!(out.edit.unwrap().text, expected);
+            }
+            let req = request(&doc, "\r\n", Action::Count);
+            assert_eq!(run(req, &AtomicBool::new(false)).unwrap().total, 3);
+        }
+    }
+
+    #[test]
+    fn regex_search_is_optional_and_uses_display_offsets() {
+        let run_query = |q: &str, preview: bool| {
+            let mut req = request("🙂语音**处理**\r\nID-42", q, Action::Count);
+            req.regex = true;
+            if preview {
+                req.preview = Some(std::sync::Arc::new(wimd_markdown::Layout::from_document(
+                    &wimd_markdown::Document::parse(&req.document),
+                )));
+            }
+            run(req, &AtomicBool::new(false))
+        };
+        assert_eq!(run_query(r"^id-\d+$", false).unwrap().total, 1);
+        assert_eq!(run_query("语音.理", true).unwrap().hits[0].range(), 2..6);
+        assert_eq!(run_query("^", false).unwrap().total, 0);
+        assert_eq!(run_query("(", true).err(), Some("regex"));
+    }
+
+    #[test]
+    fn blank_line_does_not_split_crlf() {
+        let req = request("a\r\nb\r\n\r\nc", "\r\n\r\n", Action::Count);
+        let result = run(req, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].range(), 4..8);
+    }
+
+    #[test]
+    fn across_preview_paragraphs_counts_once() {
+        use wimd_markdown::{Document, Layout};
+        let mut req = request("", "语音\r\n\r\n处理", Action::Count);
+        req.preview = Some(std::sync::Arc::new(Layout::from_document(
+            &Document::parse("🙂**语音**\n\n处理"),
+        )));
+        let out = run(req, &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].range(), 2..4);
+        assert_eq!(out.continuations[0].0.range(), 0..2);
+    }
+
+    #[test]
+    fn preview_search_is_literal_and_preserves_display_coordinates() {
+        use wimd_markdown::{Document, Layout};
+        let source = "🙂语音**处理** [文档](https://hidden.example)";
+        let layout = std::sync::Arc::new(Layout::from_document(&Document::parse(source)));
+        for (q, count) in [
+            ("语音**处理**", 0),
+            ("语音处理", 1),
+            ("hidden.example", 0),
+            ("文档", 1),
+        ] {
+            let mut req = request("", q, Action::Count);
+            req.preview = Some(layout.clone());
+            let outcome = run(req, &AtomicBool::new(false)).unwrap();
+            assert_eq!(outcome.total, count);
+            if q == "语音处理" {
+                assert_eq!(outcome.hits[0].range(), 2..6);
+            }
+        }
+        let result = run(
+            request(source, "语音**处理**", Action::Count),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.total, 1);
     }
 
     #[test]
