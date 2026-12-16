@@ -532,7 +532,7 @@ fn make_menu() -> Result<HMENU> {
 }
 
 fn shortcut(host: HWND, message: &MSG) -> bool {
-    if appearance_window::message(message) {
+    if format_bar::picker::shortcut(message) || appearance_window::message(message) {
         return true;
     }
     if viewer::shortcut(message) {
@@ -563,6 +563,16 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         slot.as_ref()
             .is_some_and(|app| message.hwnd == app.window.editor)
     });
+    // Consume only plain Enter before TranslateMessage generates WM_CHAR.
+    if from_editor
+        && !control
+        && !shift
+        && message.wParam.0 == 0x0d
+        && !editor::composing(message.hwnd)
+        && editor::enter_list(message.hwnd)
+    {
+        return true;
+    }
     if !control && message.wParam.0 == 0x09 && sidebar_tab(message.hwnd, shift) {
         return true;
     }
@@ -883,7 +893,7 @@ fn layout_window(host: HWND, split_only: bool) {
         let side_width = sidebar::width(&area, side_width);
         let overlay_drawn = overlay && area.width < area.scale(900);
         let side_drawn = overlay_drawn || side_visible && area.width >= area.scale(900);
-        let dock = if split_only {
+        let panel_offset = if split_only {
             if side_drawn && !overlay_drawn {
                 side_width + area.scale(4)
             } else {
@@ -893,33 +903,33 @@ fn layout_window(host: HWND, split_only: bool) {
             sidebar::arrange(
                 window.sidebar,
                 &area,
-                // The collapsed toggle stays on the pane title row, clear of H1.
-                if side_drawn { band_top } else { toolbar },
+                band_top,
                 footer,
                 side_mode,
                 side_drawn,
                 side_width,
             )
         };
+        // The disclosure button occupies a dedicated column, including when
+        // the format bar is hidden. It is not a docked pane or a splitter.
+        let dock = if side_drawn {
+            panel_offset
+        } else {
+            area.scale(sidebar::COLLAPSED)
+        };
         // Keep the format row beside navigation even when the narrow sidebar
         // overlays the panes. Its splitter must span the whole sidebar.
         let format_left = if side_drawn {
             side_width + area.scale(4)
         } else {
-            0
+            dock
         };
         if !split_only {
             window
                 .formats
                 .arrange(&area, format_left, band_top, formats_visible);
         }
-        let header_start = if overlay_drawn {
-            side_width
-        } else if dock == 0 {
-            area.scale(sidebar::TOGGLE_END + 4)
-        } else {
-            dock
-        };
+        let header_start = if overlay_drawn { side_width } else { dock };
         // Center both static labels on their pane title row, including during split drags.
         let title_top = toolbar + area.scale(9);
         let top = toolbar + area.scale(40);
@@ -1192,7 +1202,7 @@ fn layout_window(host: HWND, split_only: bool) {
             footer,
             true,
         );
-        if (dock != 0 || overlay_drawn) && sidebar::restack() {
+        if side_drawn && sidebar::restack() {
             sidebar::raise_panel(window.sidebar);
         }
         scrollbar::sync_sidebar(
@@ -1210,9 +1220,9 @@ fn layout_window(host: HWND, split_only: bool) {
             band_top,
             area.scale(7),
             (area.height - band_top - footer - edge).max(0),
-            dock != 0 || overlay_drawn,
+            side_drawn,
         );
-        if (dock != 0 || overlay_drawn) && sidebar::restack() {
+        if side_drawn && sidebar::restack() {
             let _ = SetWindowPos(
                 window.sidebar_splitter,
                 Some(HWND_TOP),
@@ -1244,7 +1254,7 @@ fn layout_window(host: HWND, split_only: bool) {
         if window.sidebar.focus_order().contains(&old_focus)
             && !IsWindowVisible(old_focus).as_bool()
         {
-            let target = if dock == 0 && !overlay_drawn {
+            let target = if !side_drawn {
                 if show_editor {
                     window.editor
                 } else {
@@ -1666,11 +1676,15 @@ fn queue_split_drag(host: HWND, splitter: HWND, area: &Geometry, x: i32) {
         return;
     };
     let dock = APP.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|app| app.settings.sidebar_visible && area.width >= area.scale(900))
-            .map_or(0, |app| {
+        slot.as_ref().map_or(0, |app| {
+            if area.width < area.scale(900) && app.sidebar_overlay {
+                0
+            } else if app.settings.sidebar_visible && area.width >= area.scale(900) {
                 sidebar::width(area, app.settings.sidebar_width) + area.scale(4)
-            })
+            } else {
+                area.scale(sidebar::COLLAPSED)
+            }
+        })
     });
     let usable = (area.width - dock - 2 * area.scale(10) - area.scale(SPLIT_GAP)).max(1);
     let left = x - dock - area.scale(10) - area.scale(SPLIT_PAD) - drag.grab;
@@ -1945,7 +1959,7 @@ unsafe extern "system" fn preview_proc(
                             code_offsets: &app.code_offsets,
                             code_hover: &app.code_hover, code_copied: &app.code_copied,
                             code_drag_row: app.code_drag.map(|(rail, _)| rail.row),
-                            number_style:app.number_style.unwrap_or(app.settings.number_style),matches: if app.find.preview {app.find.matches.clone()}else{Default::default()},selection: app.preview_selection, keyboard_index: app.preview_keyboard,
+                            number_style:app.effective_number_style(),matches: if app.find.preview {app.find.matches.clone()}else{Default::default()},selection: app.preview_selection, keyboard_index: app.preview_keyboard,
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {

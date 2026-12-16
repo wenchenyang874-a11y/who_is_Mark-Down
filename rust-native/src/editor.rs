@@ -36,6 +36,12 @@ const SC_TECHNOLOGY_DIRECTWRITE: usize = 1;
 const SCI_SETIMEINTERACTION: u32 = 2678;
 const SCI_EMPTYUNDOBUFFER: u32 = 2175;
 const SCI_SETMARGINS: u32 = 2252;
+const SCI_GETEOLMODE: u32 = 2030;
+const SCI_LINEFROMPOSITION: u32 = 2166;
+const SCI_POSITIONFROMLINE: u32 = 2167;
+const SCI_LINELENGTH: u32 = 2350;
+const SCI_GETLINE: u32 = 2153;
+const SCI_GETREADONLY: u32 = 2140;
 const SCI_SETEOLMODE: u32 = 2031;
 const SCI_SETSAVEPOINT: u32 = 2014;
 const SCI_GETMODIFY: u32 = 2159;
@@ -254,6 +260,55 @@ pub fn select(editor: HWND, selection: Selection) {
         selection.anchor,
         selection.caret as isize,
     );
+}
+
+pub fn enter_list(editor: HWND) -> bool {
+    let sel = selection(editor);
+    if sel.anchor != sel.caret
+        || !single_selection(editor)
+        || call(editor, SCI_GETREADONLY, 0, 0) != 0
+    {
+        return false;
+    }
+    let line = call(editor, SCI_LINEFROMPOSITION, sel.caret, 0) as usize;
+    let start = call(editor, SCI_POSITIONFROMLINE, line, 0) as usize;
+    let len = call(editor, SCI_LINELENGTH, line, 0).max(0) as usize;
+    if len < 2 || start > sel.caret {
+        return false;
+    }
+    let mut bytes = vec![0u8; len + 1];
+    call(editor, SCI_GETLINE, line, bytes.as_mut_ptr() as isize);
+    let Ok(value) = std::str::from_utf8(&bytes[..len]) else {
+        return false;
+    };
+    let value = value.trim_end_matches(['\r', '\n']);
+    let eol = match call(editor, SCI_GETEOLMODE, 0, 0) {
+        0 => "\r\n",
+        1 => "\r",
+        _ => "\n",
+    };
+    let Some(mut edit) = crate::editing::list_enter(value, sel.caret - start, eol, |indent| {
+        // Ordinary Enter never copies the document. Only a candidate marker
+        // needs preceding block context; later lines cannot close an open fence here.
+        let end = start + value.len();
+        let mut prefix = vec![0u8; end + 1];
+        call(
+            editor,
+            SCI_GETTEXT,
+            prefix.len(),
+            prefix.as_mut_ptr() as isize,
+        );
+        std::str::from_utf8(&prefix[..end])
+            .is_ok_and(|s| wimd_markdown::starts_list_item(s, start + indent))
+    }) else {
+        return false;
+    };
+    edit.range.start += start;
+    edit.range.end += start;
+    edit.selection.anchor += start;
+    edit.selection.caret += start;
+    apply_edit(editor, &edit, false);
+    true
 }
 
 pub fn apply_edit(editor: HWND, edit: &Edit, preserve_scroll: bool) {

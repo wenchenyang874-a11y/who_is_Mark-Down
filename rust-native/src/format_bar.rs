@@ -1,11 +1,5 @@
 //! Formatting commands share the editor's undo and selection path.
-use crate::{
-    Geometry, Window,
-    app::{self, APP},
-    appearance, chrome,
-    editing::Format,
-    editor, placement,
-};
+use crate::{Geometry, Window, app, appearance, chrome, editing::Format, editor, placement};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
@@ -185,61 +179,7 @@ fn pick(w: Window, anchor: HWND, build: impl FnOnce(HMENU) -> Result<()>) -> Opt
         selected
     }
 }
-fn item(menu: HMENU, id: usize, label: &str, checked: bool) -> Result<()> {
-    let title = crate::wide(std::ffi::OsStr::new(label));
-    unsafe {
-        AppendMenuW(
-            menu,
-            if checked { MF_CHECKED } else { MF_STRING },
-            id,
-            PCWSTR(title.as_ptr()),
-        )
-    }
-}
-fn submenu(menu: HMENU, label: &str) -> Result<HMENU> {
-    let name = crate::wide(std::ffi::OsStr::new(label));
-    unsafe {
-        let sub = CreatePopupMenu()?;
-        if let Err(e) = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(name.as_ptr())) {
-            let _ = DestroyMenu(sub);
-            return Err(e);
-        }
-        Ok(sub)
-    }
-}
-fn table(w: Window, h: HWND) -> Option<Format> {
-    let id = pick(w, h, |m| {
-        for row in 2..=20 {
-            let sub = submenu(m, &format!("{row} 行（含表头）"))?;
-            for col in 1..=12 {
-                item(sub, row * 100 + col, &format!("{row} 行 × {col} 列"), false)?;
-            }
-        }
-        Ok(())
-    })?;
-    Some(Format::Table(id / 100, id % 100))
-}
-fn list_style(w: Window, h: HWND) {
-    let (current, default) = APP.with_borrow(|s| {
-        let a = s.as_ref().unwrap();
-        (a.number_style, a.settings.number_style)
-    });
-    let labels = ["原生简洁", "加粗强调", "圆形徽标", "圆角方标"];
-    let choice = pick(w, h, |m| {
-        item(m, 1, "当前窗口跟随默认", current.is_none())?;
-        for (i, label) in labels.iter().enumerate() {
-            item(m, 10 + i, label, current == Some(i as u8))?;
-        }
-        let sub = submenu(m, "全局默认")?;
-        for (i, label) in labels.iter().enumerate() {
-            item(sub, 20 + i, label, default == i as u8)?;
-        }
-        Ok(())
-    });
-    if let Some(id) = choice {
-        app::set_number_style(id);
-    }
-}
+pub(crate) mod picker;
 
 pub fn command(id: usize) {
     if id == TOGGLE {
@@ -287,12 +227,14 @@ pub fn command(id: usize) {
         }
         14 => Some(Format::Unordered),
         15 => Some(Format::Ordered),
-        16 => {
-            list_style(w, h);
-            None
+        16 | 18 => {
+            if picker::show(w, h, i == 18).is_err() {
+                app::status("无法打开格式选择窗口。");
+            }
+            return;
         }
         17 => Some(Format::Task),
-        18 => table(w, h),
+
         19 => Some(Format::Rule),
         _ => None,
     };

@@ -55,7 +55,7 @@ impl SidebarMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub mode: Mode,
     pub ratio: u32,
@@ -65,6 +65,7 @@ pub struct Settings {
     pub sidebar_visible: bool,
     pub formats: bool,
     pub number_style: u8,
+    pub file_styles: std::collections::BTreeMap<String, u8>,
     pub sidebar_width: i32,
     pub picture_window: PictureWindow,
 }
@@ -112,6 +113,7 @@ impl Default for Settings {
             sidebar_visible: true,
             formats: true,
             number_style: 0,
+            file_styles: Default::default(),
             sidebar_width: SIDEBAR_DEFAULT,
             picture_window: PictureWindow::default(),
         }
@@ -211,6 +213,15 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
         },
         sidebar_visible: value["sidebar_visible"].as_bool().unwrap_or(true),
         formats: value["formats"].as_bool().unwrap_or(true),
+        file_styles: value["file_styles"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, v)| {
+                let n = v.as_u64()?;
+                (n <= 3).then(|| (key.clone(), n as u8))
+            })
+            .collect(),
         number_style: number("number_style", 0).clamp(0, 3) as u8,
         sidebar_width: number("sidebar_width", i64::from(SIDEBAR_DEFAULT))
             .clamp(i64::from(SIDEBAR_MIN), i64::from(SIDEBAR_MAX)) as i32,
@@ -262,6 +273,17 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.number_style != previous.number_style {
         combined.number_style = changed.number_style;
     }
+    // Merge only paths touched here. Other windows may save unrelated files.
+    for key in previous.file_styles.keys() {
+        if !changed.file_styles.contains_key(key) {
+            combined.file_styles.remove(key);
+        }
+    }
+    for (key, style) in &changed.file_styles {
+        if previous.file_styles.get(key) != Some(style) {
+            combined.file_styles.insert(key.clone(), *style);
+        }
+    }
     if changed.sidebar_width != previous.sidebar_width {
         combined.sidebar_width = changed.sidebar_width;
     }
@@ -271,7 +293,7 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     let picture = combined.picture_window;
     let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
         "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
-        "formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
+        "file_styles":combined.file_styles,"formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
             "width": picture.width, "height": picture.height, "maximized": picture.maximized,
         }}).to_string();
     document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})
@@ -295,5 +317,27 @@ pub fn lock_entry(lock_path: &Path) -> Result<File, Failure> {
             }
             Err(error) => return Err(Failure::at("settings_lock", error.into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod numbering_tests {
+    use super::*;
+    #[test]
+    fn file_styles_merge_independent_windows_and_remove_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Settings::default();
+        let mut a = base.clone();
+        let mut b = base.clone();
+        a.file_styles.insert("甲.md".into(), 3);
+        b.file_styles.insert("乙.md".into(), 2);
+        b.number_style = 1;
+        save(dir.path(), base.clone(), a.clone()).unwrap();
+        save(dir.path(), base.clone(), b.clone()).unwrap();
+        let (both, fallback) = load(dir.path()).unwrap();
+        assert!(!fallback);
+        assert_eq!(both.file_styles.len(), 2);
+        save(dir.path(), a, base).unwrap();
+        assert_eq!(load(dir.path()).unwrap().0, b);
     }
 }

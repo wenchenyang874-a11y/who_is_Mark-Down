@@ -36,7 +36,7 @@ const ROW_RADIUS: f32 = 4.0;
 pub const WORKSPACE_TAB: usize = 150;
 pub const RECENT_TAB: usize = 151;
 pub const OUTLINE_TAB: usize = 152;
-pub const TOGGLE_END: i32 = 44;
+pub const COLLAPSED: i32 = 36;
 pub const CLOSE_WIDTH: i32 = 28;
 pub const SIDEBAR_TOGGLE: usize = 153;
 pub const WORKSPACE_TREE: usize = 154;
@@ -197,7 +197,7 @@ pub fn arrange(
     });
     RESTACK.with(|flag| flag.set(restack));
     let bar = area.scale(42);
-    let toggle_width = area.scale(TOGGLE_END);
+
     let put = |control, x, y, width, height, display| {
         crate::placement::place(
             control,
@@ -288,15 +288,11 @@ pub fn arrange(
         if drawn {
             width - padding - close_width
         } else {
-            padding
+            area.scale(3)
         },
-        toolbar + area.scale(5),
-        if drawn {
-            close_width
-        } else {
-            toggle_width - padding
-        },
-        area.scale(29),
+        toolbar + area.scale(if drawn { 5 } else { 4 }),
+        if drawn { close_width } else { area.scale(30) },
+        area.scale(if drawn { 29 } else { 34 }),
         true,
     );
     if drawn && !narrow {

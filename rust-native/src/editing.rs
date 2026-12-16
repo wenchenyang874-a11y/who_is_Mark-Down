@@ -69,6 +69,68 @@ impl Format {
     }
 }
 
+// Scintilla positions are UTF-8 bytes. Only split after the marker, and
+// remove an empty item's prefix in place so a second Enter adds no blank row.
+pub fn list_enter(
+    line: &str,
+    offset: usize,
+    eol: &str,
+    context: impl FnOnce(usize) -> bool,
+) -> Option<Edit> {
+    let body = line.trim_start_matches([' ', '\t']);
+    let indent = line.len() - body.len();
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    let delimiter = *body.as_bytes().get(digits)?;
+    match (digits, delimiter) {
+        (0, b'-' | b'+' | b'*') | (1..=9, b'.' | b')') => {}
+        _ => return None,
+    }
+    let rest = &body[digits + 1..];
+    let content = rest.trim_start_matches([' ', '\t']);
+    let mut prefix = line.len() - content.len();
+    if prefix == indent + digits + 1 || offset < prefix || !line.is_char_boundary(offset) {
+        return None;
+    }
+    let task = matches!(
+        content.as_bytes(),
+        [b'[', b' ' | b'x' | b'X', b']', b' ' | b'\t', ..]
+    );
+    if task {
+        prefix += 4;
+    }
+    if offset < prefix || !context(indent) {
+        return None;
+    }
+    let (range, text) = if line[prefix..].trim().is_empty() {
+        (0..line.len(), String::new())
+    } else {
+        let mut next = format!("{eol}{}", &line[..indent]);
+        if digits > 0 {
+            let n = body[..digits].parse::<u32>().ok()? + 1;
+            if n > 999_999_999 {
+                return None;
+            }
+            let width = if body.starts_with('0') { digits } else { 0 };
+            next.push_str(&format!("{n:0width$}"));
+        }
+        next.push(delimiter as char);
+        next.push(' ');
+        if task {
+            next.push_str("[ ] ");
+        }
+        (offset..offset, next)
+    };
+    let caret = range.start + text.len();
+    Some(Edit {
+        range,
+        text,
+        selection: Selection {
+            anchor: caret,
+            caret,
+        },
+    })
+}
+
 pub fn format(source: &str, selection: Selection, format: Format) -> Option<Edit> {
     if let Format::Heading(level) = format {
         return heading(source, selection, level);
@@ -366,6 +428,35 @@ fn heading(source: &str, selection: Selection, level: usize) -> Option<Edit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_continues_only_markdown_items() {
+        for (source, expected) in [
+            ("9. 中文", Some("\r\n10. ")),
+            ("09) 中文", Some("\r\n10) ")),
+            ("- 父\n    * 子", Some("\r\n    * ")),
+            ("+ 条目", Some("\r\n+ ")),
+            ("- [x] 任务", Some("\r\n- [ ] ")),
+            ("1. 甲\n2. ", Some("")),
+            ("- ", Some("")),
+            ("- - -", None),
+            ("    - code", None),
+            ("~~~md\n1. code", None),
+            ("普通文本", None),
+        ] {
+            let line = source.rsplit('\n').next().unwrap();
+            let edit = list_enter(line, line.len(), "\r\n", |indent| {
+                wimd_markdown::starts_list_item(source, source.len() - line.len() + indent)
+            });
+            assert_eq!(edit.as_ref().map(|e| e.text.as_str()), expected, "{source}");
+            if let Some(edit) = edit {
+                assert_eq!(edit.selection.caret, edit.range.start + edit.text.len());
+                if edit.text.is_empty() {
+                    assert_eq!(edit.range, 0..line.len());
+                }
+            }
+        }
+    }
 
     fn apply(document: &str, range: Selection, action: Format) -> (String, Selection) {
         let edit = format(document, range, action).unwrap();

@@ -101,6 +101,14 @@ pub fn moved_pane(window: HWND) {
     }
 }
 
+// Finish pending paints for a newly shown composite dialog without
+// invalidating controls that already painted during ShowWindow.
+pub fn flush_children(window: HWND) {
+    unsafe {
+        let _ = RedrawWindow(Some(window), None, None, RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+}
+
 pub fn flush(window: HWND) {
     unsafe {
         let _ = UpdateWindow(window);

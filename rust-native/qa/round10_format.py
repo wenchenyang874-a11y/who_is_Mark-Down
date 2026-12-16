@@ -120,7 +120,11 @@ def main(exe, out):
         message(toggle, 245)
         assert not USER32.IsWindowVisible(panel)
         assert box_of(control(0))[0] < initial
-        assert box_of(toggle)[1] > box_of(control(0))[1]
+        tx, ty, tw, _ = box_of(toggle)
+        assert tx + tw <= box_of(control(0))[0] and tx + tw <= box_of(editor)[0]
+        assert abs(ty - box_of(control(0))[1]) <= 3
+        assert not USER32.IsWindowVisible(splitter)
+        shot(host, out / "collapsed.png")
         message(toggle, 245)
         check_docked()
         assert all(USER32.IsWindowVisible(control(i)) for i in range(20))
@@ -140,14 +144,82 @@ def main(exe, out):
                 assert selected(editor) == (start + len(token.encode()), start)
             undo()
         print("17 text actions passed", flush=True)
+        for index, prefix in [(14, "- "), (15, "2. "), (17, "- [ ] ")]:
+            message(editor, 2160, 0, len(token.encode()))
+            press(index)
+            wait_until(lambda: message(editor, 2159), child, 3)
+            line = body().split("\r\n")[0]
+            end = len(line.encode())
+            message(editor, 2160, end, end)
+            for suffix in [prefix, ""]:
+                assert USER32.PostMessageW(editor, 256, 13, 1)
+                wait_until(lambda: body() == line + "\r\n" + suffix + rest, child, 3)
+                pos = end + 2 + len(suffix)
+                assert selected(editor) == (pos, pos)
+            message(editor, 2176)
+            assert body() == line + "\r\n" + prefix + rest
+            message(editor, 2176)
+            assert body() == line + rest
+            undo()
+        print("PASS list Enter, exit and undo", flush=True)
         message(editor, 2160, 0, len(token.encode()))
+        def picker():
+            def visible():
+                hwnd = matching_window(child.pid, "WimdFormatPicker")
+                return hwnd if hwnd and USER32.IsWindowVisible(hwnd) else None
+            return wait_until(visible, child)
+
+        def key(popup, code):
+            assert USER32.PostMessageW(popup, 256, code, 1)
+            time.sleep(.08)
+
         press(18)
-        menu(40, 39, 36, 40, 13)
+        popup = picker()
+        message(popup, 512, 0, 113 | (100 << 16))
+        time.sleep(.08)
+        shot(popup, out / "grid.png")
+        message(popup, 512, 0, 31 | (66 << 16))
+        time.sleep(.08)
+        shot(popup, out / "grid-shrunk.png")
+        key(popup, 27)
+        assert body() == source
+        press(18)
+        popup = picker()
+        key(popup, 13)
         wait_until(lambda: message(editor, 2159), child, 3)
         assert body() == "| 列 1 | 列 2 |\r\n| --- | --- |\r\n| 内容 | 内容 |" + rest, body()
         undo()
+        message(editor, 2160, 0, len(token.encode()))
+        press(18)
+        popup = picker()
+        dpi = USER32.GetDpiForWindow(w.HWND(popup))
+        pos = (64 * dpi // 96) | ((112 * dpi // 96) << 16)
+        message(popup, 513, 1, pos)
+        message(popup, 514, 0, pos)
+        wait_until(lambda: message(editor, 2159), child, 3)
+        assert body().startswith("| 列 1 | 列 2 | 列 3 |") and body().count("内容") == 9, body()
+        undo()
+        message(editor, 2160, 0, len(token.encode()))
+        press(18)
+        popup = picker()
+        width, height = box_of(popup)[2:]
+        edge = (width - 18 * dpi // 96) | ((height - 42 * dpi // 96) << 16)
+        message(popup, 513, 1, edge)
+        message(popup, 514, 0, edge)
+        wait_until(lambda: message(editor, 2159), child)
+        table = body()
+        assert "列 12 |" in table and table.count("内容") == 19 * 12
+        undo()
         press(16)
-        menu(40, 40, 40, 40, 13)
+        popup = picker()
+        wait_until(lambda: USER32.IsWindowVisible(popup), child)
+        message(USER32.GetDlgItem(popup, 11), 245)
+        message(USER32.GetDlgItem(popup, 22), 245)
+        for index in [10, 11, 22, 24]:
+            assert message(USER32.GetDlgItem(popup, index), 240) == int(index in (11, 22))
+        time.sleep(.15)
+        shot(popup, out / "styles.png")
+        message(USER32.GetDlgItem(popup, 1), 245)
         time.sleep(.18)
         assert body() == source
         shot(host, out / "numbering.png")
@@ -204,6 +276,12 @@ def main(exe, out):
         shot(host, out / "narrow-find.png")
         command(host, 205)
         wait_until(lambda: focus_of(host) == editor, child)
+        press(20)
+        menu(38, 38, 13)
+        popup = picker()
+        shot(popup, out / "grid-dark.png")
+        key(popup, 27)
+        assert body() == source
         press(20)
         menu(38, 13)
         wait_until(lambda: message(editor, 2159), child, 3)

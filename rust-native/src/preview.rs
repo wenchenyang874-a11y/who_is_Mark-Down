@@ -74,6 +74,8 @@ struct Surface {
     border: ID2D1SolidColorBrush,
     muted: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
+    marker_ink: ID2D1SolidColorBrush,
+    marker_fill: ID2D1SolidColorBrush,
     soft_panel: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
     code_background: ID2D1SolidColorBrush,
@@ -209,6 +211,7 @@ struct Hit {
 }
 
 struct TextHit {
+    body_y: f32,
     bounds: D2D_RECT_F,
     x: f32,
     text: Rc<MeasuredText>,
@@ -311,7 +314,7 @@ impl Frame {
                     .layout
                     .HitTestPoint(
                         x - hit.x,
-                        y - hit.bounds.top,
+                        y - hit.body_y,
                         &mut trailing,
                         &mut inside,
                         &mut metrics,
@@ -349,14 +352,24 @@ impl Frame {
                 .layout
                 .HitTestPoint(
                     x - hit.x,
-                    y - hit.bounds.top,
+                    y - hit.body_y,
                     &mut trailing,
                     &mut inside,
                     &mut metric,
                 )
                 .ok()?;
         }
-        let unit = metric.textPosition + if trailing.as_bool() { metric.length } else { 0 };
+        let unit = if x < hit.x
+            && hit
+                .text
+                .marker
+                .as_ref()
+                .is_some_and(|m| (m.top..m.top + m.height).contains(&(y - hit.body_y)))
+        {
+            0
+        } else {
+            metric.textPosition + if trailing.as_bool() { metric.length } else { 0 }
+        };
         Some(Position {
             row: hit.text.key.0,
             column: hit.text.key.1,
@@ -409,14 +422,14 @@ impl Frame {
                     )
                 }
                 .is_ok()
-                    && hit.bounds.top + metric.top < viewport_height
-                    && hit.bounds.top + metric.top + metric.height > 0.0
+                    && hit.body_y + metric.top < viewport_height
+                    && hit.body_y + metric.top + metric.height > 0.0
                 {
                     let bounds = D2D_RECT_F {
                         left: hit.x + metric.left,
-                        top: hit.bounds.top + metric.top,
+                        top: hit.body_y + metric.top,
                         right: (hit.x + metric.left + metric.width.max(10.0)).min(hit.bounds.right),
-                        bottom: hit.bounds.top + metric.top + metric.height,
+                        bottom: hit.body_y + metric.top + metric.height,
                     };
                     self.keyboard.push(Hit {
                         bounds,
@@ -434,6 +447,17 @@ impl Frame {
     }
 }
 
+struct Marker {
+    layout: IDWriteTextLayout,
+    units: u32,
+    gutter: f32,
+    width: f32,
+    height: f32,
+    top: f32,
+    label_y: f32,
+    gap: f32,
+}
+
 struct MeasuredText {
     layout: IDWriteTextLayout,
     key: TextKey,
@@ -442,7 +466,7 @@ struct MeasuredText {
     width: f32,
     links: Vec<(Range<u32>, String)>,
     code_backgrounds: Vec<D2D_RECT_F>,
-    badge: Option<D2D_RECT_F>,
+    marker: Option<Marker>,
     graphics: Vec<InlineGraphic>,
 }
 
@@ -865,7 +889,6 @@ impl Preview {
                 let selection = target.CreateSolidColorBrush(&palette.selection.d2d(0.62), None)?;
                 let code_control = target.CreateSolidColorBrush(&palette.muted.d2d(1.0), None)?;
                 self.surface = Some(Surface {
-                    target,
                     size,
                     dpi,
                     palette,
@@ -875,6 +898,12 @@ impl Preview {
                     accent,
                     soft_panel,
                     link,
+                    marker_ink: target.CreateSolidColorBrush(&palette.accent.d2d(1.0), None)?,
+                    marker_fill: target.CreateSolidColorBrush(
+                        &palette.preview.mix(palette.accent, 12).d2d(1.0),
+                        None,
+                    )?,
+                    target,
                     code_background,
                     selection,
                     code_control,
@@ -1480,11 +1509,69 @@ impl Preview {
         }
         let mut text: Vec<_> = spec.text.encode_utf16().collect();
         let digits = spec.rich.map_or(0, |r| r.ordered_digits);
-        // Keep UTF-16 offsets stable for selection, links and preview search.
-        if digits > 0 && frame.number_style >= 2 {
-            text[digits as usize] = 32;
-        }
-        let mut badge = None;
+        // Lay out the marker in a separate gutter so continuation lines align
+        // with the body. Preserve every UTF-16 index for links and search.
+        let mut spec = spec;
+        let mut marker = if digits > 0 {
+            let style = frame.number_style;
+            let badge = style >= 2;
+            let em = unsafe { spec.format.GetFontSize() };
+            let size = if badge { em * 0.85 } else { em };
+            let units = digits + 2;
+            let label = &text[..digits as usize + usize::from(!badge)];
+            let layout = unsafe {
+                let format = self.text_factory.CreateTextFormat(
+                    self.typography.latin_bold.unwrap_or(w!("Segoe UI")),
+                    None,
+                    match style {
+                        0 => DWRITE_FONT_WEIGHT_NORMAL,
+                        1 => DWRITE_FONT_WEIGHT_BOLD,
+                        _ => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    },
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                )?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                self.text_factory
+                    .CreateTextLayout(label, &format, 2048., 256.)?
+            };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                layout.GetMetrics(&mut m)?;
+            }
+            let width = if badge {
+                (m.width + size * 0.7).max(size * 1.9)
+            } else {
+                m.width
+            };
+            let height = if badge { size * 1.9 } else { m.height };
+            let gap = if badge { em * 0.65 } else { em * 0.45 };
+            let gutter = (width + gap).max(em * if badge { 3.0 } else { 2.5 });
+            if gutter + em < spec.width {
+                spec.width -= gutter;
+                text[..units as usize].fill(0x200b);
+                unsafe {
+                    layout.SetMaxWidth(width)?;
+                    layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                }
+                Some(Marker {
+                    layout,
+                    units,
+                    gutter,
+                    width,
+                    height,
+                    top: 0.,
+                    label_y: 0.,
+                    gap,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let layout = unsafe {
             self.text_factory
                 .CreateTextLayout(&text, spec.format, spec.width, 65_536.0)?
@@ -1513,18 +1600,6 @@ impl Preview {
                     layout.SetDrawingEffect(&color, offsets.range(&run.display))?;
                 }
                 bytes += size_of::<DWRITE_TEXT_RANGE>();
-            }
-        }
-        if digits > 0 && frame.number_style != 0 {
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: digits,
-            };
-            self.typography.strong(&layout, &text, range)?;
-            if frame.number_style >= 2 {
-                badge = inline_code_bounds(&layout, &[range], spec.width)?
-                    .into_iter()
-                    .next();
             }
         }
         if let Some(rich) = spec.rich {
@@ -1602,6 +1677,30 @@ impl Preview {
         unsafe {
             layout.GetMetrics(&mut metrics)?;
         }
+        // Separate DirectWrite layouts have unrelated ascents. Align plain
+        // numbers by baseline and center badges on the first line only, even
+        // when the body wraps. Keep offsets relative to the body for hit tests.
+        if let Some(m) = &mut marker {
+            let mut lines = vec![DWRITE_LINE_METRICS::default(); metrics.lineCount as usize];
+            let mut label = [DWRITE_LINE_METRICS::default()];
+            unsafe {
+                layout.GetLineMetrics(Some(&mut lines), &mut 0)?;
+                m.layout.GetLineMetrics(Some(&mut label), &mut 0)?;
+            }
+            if let Some(first) = lines.first() {
+                if frame.number_style >= 2 {
+                    let ink = unsafe { m.layout.GetOverhangMetrics()? };
+                    let center = first.height * 0.5;
+                    m.top = center - m.height * 0.5;
+                    let ink_center =
+                        (unsafe { m.layout.GetMaxHeight() } + ink.bottom - ink.top) * 0.5;
+                    m.label_y = center - ink_center;
+                } else {
+                    m.top = first.baseline - label[0].baseline;
+                    m.label_y = m.top;
+                }
+            }
+        }
         let code_backgrounds = inline_code_bounds(&layout, &code_ranges, spec.width)?;
         bytes += code_backgrounds.len() * size_of::<D2D_RECT_F>();
         let mut graphics = Vec::with_capacity(placements.len());
@@ -1629,11 +1728,13 @@ impl Preview {
             layout,
             key,
             units: text.len() as u32,
-            height: metrics.height,
+            height: marker.as_ref().map_or(metrics.height, |m| {
+                metrics.height.max(m.top + m.height) - m.top.min(0.)
+            }),
             width: metrics.widthIncludingTrailingWhitespace,
             links,
             code_backgrounds,
-            badge,
+            marker,
             graphics,
         });
         cache.insert(key, Rc::clone(&measured), bytes);
@@ -1928,6 +2029,9 @@ impl Surface {
             self.ink.SetColor(&palette.ink.d2d(1.0));
             self.border.SetColor(&palette.border.d2d(1.0));
             self.muted.SetColor(&palette.muted.d2d(1.0));
+            self.marker_ink.SetColor(&palette.accent.d2d(1.0));
+            self.marker_fill
+                .SetColor(&palette.preview.mix(palette.accent, 12).d2d(1.0));
             self.accent.SetColor(&preview_accent(palette).d2d(1.0));
             self.soft_panel
                 .SetColor(&soft_panel_color(palette).d2d(1.0));
@@ -1940,27 +2044,47 @@ impl Surface {
         }
     }
     fn draw_text(&self, frame: &mut Frame, text: &Rc<MeasuredText>, x: f32, y: f32, width: f32) {
+        let row_y = y;
+        let y = row_y - text.marker.as_ref().map_or(0., |m| m.top.min(0.));
         unsafe {
-            if let Some(b) = text.badge {
-                let h = b.bottom - b.top;
-                let radius = if frame.number_style == 2 {
-                    h / 2.0
-                } else {
-                    4.0
+            let gutter = text.marker.as_ref().map_or(0., |m| m.gutter);
+            let x = x + gutter;
+            let width = width - gutter;
+            if let Some(m) = &text.marker {
+                let right = x - m.gap;
+                let rect = D2D_RECT_F {
+                    left: right - m.width,
+                    right,
+                    top: y + m.top,
+                    bottom: y + m.top + m.height,
                 };
-                let pad = ((h - (b.right - b.left)) / 2.0).max(3.0);
-                self.target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: x + b.left - pad,
-                            top: y + b.top,
-                            right: x + b.right + pad,
-                            bottom: y + b.bottom,
-                        },
+                if frame.number_style >= 2 {
+                    let radius = if frame.number_style == 2 {
+                        m.height / 2.
+                    } else {
+                        6.
+                    };
+                    let panel = D2D1_ROUNDED_RECT {
+                        rect,
                         radiusX: radius,
                         radiusY: radius,
+                    };
+                    self.target.FillRoundedRectangle(&panel, &self.marker_fill);
+                    self.target
+                        .DrawRoundedRectangle(&panel, &self.border, 1., None);
+                }
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        X: rect.left,
+                        Y: y + m.label_y,
                     },
-                    &self.selection,
+                    &m.layout,
+                    if frame.number_style == 0 {
+                        &self.ink
+                    } else {
+                        &self.marker_ink
+                    },
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
             }
             for background in &text.code_backgrounds {
@@ -1977,6 +2101,23 @@ impl Surface {
                 self.target
                     .FillRoundedRectangle(&panel, &self.code_background);
             }
+            let highlights = |range: DWRITE_TEXT_RANGE, limit| {
+                let mut boxes = inline_code_bounds(&text.layout, &[range], limit)?;
+                if let Some(m) = &text.marker
+                    && range.startPosition < m.units
+                {
+                    boxes.insert(
+                        0,
+                        D2D_RECT_F {
+                            left: -m.gap - m.width,
+                            right: -m.gap,
+                            top: m.top,
+                            bottom: m.top + m.height,
+                        },
+                    );
+                }
+                Ok::<_, windows::core::Error>(boxes)
+            };
             let hits = &frame.matches.hits;
             let first = hits.partition_point(|h| h.key() < text.key);
             let more = &frame.matches.continuations;
@@ -1998,7 +2139,7 @@ impl Surface {
                     startPosition: hit.start,
                     length: hit.end - hit.start,
                 };
-                if let Ok(boxes) = inline_code_bounds(&text.layout, &[range], f32::MAX) {
+                if let Ok(boxes) = highlights(range, f32::MAX) {
                     for rect in boxes {
                         let bounds = D2D_RECT_F {
                             left: x + rect.left,
@@ -2021,7 +2162,7 @@ impl Surface {
                         startPosition: range.start,
                         length: range.end - range.start,
                     };
-                    if let Ok(boxes) = inline_code_bounds(&text.layout, &[range], width) {
+                    if let Ok(boxes) = highlights(range, width) {
                         for rect in boxes {
                             let bounds = D2D_RECT_F {
                                 left: x + rect.left,
@@ -2064,14 +2205,16 @@ impl Surface {
                 frame.graphics_drawn += 1;
             }
         }
+        let gutter = text.marker.as_ref().map_or(0., |m| m.gutter);
         frame.text_hits.push(TextHit {
+            body_y: y,
             bounds: D2D_RECT_F {
                 left: x,
-                top: y,
+                top: row_y,
                 right: x + width,
-                bottom: y + text.height,
+                bottom: row_y + text.height,
             },
-            x,
+            x: x + gutter,
             text: Rc::clone(text),
         });
     }

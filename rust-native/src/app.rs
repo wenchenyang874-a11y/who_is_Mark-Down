@@ -68,7 +68,7 @@ pub struct App {
     pub layout_reuse_revision: Option<u64>,
     pub parsed_revision: Option<u64>,
     pub settings: Settings,
-    pub number_style: Option<u8>,
+
     pub appearance: Appearance,
     pub background_image: Option<images::Pixels>,
     pub background_revision: u64,
@@ -115,7 +115,7 @@ pub struct App {
     external_pending: bool,
     external_reported: bool,
     recent_writes: usize,
-    settings_pending: bool,
+    settings_pending: Option<Settings>,
     appearance_ready: bool,
     appearance_pending: Option<(u64, bool)>,
 }
@@ -173,7 +173,7 @@ impl App {
             layout_reuse_revision: None,
             parsed_revision: None,
             settings: Settings::default(),
-            number_style: None,
+
             appearance: Appearance::default(),
             background_image: None,
             background_revision: 0,
@@ -220,10 +220,55 @@ impl App {
             external_pending: false,
             external_reported: false,
             recent_writes: 0,
-            settings_pending: false,
+            settings_pending: None,
             appearance_ready,
             appearance_pending: None,
         }
+    }
+
+    // Serialize confirmations and the close-time update. A late worker must
+    // never overwrite a newer file override or the final window dimensions.
+    fn persist_settings(&mut self) {
+        if self.settings_pending.is_some() {
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let mut next = self.options_origin.clone();
+        if self.closing {
+            next = self.settings.clone();
+        } else {
+            next.number_style = self.settings.number_style;
+            next.file_styles.clone_from(&self.settings.file_styles);
+        }
+        if next != self.options_origin {
+            self.worker
+                .save_settings(root, self.options_origin.clone(), next.clone());
+            self.settings_pending = Some(next);
+        }
+    }
+    pub fn numbering(&self) -> (u8, Option<String>, Option<u8>) {
+        let key = self
+            .saved
+            .as_ref()
+            .map(|f| f.path.to_string_lossy().into_owned());
+        let style = key
+            .as_ref()
+            .and_then(|k| self.settings.file_styles.get(k))
+            .copied();
+        (self.settings.number_style, key, style)
+    }
+    pub fn effective_number_style(&self) -> u8 {
+        self.saved
+            .as_ref()
+            .and_then(|file| {
+                self.settings
+                    .file_styles
+                    .get(file.path.to_string_lossy().as_ref())
+            })
+            .copied()
+            .unwrap_or(self.settings.number_style)
     }
 
     pub(crate) fn operation(&mut self) -> u64 {
@@ -391,18 +436,20 @@ pub fn toggle_formats() {
     }
 }
 
-pub fn set_number_style(id: usize) {
+pub fn set_number_style(default: u8, key: Option<String>, current: Option<u8>) {
     APP.with_borrow_mut(|s| {
         if let Some(a) = s.as_mut() {
-            match id {
-                1 => a.number_style = None,
-                10..=13 => a.number_style = Some((id - 10) as u8),
-                20..=23 => {
-                    a.settings.number_style = (id - 20) as u8;
-                    a.options_touched = true;
+            a.settings.number_style = default;
+            if let Some(key) = key {
+                if let Some(n) = current {
+                    a.settings.file_styles.insert(key, n);
+                } else {
+                    a.settings.file_styles.remove(&key);
                 }
-                _ => return,
             }
+            a.options_touched = true;
+            a.persist_settings();
+            a.preview_fits = false;
             a.preview_extents.clear();
             a.preview_frame = Frame::default();
         }
@@ -1080,7 +1127,7 @@ pub fn receive_work() {
                 Ok((value, fallback)) => {
                     let apply = APP.with_borrow_mut(|slot| {
                         let app = slot.as_mut()?;
-                        app.options_origin = value;
+                        app.options_origin = value.clone();
                         if fallback {
                             app.diagnostics.log.event("settings_fallback", json!({}));
                         }
@@ -1092,7 +1139,7 @@ pub fn receive_work() {
                         }
                         app.settings = Settings {
                             picture_window: app.settings.picture_window,
-                            ..value
+                            ..value.clone()
                         };
                         Some(app.window.host)
                     });
@@ -1105,8 +1152,12 @@ pub fn receive_work() {
             },
             Response::SettingsSaved(result) => {
                 APP.with_borrow_mut(|slot| {
-                    if let Some(app) = slot.as_mut() {
-                        app.settings_pending = false;
+                    if let Some(app) = slot.as_mut()
+                        && let Some(saved) = app.settings_pending.take()
+                        && result.is_ok()
+                    {
+                        app.options_origin = saved;
+                        app.persist_settings();
                     }
                 });
                 if let Err(error) = result {
@@ -1335,7 +1386,14 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
                 renderer.drop_images();
             }
         }
+        let old_style = app.effective_number_style();
         app.saved = Some(version);
+        if old_style != app.effective_number_style() {
+            app.preview_fits = false;
+            app.preview_extents.clear();
+            app.preview_frame = Frame::default();
+            crate::repaint::control(app.window.preview);
+        }
         app.file_epoch += 1;
         app.external_reported = false;
         app.saving_old_revision = (!current).then_some(pending.snapshot);
@@ -1373,19 +1431,15 @@ fn close() {
         let app = slot.as_mut()?;
         let host = app.window.host;
         app.closing = true;
-        if let Some(root) = app.root.clone() {
+        if app.root.is_some() {
             let placement = crate::normal_dimensions(host);
             if let Some((width, height)) = placement {
                 app.settings.width = width;
                 app.settings.height = height;
             }
-            if app.settings != app.options_origin {
-                app.worker
-                    .save_settings(root, app.options_origin, app.settings);
-                app.settings_pending = true;
-            }
+            app.persist_settings();
         }
-        let pending = app.settings_pending
+        let pending = app.settings_pending.is_some()
             || app.appearance_pending.is_some()
             || app.recent_writes > 0
             || app.pdf_export.is_some()
@@ -1408,7 +1462,7 @@ fn close_when_idle() {
     let closing = APP.with_borrow(|slot| {
         slot.as_ref().is_some_and(|app| {
             app.closing
-                && !app.settings_pending
+                && app.settings_pending.is_none()
                 && app.appearance_pending.is_none()
                 && app.recent_writes == 0
                 && app.pdf_export.is_none()
