@@ -367,6 +367,59 @@ pub fn resolve_relative(root: &Path, destination: &str) -> Option<PathBuf> {
     base.join(destination).ok()?.to_file_path().ok()
 }
 
+// A fresh name prevents collisions. A stale completion drops the temporary
+// file instead of inserting a link into a different document.
+pub fn import_image(doc: &Path, source: &Path) -> io::Result<(tempfile::TempPath, String)> {
+    use std::io::Write;
+    let bytes = bounded_file(source)?;
+    // Verify the actual format and pixel bounds before creating a file.
+    let xml = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let ext = if xml.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'<') {
+        if usvg::Tree::from_data(xml, &usvg::Options::default()).is_err() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        "svg"
+    } else {
+        let loader = Loader::new(None, Path::new(".")).map_err(|_| io::ErrorKind::Unsupported)?;
+        loader
+            .factory
+            .as_ref()
+            .and_then(|factory| decode_raster(factory, &bytes, Decode::Viewer))
+            .and_then(|(_, ext)| ext)
+            .ok_or(io::ErrorKind::InvalidData)?
+    };
+    let root = doc
+        .parent()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .canonicalize()?;
+    let dir = root.join("img");
+    if let Err(e) = std::fs::create_dir(&dir)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    let dir = dir.canonicalize()?;
+    if dir.parent() != Some(root.as_path()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut out = tempfile::Builder::new()
+        .prefix("image-")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(dir)?;
+    out.write_all(&bytes)?;
+    out.as_file().sync_all()?;
+    let alt = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    let name = out.path().file_name().unwrap().to_string_lossy();
+    let text = format!("![{alt}](./img/{name})");
+    Ok((out.into_temp_path(), text))
+}
+
 fn bounded_file(path: &Path) -> io::Result<Vec<u8>> {
     bounded_file_with_limit(path, MAX_INPUT)
 }

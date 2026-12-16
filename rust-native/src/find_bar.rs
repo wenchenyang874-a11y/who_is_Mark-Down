@@ -333,38 +333,6 @@ impl Controls {
             }
         }
     }
-    fn style_tips(self, area: &Geometry) {
-        use windows::Win32::{Graphics::Dwm::*, UI::Controls::*};
-        let colors = crate::appearance::current();
-        let margin = RECT {
-            left: area.scale(7),
-            right: area.scale(7),
-            top: area.scale(4),
-            bottom: area.scale(4),
-        };
-        unsafe {
-            let font = crate::chrome::font(self.query);
-            SendMessageW(self.tips, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
-            SendMessageW(
-                self.tips,
-                TTM_SETMARGIN,
-                None,
-                Some(LPARAM(&margin as *const _ as isize)),
-            );
-            for (msg, color) in [
-                (TTM_SETTIPBKCOLOR, colors.chrome),
-                (TTM_SETTIPTEXTCOLOR, colors.ink),
-            ] {
-                SendMessageW(self.tips, msg, Some(WPARAM(color.rgb().0 as usize)), None);
-            }
-            for (attr, value) in [
-                (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL.0 as u32),
-                (DWMWA_BORDER_COLOR, colors.border.rgb().0),
-            ] {
-                let _ = DwmSetWindowAttribute(self.tips, attr, (&raw const value).cast(), 4);
-            }
-        }
-    }
     fn tab_order(self, mode: Mode) -> Vec<HWND> {
         let mut order = vec![
             self.query,
@@ -413,7 +381,7 @@ impl Controls {
             return;
         }
         if let Some(mode) = mode {
-            self.style_tips(area);
+            crate::chrome::style_tips(self.tips, self.query, area);
             let dip = |n| area.scale(n);
             let pad = dip(8);
             let gap = dip(4);

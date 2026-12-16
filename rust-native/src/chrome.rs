@@ -95,3 +95,40 @@ pub fn footer_line(dc: HDC, area: RECT, footer_height: i32, inset: i32) {
     };
     appearance::fill(dc, &edge, appearance::current().border);
 }
+
+pub fn style_tips(tips: HWND, owner: HWND, area: &crate::Geometry) {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        Graphics::Dwm::*,
+        UI::Controls::*,
+    };
+    let colors = crate::appearance::current();
+    let margin = RECT {
+        left: area.scale(7),
+        right: area.scale(7),
+        top: area.scale(4),
+        bottom: area.scale(4),
+    };
+    unsafe {
+        let font = crate::chrome::font(owner);
+        SendMessageW(tips, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+        SendMessageW(
+            tips,
+            TTM_SETMARGIN,
+            None,
+            Some(LPARAM(&margin as *const _ as isize)),
+        );
+        for (msg, color) in [
+            (TTM_SETTIPBKCOLOR, colors.chrome),
+            (TTM_SETTIPTEXTCOLOR, colors.ink),
+        ] {
+            SendMessageW(tips, msg, Some(WPARAM(color.rgb().0 as usize)), None);
+        }
+        for (attr, value) in [
+            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL.0 as u32),
+            (DWMWA_BORDER_COLOR, colors.border.rgb().0),
+        ] {
+            let _ = DwmSetWindowAttribute(tips, attr, (&raw const value).cast(), 4);
+        }
+    }
+}

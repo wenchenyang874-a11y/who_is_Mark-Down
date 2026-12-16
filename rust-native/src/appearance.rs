@@ -917,6 +917,11 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
     // Keep the accessible name on the HWND even in the collapsed layout.
     let find_icon = match id {
+        306 => Some(chrome_paint::Icon::Bold),
+        307 => Some(chrome_paint::Icon::Italic),
+        308 => Some(chrome_paint::Icon::Strike),
+        309 => Some(chrome_paint::Icon::Quote),
+        316 => Some(chrome_paint::Icon::ChevronDown),
         crate::find_bar::REPLACE => Some(chrome_paint::Icon::Replace),
         crate::find_bar::REPLACE_ALL => Some(chrome_paint::Icon::ReplaceAll),
         crate::find_bar::PREVIOUS => Some(chrome_paint::Icon::ChevronUp),

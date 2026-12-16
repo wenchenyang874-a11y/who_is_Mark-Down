@@ -614,7 +614,14 @@ pub enum Icon {
     ChevronDown,
     ChevronUp,
     ChevronRight,
+    Minimize,
+    Restore,
+    CaptionClose,
     Dismiss,
+    Bold,
+    Italic,
+    Strike,
+    Quote,
     Replace,
     ReplaceAll,
 }
@@ -633,7 +640,14 @@ impl Icon {
             Self::ChevronDown => 8,
             Self::ChevronUp => 9,
             Self::ChevronRight => 10,
+            Self::Minimize => 18,
+            Self::Restore => 19,
+            Self::CaptionClose => 20,
             Self::Dismiss => 11,
+            Self::Bold => 14,
+            Self::Italic => 15,
+            Self::Strike => 16,
+            Self::Quote => 17,
             Self::Replace => 12,
             Self::ReplaceAll => 13,
         }
@@ -659,6 +673,27 @@ impl Icon {
             }
             Self::ReplaceAll => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g fill="none" stroke="black" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 2.5H16A1.5 1.5 0 0 1 17.5 4V13.5"/><rect x="2.5" y="5.5" width="12" height="12" rx="1.5"/><path d="M5.5 9v3h6m-2.25-2.25L11.5 12l-2.25 2.25"/></g></svg>"#
+            }
+            Self::Bold => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M6 10H12a3.5 3.5 0 0 0 0-7H6V17H12a3.5 3.5 0 0 0 0-7" fill="none" stroke="black" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::Italic => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M9 3h7M4 17h7M12.5 3l-5 14" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::Strike => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M15 5C13 2 5 2 5 6C5 8 7 9 10 10C13 11 15 12 15 14C15 18 7 18 5 15M2 10h16" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::Quote => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M8 4C4 5 2 8 2 12V16H8V10H5Q5 7 9 6ZM17 4C13 5 11 8 11 12V16H17V10H14Q14 7 18 6Z" fill="black" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+            }
+            Self::Minimize => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 10 10"><path d="M0 5.5H10" stroke="black"/></svg>"#
+            }
+            Self::Restore => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 10 10"><g fill="none" stroke="black"><rect x=".5" y="2.5" width="7" height="7" rx="1"/><path d="M2.5 2V1.5Q2.5 .5 3.5 .5H8.5Q9.5 .5 9.5 1.5V6.5Q9.5 7.5 8.5 7.5H8"/></g></svg>"#
+            }
+            Self::CaptionClose => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 10 10"><path d="M.5 .5L9.5 9.5M.5 9.5L9.5 .5" stroke="black"/></svg>"#
             }
             Self::Dismiss => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 5L15 15M5 15L15 5" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round"/></svg>"#
@@ -1003,6 +1038,10 @@ mod tests {
             Icon::ChevronRight,
             Icon::ChevronDown,
             Icon::ChevronUp,
+            Icon::Bold,
+            Icon::Italic,
+            Icon::Strike,
+            Icon::Quote,
             Icon::Dismiss,
             Icon::Replace,
             Icon::ReplaceAll,
@@ -1014,6 +1053,23 @@ mod tests {
                     coverage.iter().any(|value| *value > 0),
                     "{icon:?} produced no pixels at {size}px"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::*;
+
+    #[test]
+    fn caption_glyphs_fill_their_requested_width() {
+        for icon in [Icon::Minimize, Icon::Restore, Icon::CaptionClose] {
+            for size in [10, 13, 15] {
+                let mask = render_icon(icon, size).unwrap();
+                let width = size as usize;
+                assert!(mask.chunks_exact(width).any(|line| line[0] > 32));
+                assert!(mask.chunks_exact(width).any(|line| line[width - 1] > 32));
             }
         }
     }

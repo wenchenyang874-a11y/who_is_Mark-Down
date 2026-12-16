@@ -39,6 +39,14 @@ pub enum Format {
     Strike,
     Code,
     Heading(usize),
+    Quote,
+    Unordered,
+    Ordered,
+    Task,
+    Link,
+    Block,
+    Rule,
+    Table(usize, usize),
 }
 
 impl Format {
@@ -49,6 +57,14 @@ impl Format {
             Self::Strike => "strikethrough",
             Self::Code => "inline_code",
             Self::Heading(_) => "heading",
+            Self::Quote => "quote",
+            Self::Unordered => "unordered_list",
+            Self::Ordered => "ordered_list",
+            Self::Task => "task",
+            Self::Link => "link",
+            Self::Block => "code_block",
+            Self::Rule => "separator",
+            Self::Table(..) => "table",
         }
     }
 }
@@ -71,7 +87,7 @@ pub fn format(source: &str, selection: Selection, format: Format) -> Option<Edit
         Format::Italic => (b'*', 1, "斜体文本"),
         Format::Strike => (b'~', 2, "删除线文本"),
         Format::Code => (b'`', 1, "代码"),
-        Format::Heading(_) => unreachable!(),
+        _ => return template(source, selection, format),
     };
     let run_from = |text: &str| text.bytes().take_while(|byte| *byte == marker).count();
     let run_to = |text: &str| {
@@ -155,6 +171,132 @@ fn unpad_code(text: &str) -> &str {
     }
 }
 
+fn template(source: &str, sel: Selection, format: Format) -> Option<Edit> {
+    let range = sel.range();
+    let (before, after) = (&source[..range.start], &source[range.end..]);
+    let nl = match source.find(['\r', '\n']).map(|i| &source[i..]) {
+        Some(s) if s.starts_with("\r\n") => "\r\n",
+        Some(s) if s.starts_with('\r') => "\r",
+        _ => "\n",
+    };
+    let collapsed = |range, text, pos| {
+        Some(Edit {
+            range,
+            text,
+            selection: Selection {
+                anchor: pos,
+                caret: pos,
+            },
+        })
+    };
+    match format {
+        Format::Link | Format::Block => {
+            let selected = &source[range.clone()];
+            let (prefix, suffix, placeholder) = if matches!(format, Format::Link) {
+                ("[".to_string(), "](https://)".to_string(), "链接文字")
+            } else {
+                let width = selected
+                    .split(|c| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat(3.max(width + 1));
+                (format!("{fence}{nl}"), format!("{nl}{fence}"), "代码")
+            };
+            let content = if selected.is_empty() {
+                placeholder
+            } else {
+                selected
+            };
+            let start = range.start + prefix.len();
+            Some(Edit {
+                range,
+                text: format!("{prefix}{content}{suffix}"),
+                selection: sel.with_range(start..start + content.len()),
+            })
+        }
+        Format::Quote | Format::Task | Format::Unordered | Format::Ordered => {
+            let marker = match format {
+                Format::Quote => "> ",
+                Format::Task => "- [ ] ",
+                Format::Ordered => "1. ",
+                _ => "- ",
+            };
+            let start = before.rfind(['\r', '\n']).map_or(0, |i| i + 1);
+            let mut end = range.end;
+            // A selection ending at column zero excludes the following line.
+            if !range.is_empty() && source[..end].ends_with(['\r', '\n']) {
+                end -= if source[..end].ends_with("\r\n") {
+                    2
+                } else {
+                    1
+                };
+            } else {
+                end += after.find(['\r', '\n']).unwrap_or(after.len());
+            }
+            let mut text = marker.to_owned();
+            let input = source.get(start..end)?;
+            for (i, ch) in input.char_indices() {
+                text.push(ch);
+                if ch == '\n' || (ch == '\r' && !input[i + 1..].starts_with('\n')) {
+                    text.push_str(marker);
+                }
+            }
+            let pos = if range.is_empty() {
+                range.start + marker.len()
+            } else {
+                start + text.len()
+            };
+            collapsed(start..end, text, pos)
+        }
+        Format::Table(rows, cols) if (2..=20).contains(&rows) && (1..=12).contains(&cols) => {
+            let mut text = String::new();
+            if !before.is_empty() && !before.ends_with(['\r', '\n']) {
+                text.push_str(nl);
+            }
+            for row in 0..=rows {
+                if row > 0 {
+                    text.push_str(nl);
+                }
+                text.push('|');
+                for col in 1..=cols {
+                    match row {
+                        0 => text.push_str(&format!(" 列 {col} |")),
+                        1 => text.push_str(" --- |"),
+                        _ => text.push_str(" 内容 |"),
+                    }
+                }
+            }
+            let skip = if after.starts_with("\r\n") {
+                2
+            } else if after.starts_with(['\r', '\n']) {
+                1
+            } else {
+                text.push_str(nl);
+                0
+            };
+            let pos = range.start + text.len() + skip;
+            collapsed(range, text, pos)
+        }
+        Format::Rule => {
+            let mut text = String::new();
+            if !before.is_empty() {
+                let count = before.trim_end_matches(['\r', '\n']).len();
+                let n = before[count..].replace("\r\n", "\n").len();
+                text.push_str(&nl.repeat(2usize.saturating_sub(n)));
+            }
+            text.push_str("---");
+            let n = after[..after.len() - after.trim_start_matches(['\r', '\n']).len()]
+                .replace("\r\n", "\n")
+                .len();
+            text.push_str(&nl.repeat(2usize.saturating_sub(n)));
+            let pos = range.start + text.len();
+            collapsed(range, text, pos)
+        }
+        _ => None,
+    }
+}
+
 fn heading(source: &str, selection: Selection, level: usize) -> Option<Edit> {
     if !(1..=6).contains(&level) {
         return None;
@@ -232,6 +374,64 @@ mod tests {
         (document, edit.selection)
     }
 
+    #[test]
+    fn line_actions_exclude_the_next_line_and_keep_endings() {
+        let text = "甲\r\n乙\r\n丙";
+        for (action, prefix) in [
+            (Format::Quote, "> "),
+            (Format::Unordered, "- "),
+            (Format::Ordered, "1. "),
+            (Format::Task, "- [ ] "),
+        ] {
+            let (edited, sel) = apply(
+                text,
+                Selection {
+                    anchor: 10,
+                    caret: 0,
+                },
+                action,
+            );
+            assert_eq!(edited, format!("{prefix}甲\r\n{prefix}乙\r\n丙"));
+            assert_eq!(sel.caret, 8 + prefix.len() * 2);
+            assert_eq!(sel.anchor, sel.caret);
+            let (edited, sel) = apply(
+                text,
+                Selection {
+                    anchor: 5,
+                    caret: 5,
+                },
+                action,
+            );
+            assert_eq!(edited, format!("甲\r\n{prefix}乙\r\n丙"));
+            assert_eq!(sel.caret, 5 + prefix.len());
+        }
+    }
+    #[test]
+    fn templates_select_content_and_leave_a_writable_line() {
+        let (link, sel) = apply("", Selection::default(), Format::Link);
+        assert_eq!(&link[sel.range()], "链接文字");
+        let (table, sel) = apply(
+            "甲\r\n乙",
+            Selection {
+                anchor: 3,
+                caret: 3,
+            },
+            Format::Table(2, 1),
+        );
+        assert_eq!(table, "甲\r\n| 列 1 |\r\n| --- |\r\n| 内容 |\r\n乙");
+        assert_eq!(&table[sel.caret..], "乙");
+        let (rule, sel) = apply(
+            "甲乙",
+            Selection {
+                anchor: 3,
+                caret: 3,
+            },
+            Format::Rule,
+        );
+        assert_eq!(rule, "甲\n\n---\n\n乙");
+        assert_eq!(&rule[sel.caret..], "乙");
+        assert!(format("", Selection::default(), Format::Table(21, 12)).is_none());
+    }
     #[test]
     fn toggle_around_unicode_with_reversed_selection_and_outer_spaces() {
         let source = "  中文🙂  ";

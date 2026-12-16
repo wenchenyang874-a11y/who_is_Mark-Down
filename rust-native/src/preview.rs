@@ -85,6 +85,7 @@ struct Surface {
 }
 
 pub struct Scene<'a> {
+    pub number_style: u8,
     pub background: Option<(u64, &'a Pixels, u8)>,
     pub layout: &'a Layout,
     pub revision: Option<u64>,
@@ -222,6 +223,7 @@ pub struct PictureHit {
 
 #[derive(Default)]
 pub struct Frame {
+    number_style: u8,
     pub background_drawn: bool,
     pub background_error: Option<i32>,
     pub count: usize,
@@ -440,6 +442,7 @@ struct MeasuredText {
     width: f32,
     links: Vec<(Range<u32>, String)>,
     code_backgrounds: Vec<D2D_RECT_F>,
+    badge: Option<D2D_RECT_F>,
     graphics: Vec<InlineGraphic>,
 }
 
@@ -540,14 +543,14 @@ impl<'a> TextSpec<'a> {
 #[derive(Default)]
 struct TextCache {
     tables: table::Columns,
-    context: Option<(Option<u64>, u64, u32, u32)>,
+    context: Option<(Option<u64>, u64, u32, u32, u8)>,
     entries: HashMap<TextKey, (Rc<MeasuredText>, usize)>,
     order: VecDeque<TextKey>,
     bytes: usize,
 }
 
 impl TextCache {
-    fn prepare(&mut self, context: (Option<u64>, u64, u32, u32)) {
+    fn prepare(&mut self, context: (Option<u64>, u64, u32, u32, u8)) {
         if self.context != Some(context) {
             *self = Self {
                 context: Some(context),
@@ -819,6 +822,7 @@ impl Preview {
                 scene.image_revision,
                 size.width,
                 dpi.to_bits(),
+                scene.number_style,
             ));
             if self.surface.is_none() {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
@@ -918,6 +922,7 @@ impl Preview {
             .with_width_limit(CONTENT_WIDTH)
             .with_offset(scene.offset);
         let mut frame = Frame {
+            number_style: scene.number_style,
             matches: scene.matches,
             selection: scene.selection,
             ..Frame::default()
@@ -1473,7 +1478,13 @@ impl Preview {
             frame.layout_hits += 1;
             return Ok(Rc::clone(text));
         }
-        let text: Vec<_> = spec.text.encode_utf16().collect();
+        let mut text: Vec<_> = spec.text.encode_utf16().collect();
+        let digits = spec.rich.map_or(0, |r| r.ordered_digits);
+        // Keep UTF-16 offsets stable for selection, links and preview search.
+        if digits > 0 && frame.number_style >= 2 {
+            text[digits as usize] = 32;
+        }
+        let mut badge = None;
         let layout = unsafe {
             self.text_factory
                 .CreateTextLayout(&text, spec.format, spec.width, 65_536.0)?
@@ -1502,6 +1513,18 @@ impl Preview {
                     layout.SetDrawingEffect(&color, offsets.range(&run.display))?;
                 }
                 bytes += size_of::<DWRITE_TEXT_RANGE>();
+            }
+        }
+        if digits > 0 && frame.number_style != 0 {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: digits,
+            };
+            self.typography.strong(&layout, &text, range)?;
+            if frame.number_style >= 2 {
+                badge = inline_code_bounds(&layout, &[range], spec.width)?
+                    .into_iter()
+                    .next();
             }
         }
         if let Some(rich) = spec.rich {
@@ -1610,6 +1633,7 @@ impl Preview {
             width: metrics.widthIncludingTrailingWhitespace,
             links,
             code_backgrounds,
+            badge,
             graphics,
         });
         cache.insert(key, Rc::clone(&measured), bytes);
@@ -1917,6 +1941,28 @@ impl Surface {
     }
     fn draw_text(&self, frame: &mut Frame, text: &Rc<MeasuredText>, x: f32, y: f32, width: f32) {
         unsafe {
+            if let Some(b) = text.badge {
+                let h = b.bottom - b.top;
+                let radius = if frame.number_style == 2 {
+                    h / 2.0
+                } else {
+                    4.0
+                };
+                let pad = ((h - (b.right - b.left)) / 2.0).max(3.0);
+                self.target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x + b.left - pad,
+                            top: y + b.top,
+                            right: x + b.right + pad,
+                            bottom: y + b.bottom,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &self.selection,
+                );
+            }
             for background in &text.code_backgrounds {
                 let panel = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {

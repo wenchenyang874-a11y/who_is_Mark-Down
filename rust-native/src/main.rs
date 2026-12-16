@@ -6,6 +6,7 @@ mod appearance;
 mod appearance_fields;
 mod appearance_window;
 mod background;
+mod caption;
 mod chrome;
 mod chrome_paint;
 mod diagnostics;
@@ -16,6 +17,7 @@ mod editor;
 mod engines;
 mod find_bar;
 mod fonts;
+mod format_bar;
 mod images;
 mod math_spacing;
 mod navigation;
@@ -123,6 +125,7 @@ pub struct Window {
     open_button: HWND,
     save_button: HWND,
     find_button: HWND,
+    formats: format_bar::Bar,
     appearance_button: HWND,
     splitter: HWND,
     sidebar_splitter: HWND,
@@ -400,6 +403,7 @@ unsafe fn run(
             open_button,
             save_button,
             find_button,
+            formats: format_bar::Bar::new(host)?,
             appearance_button,
             splitter,
             sidebar_splitter,
@@ -490,6 +494,7 @@ fn make_menu() -> Result<HMENU> {
             (
                 w!("视图(&V)"),
                 vec![
+                    (format_bar::TOGGLE, w!("显示或隐藏格式栏")),
                     (CYCLE, w!("循环切换\tF9")),
                     (SPLIT, w!("编辑 + 预览")),
                     (EDITOR, w!("仅编辑")),
@@ -597,6 +602,10 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         (0x42, true, false) if from_editor => BOLD,
         (0x49, true, false) if from_editor => ITALIC,
         (0x58, true, true) if from_editor => STRIKE,
+        (key, true, shift) if from_editor => match format_bar::shortcut(key, shift) {
+            Some(id) => id,
+            None => return false,
+        },
         _ => return false,
     };
     if editor::composing(message.hwnd) {
@@ -607,6 +616,7 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
 
 fn command(id: usize) {
     match id {
+        format_bar::FIRST..=format_bar::TOGGLE => format_bar::command(id),
         COMMAND_MENU => open_menu(None),
         NEW => app::request(Intent::New),
         OPEN => app::command_open(),
@@ -801,7 +811,7 @@ const SPLIT_GAP: i32 = 20;
 const SPLIT_PAD: i32 = 6;
 thread_local! {
     // Erase can run synchronously during placement. Never reborrow App here.
-    static FRAMES: std::cell::Cell<[RECT; 3]> = std::cell::Cell::new([RECT::default(); 3]);
+    static FRAMES: std::cell::Cell<[RECT; 4]> = std::cell::Cell::new([RECT::default(); 4]);
 }
 
 fn layout_window(host: HWND, split_only: bool) {
@@ -820,6 +830,7 @@ fn layout_window(host: HWND, split_only: bool) {
         overlay,
         find_controls,
         find_mode,
+        formats_enabled,
         scope_changed,
     )) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
@@ -849,6 +860,7 @@ fn layout_window(host: HWND, split_only: bool) {
             app.sidebar_overlay,
             app.find.controls,
             app.find.mode,
+            app.settings.formats,
             old_scope != app.find.preview,
         ))
     })
@@ -859,7 +871,15 @@ fn layout_window(host: HWND, split_only: bool) {
         let old_focus = GetFocus();
         let both = show_editor && show_preview;
         let footer = area.scale(30);
-        let toolbar = area.scale(TOOLBAR_HEIGHT);
+        let title_height = caption::height(host);
+        let band_top = title_height + area.scale(TOOLBAR_HEIGHT);
+        let formats_visible = formats_enabled && show_editor;
+        let toolbar = band_top
+            + if formats_visible {
+                area.scale(format_bar::HEIGHT)
+            } else {
+                0
+            };
         let side_width = sidebar::width(&area, side_width);
         let overlay_drawn = overlay && area.width < area.scale(900);
         let side_drawn = overlay_drawn || side_visible && area.width >= area.scale(900);
@@ -873,13 +893,26 @@ fn layout_window(host: HWND, split_only: bool) {
             sidebar::arrange(
                 window.sidebar,
                 &area,
-                toolbar,
+                // The collapsed toggle stays on the pane title row, clear of H1.
+                if side_drawn { band_top } else { toolbar },
                 footer,
                 side_mode,
                 side_drawn,
                 side_width,
             )
         };
+        // Keep the format row beside navigation even when the narrow sidebar
+        // overlays the panes. Its splitter must span the whole sidebar.
+        let format_left = if side_drawn {
+            side_width + area.scale(4)
+        } else {
+            0
+        };
+        if !split_only {
+            window
+                .formats
+                .arrange(&area, format_left, band_top, formats_visible);
+        }
         let header_start = if overlay_drawn {
             side_width
         } else if dock == 0 {
@@ -887,7 +920,7 @@ fn layout_window(host: HWND, split_only: bool) {
         } else {
             dock
         };
-        // Center both static labels on the sidebar tab row, including during split drags.
+        // Center both static labels on their pane title row, including during split drags.
         let title_top = toolbar + area.scale(9);
         let top = toolbar + area.scale(40);
         let inset = area.scale(10);
@@ -921,12 +954,22 @@ fn layout_window(host: HWND, split_only: bool) {
         let frames = [
             RECT {
                 left: edge,
-                top: edge,
+                top: title_height + edge,
                 right: area.width - edge,
-                bottom: toolbar - area.scale(6),
+                bottom: band_top - area.scale(6),
             },
             frame(dock + inset, left_width, show_editor),
             frame(right_left, right_width, show_preview),
+            if formats_visible {
+                RECT {
+                    left: format_left + inset - edge,
+                    top: band_top,
+                    right: area.width - edge,
+                    bottom: toolbar - area.scale(6),
+                }
+            } else {
+                RECT::default()
+            },
         ];
         let old_frames = FRAMES.replace(frames);
         // On a resize the host may only invalidate the newly exposed strip.
@@ -995,9 +1038,9 @@ fn layout_window(host: HWND, split_only: bool) {
                 control,
                 RECT {
                     left: x,
-                    top: area.scale(10),
+                    top: title_height + area.scale(10),
                     right: x + area.scale(width),
-                    bottom: area.scale(10) + area.scale(34),
+                    bottom: title_height + area.scale(10) + area.scale(34),
                 },
                 visible,
                 false,
@@ -1164,9 +1207,9 @@ fn layout_window(host: HWND, split_only: bool) {
         position(
             window.sidebar_splitter,
             side_width - area.scale(3),
-            toolbar,
+            band_top,
             area.scale(7),
-            (area.height - toolbar - footer - edge).max(0),
+            (area.height - band_top - footer - edge).max(0),
             dock != 0 || overlay_drawn,
         );
         if (dock != 0 || overlay_drawn) && sidebar::restack() {
@@ -1331,6 +1374,9 @@ unsafe extern "system" fn main_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if let Some(result) = caption::handle(window, message, wparam, lparam) {
+            return result;
+        }
         match message {
             WM_DRAWITEM => {
                 if wparam.0 == find_bar::PANEL && lparam.0 != 0 {
@@ -1360,12 +1406,13 @@ unsafe extern "system" fn main_proc(
                     let dpi = GetDpiForWindow(window).max(96) as i32;
                     let dc = HDC(wparam.0 as *mut _);
                     let palette = appearance::current();
+                    caption::paint(window, dc);
                     for (index, frame) in FRAMES.get().into_iter().enumerate() {
                         if frame.right <= frame.left {
                             continue;
                         }
                         chrome_paint::frame(dc, frame, dpi, palette.chrome, palette.border);
-                        if index != 0 {
+                        if matches!(index, 1 | 2) {
                             let y = frame.top + 37 * dpi / 96;
                             appearance::fill(
                                 dc,
@@ -1537,6 +1584,7 @@ fn apply_window_palette(window: Window) {
 }
 
 fn apply_chrome_fonts(window: Window) {
+    window.formats.fonts(window.host);
     let font = chrome::font(window.host);
     // Match the regular toolbar weight to avoid heavy mixed-script captions.
     for control in [
@@ -1897,7 +1945,7 @@ unsafe extern "system" fn preview_proc(
                             code_offsets: &app.code_offsets,
                             code_hover: &app.code_hover, code_copied: &app.code_copied,
                             code_drag_row: app.code_drag.map(|(rail, _)| rail.row),
-                            matches: if app.find.preview {app.find.matches.clone()}else{Default::default()},selection: app.preview_selection, keyboard_index: app.preview_keyboard,
+                            number_style:app.number_style.unwrap_or(app.settings.number_style),matches: if app.find.preview {app.find.matches.clone()}else{Default::default()},selection: app.preview_selection, keyboard_index: app.preview_keyboard,
                         };
                         match app.renderer.as_mut().unwrap().draw(window, size, area.dpi as f32, scene) {
                             Ok(frame) => {

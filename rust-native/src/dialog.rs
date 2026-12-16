@@ -11,6 +11,7 @@ pub enum FileKind {
     Log,
     Pdf,
     Background,
+    Image,
     Picture(&'static str),
 }
 
@@ -32,6 +33,9 @@ pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, 
             FileKind::Log => w!("诊断日志 (*.jsonl)\0*.jsonl\0\0"),
             FileKind::Pdf => w!("PDF 文件 (*.pdf)\0*.pdf\0\0"),
             FileKind::Picture(_) => PCWSTR(picture_filter.as_ptr()),
+            FileKind::Image => w!(
+                "本地图片 (*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.svg)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.svg\0\0"
+            ),
             FileKind::Background => w!(
                 "图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0\0"
             ),
@@ -46,12 +50,13 @@ pub fn file(owner: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, 
             FileKind::Log => w!("jsonl"),
             FileKind::Pdf => w!("pdf"),
             FileKind::Picture(_) => PCWSTR(picture_extension.as_ptr()),
-            FileKind::Background => PCWSTR::null(),
+            FileKind::Background | FileKind::Image => PCWSTR::null(),
         },
         lpstrTitle: match kind {
             FileKind::Log => w!("导出本次诊断日志"),
             FileKind::Pdf => w!("导出为 PDF"),
             FileKind::Picture(_) => w!("另存图片"),
+            FileKind::Image => w!("插入图片（复制到文档的 img 目录）"),
             FileKind::Background => w!("选择预览背景"),
             FileKind::Markdown => PCWSTR::null(),
         },

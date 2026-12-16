@@ -68,6 +68,7 @@ pub struct App {
     pub layout_reuse_revision: Option<u64>,
     pub parsed_revision: Option<u64>,
     pub settings: Settings,
+    pub number_style: Option<u8>,
     pub appearance: Appearance,
     pub background_image: Option<images::Pixels>,
     pub background_revision: u64,
@@ -172,6 +173,7 @@ impl App {
             layout_reuse_revision: None,
             parsed_revision: None,
             settings: Settings::default(),
+            number_style: None,
             appearance: Appearance::default(),
             background_image: None,
             background_revision: 0,
@@ -374,6 +376,62 @@ pub fn editing_window() -> Option<Window> {
         layout(window.host);
     }
     Some(window)
+}
+
+pub fn toggle_formats() {
+    let w = APP.with_borrow_mut(|s| {
+        let a = s.as_mut()?;
+        a.options_touched = true;
+        a.settings.formats = !a.settings.formats;
+        Some(a.window)
+    });
+    if let Some(w) = w {
+        layout(w.host);
+        focus_current();
+    }
+}
+
+pub fn set_number_style(id: usize) {
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            match id {
+                1 => a.number_style = None,
+                10..=13 => a.number_style = Some((id - 10) as u8),
+                20..=23 => {
+                    a.settings.number_style = (id - 20) as u8;
+                    a.options_touched = true;
+                }
+                _ => return,
+            }
+            a.preview_extents.clear();
+            a.preview_frame = Frame::default();
+        }
+    });
+    invalidate_preview();
+}
+
+pub fn insert_image() {
+    let Some((w, doc, revision)) = APP.with_borrow(|s| {
+        let a = s.as_ref()?;
+        Some((a.window, a.saved.as_ref()?.path.clone(), a.revision))
+    }) else {
+        status("请先保存文档，再插入本地图片。");
+        return;
+    };
+    let selection = editor::selection(w.editor);
+    match dialog::file(w.host, false, dialog::FileKind::Image) {
+        Ok(Some(path)) => {
+            APP.with_borrow_mut(|s| {
+                if let Some(a) = s.as_mut() {
+                    let op = a.operation();
+                    a.worker.import_image(op, revision, selection, doc, path);
+                }
+            });
+            status("正在复制本地图片…");
+        }
+        Ok(None) => (),
+        Err(code) => dialog_failure(code),
+    }
 }
 
 pub fn format_editor(format: editing::Format) {
@@ -893,6 +951,45 @@ pub fn receive_work() {
         match reply {
             Response::Found(generation, revision, action, outcome) => {
                 find_bar::complete(generation, revision, action, outcome)
+            }
+            Response::ImageImported(revision, selection, doc, result) => {
+                let target = APP.with_borrow(|s| {
+                    let a = s.as_ref()?;
+                    (a.can_search() && a.revision == revision && a.saved.as_ref()?.path == doc)
+                        .then_some(a.window.editor)
+                });
+                match result {
+                    Ok((file, text)) => {
+                        if let Some(e) = target.filter(|e| {
+                            editor::selection(*e) == selection
+                                && editor::single_selection(*e)
+                                && !editor::composing(*e)
+                        }) {
+                            let range = selection.range();
+                            let pos = range.start + text.len();
+                            if file.keep().is_ok() {
+                                editor::apply_edit(
+                                    e,
+                                    &editing::Edit {
+                                        range,
+                                        text,
+                                        selection: editing::Selection {
+                                            anchor: pos,
+                                            caret: pos,
+                                        },
+                                    },
+                                    false,
+                                );
+                                status("已插入本地图片。");
+                            } else {
+                                status("图片保存失败。");
+                            }
+                        } else {
+                            status("文档或选区已变化，已取消插入图片。");
+                        }
+                    }
+                    Err(_) => status("无法插入图片，请检查格式、16 MB 大小限制与 img 目录权限。"),
+                }
             }
             Response::Parsed {
                 revision,

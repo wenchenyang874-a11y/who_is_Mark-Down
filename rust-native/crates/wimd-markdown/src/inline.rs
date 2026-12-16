@@ -31,6 +31,7 @@ pub struct LinkRun {
 /// the host. Generated prefixes (such as list bullets) have no source run.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RichText {
+    pub ordered_digits: u32,
     pub text: String,
     pub runs: Vec<TextRun>,
     pub links: Vec<LinkRun>,
@@ -40,6 +41,7 @@ pub struct RichText {
 impl RichText {
     pub(crate) fn new(nodes: &[Node], prefix: String) -> Self {
         let mut value = Self {
+            ordered_digits: prefix.bytes().take_while(u8::is_ascii_digit).count() as u32,
             text: prefix,
             ..Self::default()
         };

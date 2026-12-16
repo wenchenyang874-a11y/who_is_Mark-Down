@@ -63,6 +63,8 @@ pub struct Settings {
     pub height: i32,
     pub sidebar: SidebarMode,
     pub sidebar_visible: bool,
+    pub formats: bool,
+    pub number_style: u8,
     pub sidebar_width: i32,
     pub picture_window: PictureWindow,
 }
@@ -108,6 +110,8 @@ impl Default for Settings {
             height: 730,
             sidebar: SidebarMode::Recent,
             sidebar_visible: true,
+            formats: true,
+            number_style: 0,
             sidebar_width: SIDEBAR_DEFAULT,
             picture_window: PictureWindow::default(),
         }
@@ -206,6 +210,8 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
             _ => SidebarMode::Recent,
         },
         sidebar_visible: value["sidebar_visible"].as_bool().unwrap_or(true),
+        formats: value["formats"].as_bool().unwrap_or(true),
+        number_style: number("number_style", 0).clamp(0, 3) as u8,
         sidebar_width: number("sidebar_width", i64::from(SIDEBAR_DEFAULT))
             .clamp(i64::from(SIDEBAR_MIN), i64::from(SIDEBAR_MAX)) as i32,
         picture_window,
@@ -250,6 +256,12 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.sidebar_visible != previous.sidebar_visible {
         combined.sidebar_visible = changed.sidebar_visible;
     }
+    if changed.formats != previous.formats {
+        combined.formats = changed.formats;
+    }
+    if changed.number_style != previous.number_style {
+        combined.number_style = changed.number_style;
+    }
     if changed.sidebar_width != previous.sidebar_width {
         combined.sidebar_width = changed.sidebar_width;
     }
@@ -259,7 +271,7 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     let picture = combined.picture_window;
     let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
         "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
-        "sidebar_width": combined.sidebar_width, "picture_window": {
+        "formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
             "width": picture.width, "height": picture.height, "maximized": picture.maximized,
         }}).to_string();
     document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})

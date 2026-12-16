@@ -26,6 +26,12 @@ use crate::{
 };
 
 pub enum Response {
+    ImageImported(
+        u64,
+        crate::editing::Selection,
+        PathBuf,
+        std::io::Result<(tempfile::TempPath, String)>,
+    ),
     Loaded(u64, Result<Loaded, Failure>),
     Saved(u64, Result<FileVersion, Failure>),
     Parsed {
@@ -140,6 +146,22 @@ impl Worker {
         wake.notify_one();
     }
 
+    pub fn import_image(
+        &self,
+        operation: u64,
+        revision: u64,
+        selection: crate::editing::Selection,
+        doc: PathBuf,
+        path: PathBuf,
+    ) {
+        self.perform(move|log|{
+ let t=Instant::now();
+ log.event("image_import_started",json!({"operation":operation}));
+ let result=images::import_image(&doc,&path);
+ log.event("image_import_finished",json!({"operation":operation,"success":result.is_ok(),"ms":t.elapsed().as_secs_f64()*1000.0}));
+ Response::ImageImported(revision,selection,doc,result)
+ });
+    }
     pub fn open(&self, operation: u64, path: PathBuf, boundary: Option<PathBuf>) {
         self.perform(move |log| {
             log.event("open_worker_started", json!({"operation": operation}));
