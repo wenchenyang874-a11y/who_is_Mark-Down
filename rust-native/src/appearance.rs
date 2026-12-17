@@ -225,6 +225,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_colors_survive_selection_changes() {
+        for theme in Theme::ALL {
+            let p = theme.palette();
+            for (id, base) in [
+                (crate::SPLIT, p.chrome),
+                (crate::sidebar::RECENT_TAB, p.navigation()),
+                (crate::find_bar::TOGGLE, p.chrome),
+            ] {
+                let colors = |style, hover| button_colors(p, base, id, style, false, hover, false);
+                // Both orders occur: a new tab becomes selected, while a
+                // toggle such as regex may become unselected on the same click.
+                assert_eq!(colors(1, true), colors(2, true));
+                assert_eq!(colors(ButtonRole::Quiet as isize, true), colors(1, true));
+                assert_ne!(colors(1, false), colors(2, false));
+                assert_ne!(colors(1, true), colors(1, false));
+            }
+        }
+    }
+
+    #[test]
     fn legacy_profile_gets_independent_code_defaults() {
         let old = decode(br#"{"preview":{"points":20}}"#).unwrap();
         assert_eq!(old.preview.points, 20);
@@ -886,7 +906,7 @@ pub fn round(dc: HDC, bounds: &RECT, diameter: i32, fill: Color, outline: Option
 /// Maps a toolbar command to its pinned Fluent asset. The old hand-drawn
 /// polylines could not follow the product icon language and had no
 /// anti-aliasing at all.
-fn toolbar_icon(id: usize) -> Option<chrome_paint::Icon> {
+pub(crate) fn toolbar_icon(id: usize) -> Option<chrome_paint::Icon> {
     use crate::{APPEARANCE, COMMAND_MENU, FIND, OPEN, SAVE, WORKSPACE, sidebar::SIDEBAR_TOGGLE};
     Some(match id {
         COMMAND_MENU => chrome_paint::Icon::Navigation,
@@ -898,6 +918,61 @@ fn toolbar_icon(id: usize) -> Option<chrome_paint::Icon> {
         SIDEBAR_TOGGLE => chrome_paint::Icon::PanelLeft,
         _ => return None,
     })
+}
+
+fn button_colors(
+    palette: Palette,
+    base: Color,
+    id: usize,
+    style: isize,
+    pressed: bool,
+    hover: bool,
+    disabled: bool,
+) -> (Color, Color) {
+    let selected = style == 2;
+    let primary = style == ButtonRole::Primary as isize && !disabled;
+
+    // Native buttons repaint on release before BN_CLICKED commits the new
+    // selection. Keep both the foreground and background independent of that
+    // pending change while the pointer is over any command or toggle.
+    let tinted = pressed || selected || primary || hover;
+    let fill_color = if !primary && !palette.high_contrast() && (pressed || hover) {
+        if pressed {
+            palette.selection
+        } else {
+            palette.editor.mix(palette.accent, 26)
+        }
+    } else if primary && !palette.high_contrast() {
+        if pressed || hover {
+            palette.accent.mix(palette.chrome, 12)
+        } else {
+            palette.accent
+        }
+    } else if selected && !palette.high_contrast() {
+        palette.editor.mix(palette.accent, 18)
+    } else if tinted {
+        palette.selection
+    } else if id == crate::WORKSPACE && !palette.high_contrast() {
+        base.mix(palette.code, 48)
+    } else if style == 0 {
+        palette.editor
+    } else {
+        base
+    };
+    let color = if disabled {
+        palette.muted
+    } else if primary && !palette.high_contrast() {
+        if palette.dark {
+            palette.chrome
+        } else {
+            Color::hex(0xffffff)
+        }
+    } else if tinted {
+        palette.selected_ink
+    } else {
+        palette.ink
+    };
+    (fill_color, color)
 }
 
 pub fn paint_button(parameter: LPARAM) -> LRESULT {
@@ -951,58 +1026,15 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     ) || (id == crate::sidebar::SIDEBAR_TOGGLE
         && bounds.right - bounds.left <= crate::sidebar::CLOSE_WIDTH * dpi / 96);
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
-    let selected = style == 2;
-    let primary = style == ButtonRole::Primary as isize && !disabled;
-    let hover = !disabled && hovered(item.hwndItem);
-    let page_tab = crate::appearance_window::is_page_tab(id);
-    let tinted = pressed || selected || primary || page_tab && hover;
     let base = if sidebar_control {
         palette.navigation()
     } else {
         palette.chrome
     };
-    let fill_color = if page_tab && !palette.high_contrast() && (pressed || hover) {
-        // The mouse can be released before the new page is ready to commit.
-        // Use the same hover tint on both sides of that selection change.
-        if pressed {
-            palette.selection
-        } else {
-            palette.editor.mix(palette.accent, 26)
-        }
-    } else if primary && !palette.high_contrast() {
-        if pressed || hover {
-            palette.accent.mix(palette.chrome, 12)
-        } else {
-            palette.accent
-        }
-    } else if selected && !palette.high_contrast() {
-        palette
-            .editor
-            .mix(palette.accent, if pressed || hover { 26 } else { 18 })
-    } else if tinted {
-        palette.selection
-    } else if hover {
-        palette.code
-    } else if id == crate::WORKSPACE && !palette.high_contrast() {
-        base.mix(palette.code, 48)
-    } else if style == 0 {
-        palette.editor
-    } else {
-        base
-    };
-    let color = if disabled {
-        palette.muted
-    } else if primary && !palette.high_contrast() {
-        if palette.dark {
-            palette.chrome
-        } else {
-            Color::hex(0xffffff)
-        }
-    } else if tinted {
-        palette.selected_ink
-    } else {
-        palette.ink
-    };
+    let hover = !disabled && hovered(item.hwndItem);
+    let (fill_color, color) = button_colors(palette, base, id, style, pressed, hover, disabled);
+    let primary = style == ButtonRole::Primary as isize && !disabled;
+    let selected = style == 2;
     let outline = if focused && primary && !palette.high_contrast() {
         Some(palette.ink)
     } else if focused || palette.high_contrast() && selected {

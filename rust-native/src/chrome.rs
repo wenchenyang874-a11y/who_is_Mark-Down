@@ -99,7 +99,6 @@ pub fn footer_line(dc: HDC, area: RECT, footer_height: i32, inset: i32) {
 pub fn style_tips(tips: HWND, owner: HWND, area: &crate::Geometry) {
     use windows::Win32::{
         Foundation::{LPARAM, WPARAM},
-        Graphics::Dwm::*,
         UI::Controls::*,
     };
     let colors = crate::appearance::current();
@@ -124,11 +123,19 @@ pub fn style_tips(tips: HWND, owner: HWND, area: &crate::Geometry) {
         ] {
             SendMessageW(tips, msg, Some(WPARAM(color.rgb().0 as usize)), None);
         }
+        popup_border(tips);
+    }
+}
+
+pub fn popup_border(window: HWND) {
+    use windows::Win32::Graphics::Dwm::*;
+    let colors = appearance::current();
+    unsafe {
         for (attr, value) in [
             (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL.0 as u32),
             (DWMWA_BORDER_COLOR, colors.border.rgb().0),
         ] {
-            let _ = DwmSetWindowAttribute(tips, attr, (&raw const value).cast(), 4);
+            let _ = DwmSetWindowAttribute(window, attr, (&raw const value).cast(), 4);
         }
     }
 }

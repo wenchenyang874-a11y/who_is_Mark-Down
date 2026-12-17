@@ -9,6 +9,7 @@ mod background;
 mod caption;
 mod chrome;
 mod chrome_paint;
+mod command_menu;
 mod diagnostics;
 mod dialog;
 mod document;
@@ -527,6 +528,7 @@ fn make_menu() -> Result<HMENU> {
             }
             AppendMenuW(menu, MF_POPUP, popup.0 as usize, name)?;
         }
+        command_menu::style(menu)?;
         Ok(menu)
     }
 }
@@ -716,11 +718,14 @@ fn command(id: usize) {
 
 fn open_menu(section: Option<i32>) {
     let window = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window));
-    if let Some(window) = window
-        && let Some(selected) =
-            chrome::show_menu(window.host, window.menu, window.menu_button, section)
-    {
-        command(selected);
+    if let Some(window) = window {
+        command_menu::refresh(window.menu);
+        let tracking = command_menu::Tracking::begin();
+        let selected = chrome::show_menu(window.host, window.menu, window.menu_button, section);
+        drop(tracking);
+        if let Some(selected) = selected {
+            command(selected);
+        }
     }
 }
 
@@ -1388,7 +1393,25 @@ unsafe extern "system" fn main_proc(
             return result;
         }
         match message {
+            WM_MENUSELECT => command_menu::select(window, wparam, lparam),
+            WM_INITMENUPOPUP | WM_UNINITMENUPOPUP => {
+                command_menu::level(HMENU(wparam.0 as _), message == WM_INITMENUPOPUP)
+            }
+            WM_ENTERIDLE if wparam.0 == MSGF_MENU as usize && lparam.0 != 0 => {
+                command_menu::popup_ready(HWND(lparam.0 as _));
+            }
+            WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 => {
+                if command_menu::measure(window, &mut *(lparam.0 as *mut _)) {
+                    return LRESULT(1);
+                }
+            }
             WM_DRAWITEM => {
+                if wparam.0 == 0
+                    && lparam.0 != 0
+                    && command_menu::draw(window, &*(lparam.0 as *const _))
+                {
+                    return LRESULT(1);
+                }
                 if wparam.0 == find_bar::PANEL && lparam.0 != 0 {
                     find_bar::paint(&*(lparam.0 as *const _));
                     return LRESULT(1);

@@ -23,13 +23,24 @@ def run(exe, out, doc, label, expected, change=None, cancel=False):
         if change:
             message(item(popup, 10 + change[0]), 245)
             message(item(popup, 20 + change[1]), 245)
+        path = out / "state" / "window.json"
+        # Poll metadata, not the old file. A Python read handle can briefly
+        # deny Windows the delete sharing needed for the pending atomic swap.
+        def version():
+            try:
+                stat = path.stat()
+                return stat.st_ino, stat.st_mtime_ns, stat.st_size
+            except FileNotFoundError:
+                return None
+
+        before = version()
         message(item(popup, 2 if cancel else 1), 245)
         wait_until(lambda: not USER32.IsWindow(popup), child)
         assert not message(editor, 2159)
         if change and not cancel:
             def persisted():
-                path = out / "state" / "window.json"
-                if not path.exists():
+                current = version()
+                if current is None or current == before:
                     return False
                 settings = json.loads(path.read_text(encoding="utf8"))
                 styles = settings.get("file_styles", {})

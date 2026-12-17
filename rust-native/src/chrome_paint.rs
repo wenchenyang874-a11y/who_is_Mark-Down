@@ -665,6 +665,9 @@ pub enum Icon {
     Quote,
     Replace,
     ReplaceAll,
+    Check,
+    Edit,
+    Help,
 }
 
 impl Icon {
@@ -691,6 +694,9 @@ impl Icon {
             Self::Quote => 17,
             Self::Replace => 12,
             Self::ReplaceAll => 13,
+            Self::Check => 21,
+            Self::Edit => 22,
+            Self::Help => 23,
         }
     }
 
@@ -711,6 +717,15 @@ impl Icon {
             }
             Self::Replace => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g fill="none" stroke="black" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round"><rect x="2" y="2.5" width="7" height="5" rx="1"/><path d="M3 10v4.5h5m-2.5-2.5L8 14.5 5.5 17"/><rect x="11" y="12" width="7" height="5" rx="1" fill="black"/></g></svg>"#
+            }
+            Self::Check => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M3 10L8 15L17 5" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#
+            }
+            Self::Edit => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M3 17L4 13L14 3Q15 2 16 3L17 4Q18 5 17 6L7 16Z M12.5 4.5L15.5 7.5" stroke="black" stroke-width="1.5" stroke-linejoin="round" fill="none"/></svg>"#
+            }
+            Self::Help => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g stroke="black" stroke-width="1.5" fill="none" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="M7.6 7.8C7.7 4.4 13.6 4.7 12.3 8.4C12 9.4 10 9.6 10 11.6M10 14v.2"/></g></svg>"#
             }
             Self::ReplaceAll => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g fill="none" stroke="black" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 2.5H16A1.5 1.5 0 0 1 17.5 4V13.5"/><rect x="2.5" y="5.5" width="12" height="12" rx="1.5"/><path d="M5.5 9v3h6m-2.25-2.25L11.5 12l-2.25 2.25"/></g></svg>"#
@@ -1086,6 +1101,9 @@ mod tests {
             Icon::Dismiss,
             Icon::Replace,
             Icon::ReplaceAll,
+            Icon::Check,
+            Icon::Edit,
+            Icon::Help,
         ] {
             for size in [16, 20, 24] {
                 let coverage = render_icon(icon, size).expect("icon renders");

@@ -399,6 +399,10 @@ impl App {
         APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.host))
     }
 
+    pub fn exporting_pdf(&self) -> bool {
+        self.pdf_export.is_some()
+    }
+
     pub fn can_search(&self) -> bool {
         !self.closing && !self.setting_text
     }

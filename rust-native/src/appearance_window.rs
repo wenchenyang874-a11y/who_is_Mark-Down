@@ -90,10 +90,6 @@ const FIELDS: [usize; 13] = [
     BG_OPACITY,
 ];
 
-pub(crate) fn is_page_tab(id: usize) -> bool {
-    (FIRST_PAGE..FIRST_PAGE + PAGES.len()).contains(&id)
-}
-
 #[derive(Clone)]
 struct FontChoice {
     key: String,
