@@ -76,6 +76,7 @@ const STARTED: u32 = WM_APP + 2;
 const HEARTBEAT: u32 = WM_APP + 3;
 const PARSE_TIMER: usize = 1;
 const CLOSE_TIMER: usize = 2;
+const FIRST_FRAME_TIMER: usize = 3;
 const NEW: usize = 101;
 const OPEN: usize = 102;
 const SAVE: usize = 103;
@@ -420,13 +421,9 @@ unsafe fn run(
         apply_window_palette(window);
         let _ = repaint::palette(host, false);
         layout(host);
-        let _ = ShowWindow(host, SW_SHOWNORMAL);
-        APP.with_borrow(|slot| {
-            if let Some(app) = slot.as_ref() {
-                app.diagnostics.log.event("window_shown", json!({}));
-            }
-        });
-        app::focus_current();
+        // Showing here used to expose white child rectangles while the
+        // settings, document and Direct2D backend were still initializing.
+        // Keep pumping the normal queue while the first model is prepared.
         if let Some(document) = document {
             app::open(document, None);
         } else {
@@ -435,7 +432,11 @@ unsafe fn run(
         if let Some(workspace) = workspace {
             sidebar::start_workspace(workspace);
         }
-        PostMessageW(Some(host), STARTED, WPARAM(0), LPARAM(0))?;
+        // Never make a slow file, font or profile a prerequisite for a window.
+        let mut first_frame = true;
+        let timer = SetTimer(Some(host), FIRST_FRAME_TIMER, 100, None);
+        // Even an empty window without a profile or worker replies needs a turn.
+        PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0))?;
 
         let mut message = MSG::default();
         loop {
@@ -448,6 +449,22 @@ unsafe fn run(
                     DispatchMessageW(&message);
                 }
             }
+            if first_frame && message.hwnd == host {
+                let expired = timer == 0
+                    || (message.message == WM_TIMER && message.wParam.0 == FIRST_FRAME_TIMER);
+                let ready =
+                    APP.with_borrow(|slot| slot.as_ref().is_some_and(|a| a.first_frame_ready()));
+                if ready || expired {
+                    first_frame = false;
+                    let _ = KillTimer(Some(host), FIRST_FRAME_TIMER);
+                    if IsWindow(Some(host)).as_bool() {
+                        present_first_frame(host, !ready)?;
+                        // Readiness must describe an interactive window, not
+                        // just a running queue behind a hidden host.
+                        PostMessageW(Some(host), STARTED, WPARAM(0), LPARAM(0))?;
+                    }
+                }
+            }
         }
         APP.with_borrow_mut(|slot| {
             slot.take();
@@ -455,6 +472,36 @@ unsafe fn run(
         let _ = DestroyMenu(menu);
         Ok(())
     }
+}
+
+// A hidden HWND cannot reliably paint Scintilla and the Direct2D surface.
+// Cloak presentation only across the synchronous first paint. Do not apply
+// WS_EX_COMPOSITED to the long-lived editor or change normal scroll painting.
+fn present_first_frame(host: HWND, fallback: bool) -> Result<()> {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let cloak = |on: i32| unsafe {
+        DwmSetWindowAttribute(
+            host,
+            DWMWA_CLOAK,
+            (&raw const on).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+    let held = cloak(1).is_ok();
+    app::log_event(
+        "first_frame_begin",
+        json!({"held":held,"fallback":fallback}),
+    );
+    unsafe {
+        let _ = ShowWindow(host, SW_SHOWNORMAL);
+    }
+    app::focus_current();
+    repaint::flush_children(host);
+    if held {
+        cloak(0)?;
+    }
+    app::log_event("window_shown", json!({"held":held,"fallback":fallback}));
+    Ok(())
 }
 
 fn make_menu() -> Result<HMENU> {
@@ -473,7 +520,6 @@ fn make_menu() -> Result<HMENU> {
                     (SAVE_AS, w!("另存为…\tCtrl+Shift+S")),
                     (EXPORT_PDF, w!("导出为 PDF…")),
                     (CANCEL_PDF, w!("取消 PDF 导出")),
-                    (QUIT, w!("退出\tAlt+F4")),
                 ],
             ),
             (
@@ -513,6 +559,21 @@ fn make_menu() -> Result<HMENU> {
             let popup = CreatePopupMenu()?;
             for (id, label) in commands {
                 AppendMenuW(popup, MF_STRING, id, label)?;
+            }
+            if index == 0 {
+                let policies = CreatePopupMenu()?;
+                for (id, name) in [
+                    (811, w!("全局 · 询问")),
+                    (812, w!("全局 · 自动重新加载")),
+                    (813, w!("当前文件 · 继承全局")),
+                    (814, w!("当前文件 · 询问")),
+                    (815, w!("当前文件 · 自动重新加载")),
+                ] {
+                    AppendMenuW(policies, MF_STRING, id, name)?;
+                }
+                AppendMenuW(popup, MF_POPUP, policies.0 as usize, w!("外部修改处理"))?;
+                AppendMenuW(popup, MF_STRING, 810, w!("图片保存目录…"))?;
+                AppendMenuW(popup, MF_STRING, QUIT, w!("退出\tAlt+F4"))?;
             }
             if index == 2 {
                 let panes = CreatePopupMenu()?;
@@ -565,6 +626,16 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         slot.as_ref()
             .is_some_and(|app| message.hwnd == app.window.editor)
     });
+    if from_editor
+        && control
+        && !shift
+        && message.wParam.0 == 0x56
+        && !editor::composing(message.hwnd)
+        && let Some(input) = preview_actions::pasted_image(message.hwnd)
+    {
+        app::paste_image(input);
+        return true;
+    }
     // Consume only plain Enter before TranslateMessage generates WM_CHAR.
     if from_editor
         && !control
@@ -634,6 +705,7 @@ fn command(id: usize) {
         OPEN => app::command_open(),
         WORKSPACE => app::command_workspace(),
         NEW_WINDOW => app::new_window(None, None),
+        810..=815 => app::configure_file(id),
         RELOAD => app::reload(),
         sidebar::WORKSPACE_TAB => app::set_sidebar_mode(SidebarMode::Workspace),
         sidebar::RECENT_TAB => app::set_sidebar_mode(SidebarMode::Recent),
@@ -1556,6 +1628,7 @@ unsafe extern "system" fn main_proc(
                 }
             }
             WM_ACTIVATE if wparam.0 & 0xffff != 0 => app::check_external(),
+            WM_TIMER if wparam.0 == FIRST_FRAME_TIMER => (),
             WM_TIMER if wparam.0 == PARSE_TIMER => {
                 let _ = KillTimer(Some(window), PARSE_TIMER);
                 app::submit_preview();

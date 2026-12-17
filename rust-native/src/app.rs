@@ -82,6 +82,7 @@ pub struct App {
     pub show_preview: bool,
     pub suppress_scroll: bool,
     pub editor_line: usize,
+    caret_line: Option<usize>,
     pub assets: Assets,
     originals: images::Originals,
     picture_copy: Option<(u64, u64)>,
@@ -113,7 +114,10 @@ pub struct App {
     pdf_export: Option<(u64, Arc<AtomicBool>)>,
     file_epoch: u64,
     external_pending: bool,
-    external_reported: bool,
+    direct_load: Option<(u64, images::SaveFormat, u64, u64)>,
+    direct_save: Option<u64>,
+    workspace_busy: bool,
+    external_reported: Option<u64>,
     recent_writes: usize,
     settings_pending: Option<Settings>,
     appearance_ready: bool,
@@ -187,6 +191,7 @@ impl App {
             show_preview: true,
             suppress_scroll: false,
             editor_line: 0,
+            caret_line: None,
             assets: Assets::default(),
             originals: images::Originals::default(),
             picture_copy: None,
@@ -218,7 +223,10 @@ impl App {
             pdf_export: None,
             file_epoch: 0,
             external_pending: false,
-            external_reported: false,
+            direct_load: None,
+            direct_save: None,
+            workspace_busy: false,
+            external_reported: None,
             recent_writes: 0,
             settings_pending: None,
             appearance_ready,
@@ -239,6 +247,9 @@ impl App {
         if self.closing {
             next = self.settings.clone();
         } else {
+            next.image_dir.clone_from(&self.settings.image_dir);
+            next.auto_reload = self.settings.auto_reload;
+            next.file_reload.clone_from(&self.settings.file_reload);
             next.number_style = self.settings.number_style;
             next.file_styles.clone_from(&self.settings.file_styles);
         }
@@ -389,6 +400,14 @@ impl App {
         }
     }
 
+    pub fn first_frame_ready(&self) -> bool {
+        self.appearance_ready
+            && self.latest_open.is_none()
+            && (self.saved.is_none()
+                || !self.show_preview
+                || self.parsed_revision == Some(self.revision))
+    }
+
     pub fn ready_for_input(&self) {
         self.diagnostics
             .log
@@ -461,6 +480,30 @@ pub fn set_number_style(default: u8, key: Option<String>, current: Option<u8>) {
     invalidate_preview();
 }
 
+pub fn paste_image(input: images::Import) {
+    let Some(w) = editing_window() else { return };
+    let selection = editor::selection(w.editor);
+    let started = APP.with_borrow_mut(|s| {
+        let a = s.as_mut()?;
+        let doc = a.saved.as_ref()?.path.clone();
+        let op = a.operation();
+        a.worker.import_image(
+            op,
+            a.revision,
+            selection,
+            doc,
+            input,
+            a.settings.image_dir.clone(),
+        );
+        Some(())
+    });
+    status(if started.is_some() {
+        "正在粘贴图片…"
+    } else {
+        "请先保存文档，再粘贴图片。"
+    });
+}
+
 pub fn insert_image() {
     let Some((w, doc, revision)) = APP.with_borrow(|s| {
         let a = s.as_ref()?;
@@ -475,7 +518,14 @@ pub fn insert_image() {
             APP.with_borrow_mut(|s| {
                 if let Some(a) = s.as_mut() {
                     let op = a.operation();
-                    a.worker.import_image(op, revision, selection, doc, path);
+                    a.worker.import_image(
+                        op,
+                        revision,
+                        selection,
+                        doc,
+                        images::Import::File(path),
+                        a.settings.image_dir.clone(),
+                    );
                 }
             });
             status("正在复制本地图片…");
@@ -709,7 +759,7 @@ pub fn mark_layout_changed() {
 fn state_allows_edits() -> bool {
     APP.with_borrow(|slot| {
         slot.as_ref()
-            .is_some_and(|app| !app.closing && app.pending_save.is_none())
+            .is_some_and(|app| !app.closing && !app.workspace_busy && app.pending_save.is_none())
     })
 }
 
@@ -885,9 +935,10 @@ fn apply_text(
         app.suppress_scroll = true;
         app.revision += 1;
         app.saved = saved;
+        app.caret_line = None;
         app.pending_fragment = fragment;
         app.file_epoch += 1;
-        app.external_reported = false;
+        app.external_reported = None;
         app.image_epoch += 1;
         app.image_revision += 1;
         app.assets.reset();
@@ -1042,7 +1093,7 @@ pub fn receive_work() {
                             status("文档或选区已变化，已取消插入图片。");
                         }
                     }
-                    Err(_) => status("无法插入图片，请检查格式、16 MB 大小限制与 img 目录权限。"),
+                    Err(_) => status("无法插入图片，请检查格式、32 MB 大小限制与图片目录权限。"),
                 }
             }
             Response::Parsed {
@@ -1090,6 +1141,9 @@ pub fn receive_work() {
                     queue_images();
                 }
                 publish_outline();
+                if fragment.is_none() {
+                    editor_scrolled();
+                }
                 if APP.with_borrow_mut(|slot| {
                     slot.as_mut()
                         .is_some_and(|app| std::mem::take(&mut app.pending_reader))
@@ -1284,10 +1338,106 @@ pub fn receive_work() {
                 }
                 queue_images();
             }
-            Response::PictureLoaded(operation, result) => viewer::loaded(operation, result),
+            Response::PictureLoaded(operation, result) => {
+                let direct = APP.with_borrow_mut(|s| {
+                    let a = s.as_mut()?;
+                    if a.direct_load?.0 != operation {
+                        return None;
+                    }
+                    let (_, format, revision, epoch) = a.direct_load.take()?;
+                    Some((
+                        a.window.host,
+                        format,
+                        a.closing || a.revision != revision || a.image_epoch != epoch,
+                    ))
+                });
+                if let Some((owner, format, closing)) = direct {
+                    if closing {
+                        continue;
+                    }
+                    let picture = match result {
+                        Ok(p) => p,
+                        Err(e) => {
+                            report("读取图片失败", operation, &e);
+                            continue;
+                        }
+                    };
+                    let ext = match format {
+                        images::SaveFormat::Png => "png",
+                        images::SaveFormat::Html => "html",
+                        images::SaveFormat::Original => {
+                            let Some(ext) = picture.extension else {
+                                status("无法确定原图格式，请选择 PNG。");
+                                continue;
+                            };
+                            ext
+                        }
+                    };
+                    match dialog::file(owner, true, dialog::FileKind::Picture(ext)) {
+                        Ok(Some(target)) => {
+                            let op = start_picture_save(picture, format, target);
+                            APP.with_borrow_mut(|s| {
+                                if let Some(a) = s.as_mut() {
+                                    a.direct_save = op;
+                                }
+                            });
+                            status("正在另存图片…");
+                        }
+                        Err(code) => dialog_failure(code),
+                        _ => (),
+                    }
+                } else {
+                    viewer::loaded(operation, result)
+                }
+            }
             Response::PictureCopied(operation, result) => complete_picture_copy(operation, result),
             Response::PictureSaved(operation, result) => {
-                viewer::saved(operation, result);
+                let direct = APP.with_borrow_mut(|s| {
+                    s.as_mut()
+                        .is_some_and(|a| a.direct_save.take_if(|v| *v == operation).is_some())
+                });
+                if direct {
+                    match result {
+                        Ok(()) => status("图片已保存。"),
+                        Err(e) => report("保存图片失败", operation, &e),
+                    }
+                } else {
+                    viewer::saved(operation, result);
+                }
+                close_when_idle();
+            }
+            Response::WorkspaceChanged(root, result) => {
+                APP.with_borrow_mut(|s| {
+                    if let Some(a) = s.as_mut() {
+                        a.workspace_busy = false;
+                    }
+                });
+                match result {
+                    Ok(()) => {
+                        sidebar::refresh_workspace(root);
+                        status("工作区已更新。");
+                    }
+                    Err(error) => report(
+                        "操作失败，请检查名称、权限和文件占用。当前文档及其目录受保护。",
+                        0,
+                        &error,
+                    ),
+                }
+                close_when_idle();
+            }
+            Response::RecentRemoved(path, result) => {
+                match result {
+                    Ok(_) => {
+                        sidebar::forget(&path);
+                        status("已移除记录，磁盘文件保留。");
+                    }
+                    Err(e) => report("移除记录失败", 0, &e),
+                }
+                APP.with_borrow_mut(|s| {
+                    if let Some(a) = s.as_mut() {
+                        a.recent_writes = a.recent_writes.saturating_sub(1);
+                    }
+                });
                 close_when_idle();
             }
             Response::WorkspaceRoot(epoch, listing) => sidebar::finish_root(epoch, listing),
@@ -1316,22 +1466,25 @@ pub fn receive_work() {
                         return false;
                     };
                     app.external_pending = false;
-                    if !changed
-                        || epoch != app.file_epoch
-                        || app.external_reported
+                    if epoch != app.file_epoch
+                        || app.pending_save.is_some()
+                        || app.external_reported == changed
                         || app.closing
                         || app.latest_open.is_some()
                     {
                         return false;
                     }
-                    app.external_reported = true;
+                    app.external_reported = changed;
+                    if changed.is_none() {
+                        return false;
+                    }
                     app.diagnostics
                         .log
                         .event("external_change_detected", json!({}));
                     true
                 });
                 if show {
-                    status("文件已在外部修改。按 F5 重新加载，或另存为保留当前内容。");
+                    external_change(epoch);
                 }
             }
             Response::NewWindow(result) => match result {
@@ -1399,7 +1552,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
             crate::repaint::control(app.window.preview);
         }
         app.file_epoch += 1;
-        app.external_reported = false;
+        app.external_reported = None;
         app.saving_old_revision = (!current).then_some(pending.snapshot);
         app.diagnostics.log.event(
             "save_completed",
@@ -1447,6 +1600,8 @@ fn close() {
             || app.appearance_pending.is_some()
             || app.recent_writes > 0
             || app.pdf_export.is_some()
+            || app.direct_save.is_some()
+            || app.workspace_busy
             || viewer::saving();
         if pending {
             unsafe {
@@ -1470,6 +1625,8 @@ fn close_when_idle() {
                 && app.appearance_pending.is_none()
                 && app.recent_writes == 0
                 && app.pdf_export.is_none()
+                && app.direct_save.is_none()
+                && !app.workspace_busy
                 && !viewer::saving()
         })
     });
@@ -1481,8 +1638,9 @@ fn close_when_idle() {
 pub fn finish_close() {
     if viewer::saving()
         || APP.with_borrow(|slot| {
-            slot.as_ref()
-                .is_some_and(|app| app.appearance_pending.is_some())
+            slot.as_ref().is_some_and(|app| {
+                app.direct_save.is_some() || app.workspace_busy || app.appearance_pending.is_some()
+            })
         })
     {
         return;
@@ -1591,7 +1749,10 @@ fn apply_appearance(
     let recolor = palette != appearance::current();
     let windows = [App::host(), appearance_window::window(), viewer::window()];
     // Retain the old frame before changing anything that a child can paint.
-    let frame = if recolor && cause != "startup" {
+    // A delayed profile can arrive after the first-frame deadline. It must
+    // retain the visible frame just like an interactive theme switch.
+    let visible = windows[0].is_some_and(|host| unsafe { IsWindowVisible(host).as_bool() });
+    let frame = if recolor && visible {
         crate::theme_frame::ThemeFrame::begin(windows, operation)
     } else {
         None
@@ -1762,8 +1923,63 @@ pub fn editor_scrolled() {
     };
     let line = editor::first_source_line(editor);
     let follow_line = editor::middle_source_line(editor);
+    let caret = editor::call(
+        editor,
+        editor::SCI_LINEFROMPOSITION,
+        editor::selection(editor).caret,
+        0,
+    ) as usize;
+    let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == editor;
     let moved = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        if focused
+            && app.caret_line != Some(caret)
+            && app.show_preview
+            && app.parsed_revision == Some(app.revision)
+            && !app.visible_rows.is_empty()
+        {
+            app.caret_line = Some(caret);
+            app.editor_line = line;
+            if app.preview_fits && app.preview_start == 0 {
+                return Some(false);
+            }
+            // Move only the preview. Wheel sync would move the editor back and
+            // cause a second SCN_UPDATEUI when crossing the guard band.
+            let row = app.visible_anchor(app.layout.row_at_line(caret));
+            let mut rank = app.visible_rows.partition_point(|&r| r < row);
+            let current = app.preview_rank();
+            let h = app.preview_height;
+            let mut y = -app.preview_offset;
+            if rank >= current {
+                for i in current..rank {
+                    y += app.preview_extent(i);
+                    if y > h {
+                        break;
+                    }
+                }
+            } else {
+                y = -1.;
+            }
+            if (h * 0.25..=h * 0.75).contains(&y) {
+                return Some(false);
+            }
+            let mut need = h * 0.5;
+            while rank > 0 && need > 0. {
+                rank -= 1;
+                need -= app.preview_extent(rank);
+            }
+            let offset = (-need).max(0.);
+            if app.preview_start == app.visible_rows[rank] && app.preview_offset == offset {
+                return Some(false);
+            }
+            app.preview_start = app.visible_rows[rank];
+            app.preview_offset = offset;
+            app.preview_frame = Frame::default();
+            app.diagnostics
+                .log
+                .event("caret_preview_follow", json!({"line":caret,"row":row}));
+            return Some(true);
+        }
         if app.editor_line == line {
             return None;
         }
@@ -1977,17 +2193,8 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
         if hit.link.is_some() {
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开链接"));
         }
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            screen.x,
-            screen.y,
-            None,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        command.0
+        viewer::append_save_items(menu);
+        crate::command_menu::context(menu, owner, screen)
     };
     if !APP.with_borrow(|slot| {
         slot.as_ref()
@@ -1996,6 +2203,26 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
         return;
     }
     match command {
+        801..=803 => APP.with_borrow_mut(|s| {
+            let Some(a) = s.as_mut() else { return };
+            if a.direct_load.is_some() || a.direct_save.is_some() {
+                return;
+            }
+            let op = a.operation();
+            a.direct_load = Some((
+                op,
+                viewer::save_choice(command).unwrap(),
+                a.revision,
+                a.image_epoch,
+            ));
+            let root = a
+                .saved
+                .as_ref()
+                .and_then(|f| f.path.parent())
+                .map(PathBuf::from);
+            let cached = a.originals.get(&hit.graphic);
+            a.worker.load_picture(op, hit.graphic, root, cached);
+        }),
         1 => open_picture(hit.graphic),
         3 => copy_picture(hit.graphic),
         2 => {
@@ -2603,4 +2830,145 @@ fn dialog_failure(code: u32) {
         }
     });
     status(&format!("无法打开文件对话框（{code:08X}）。"));
+}
+
+pub fn forget_recent(path: PathBuf) {
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut()
+            && let Some(root) = a.root.clone()
+        {
+            a.recent_writes += 1;
+            a.worker.perform(move |_| {
+                Response::RecentRemoved(
+                    path.clone(),
+                    crate::navigation::recent(&root, Some(path), true),
+                )
+            });
+        }
+    });
+}
+pub fn workspace_change(
+    root: PathBuf,
+    path: PathBuf,
+    dir: bool,
+    action: crate::navigation::Change,
+) {
+    let started = APP.with_borrow_mut(|s| {
+        let a = s.as_mut()?;
+        if a.workspace_busy || a.pending_save.is_some() || a.latest_open.is_some() || a.closing {
+            return None;
+        }
+        a.workspace_busy = true;
+        let active = a.saved.as_ref().map(|f| f.path.clone());
+        let op = a.operation();
+        a.worker.perform(move |log| {
+            let start = Instant::now();
+            log.event("workspace_change_started", json!({"operation":op}));
+            let result = crate::navigation::change(&root, &path, dir, action, active.as_deref())
+                .map_err(|e| Failure::at("workspace_change", e));
+            log.event(
+                "workspace_change_finished",
+                json!({"operation":op,"ok":result.is_ok(),"ms":start.elapsed().as_millis()}),
+            );
+            Response::WorkspaceChanged(root, result)
+        });
+        Some(())
+    });
+    if started.is_none() {
+        status("文件操作进行中，请稍后重试。");
+    }
+}
+fn external_change(epoch: u64) {
+    let Some((owner, auto)) = APP.with_borrow(|s| {
+        let a = s.as_ref()?;
+        let key = a.numbering().1?;
+        Some((
+            a.window.host,
+            *a.settings
+                .file_reload
+                .get(&key)
+                .unwrap_or(&a.settings.auto_reload),
+        ))
+    }) else {
+        return;
+    };
+    if dirty() {
+        status("磁盘文件已变化，已保留未保存编辑。请另存为或按 F5 处理。");
+        return;
+    }
+    if !auto
+        && unsafe {
+            MessageBoxW(
+                Some(owner),
+                w!("文件已在外部修改。重新加载磁盘内容？"),
+                w!("外部修改"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        } != IDYES
+    {
+        status("已保留当前内容，可按 F5 重新加载。");
+        return;
+    }
+    // Recheck after the nested dialog loop, then the load response also
+    // checks revision so typing while the disk read runs always wins.
+    if !dirty()
+        && APP.with_borrow(|s| {
+            s.as_ref().is_some_and(|a| {
+                a.file_epoch == epoch
+                    && !a.closing
+                    && a.latest_open.is_none()
+                    && a.pending_save.is_none()
+            })
+        })
+    {
+        reload()
+    }
+}
+pub fn configure_file(id: usize) {
+    let Some((owner, key, folder)) = APP.with_borrow(|s| {
+        let a = s.as_ref()?;
+        Some((a.window.host, a.numbering().1, a.settings.image_dir.clone()))
+    }) else {
+        return;
+    };
+    let mut changed = None;
+    if id == 810 {
+        let Some(value) = dialog::input(
+            owner,
+            "图片目录（相对文档，默认 ./img）",
+            &format!("./{folder}"),
+        ) else {
+            return;
+        };
+        changed = crate::navigation::relative_folder(&value);
+        if changed.is_none() {
+            status("请输入文档内的相对目录，例如 ./assets/img。");
+            return;
+        }
+    }
+    if id >= 813 && key.is_none() {
+        status("请先保存文档。");
+        return;
+    }
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            match id {
+                810 => a.settings.image_dir = changed.unwrap(),
+                811 | 812 => a.settings.auto_reload = id == 812,
+                813 => {
+                    a.settings.file_reload.remove(&key.unwrap());
+                }
+                814 | 815 => {
+                    a.settings.file_reload.insert(key.unwrap(), id == 815);
+                }
+                _ => return,
+            }
+            if id != 810 {
+                a.external_reported = None;
+            }
+            a.options_touched = true;
+            a.persist_settings();
+        }
+    });
+    status("文件设置已更新。");
 }

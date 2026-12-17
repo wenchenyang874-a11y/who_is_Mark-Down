@@ -118,7 +118,7 @@ fn decode(bytes: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn recent(root: &Path, opened: Option<PathBuf>) -> Result<Vec<PathBuf>, Failure> {
+pub fn recent(root: &Path, opened: Option<PathBuf>, remove: bool) -> Result<Vec<PathBuf>, Failure> {
     let root = settings::guard(root).map_err(|error| Failure::at("recent_root", error))?;
     let file = root.join("recent.json");
     let _lock = opened
@@ -130,11 +130,168 @@ pub fn recent(root: &Path, opened: Option<PathBuf>) -> Result<Vec<PathBuf>, Fail
     let mut files = before.as_deref().map(decode).unwrap_or_default();
     if let Some(path) = opened {
         files.retain(|existing| *existing != path);
-        files.insert(0, path);
+        if !remove {
+            files.insert(0, path);
+        }
         files.truncate(RECENT_LIMIT);
         let data: Vec<_> = files.iter().map(|entry| entry.to_string_lossy()).collect();
         let encoded = serde_json::to_vec(&data).expect("strings serialize as JSON");
         document::replace(&file, &encoded, before.as_deref(), |_| {})?;
     }
     Ok(files)
+}
+
+fn valid_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    !name.is_empty()
+        && !name.ends_with([' ', '.'])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+        })
+}
+pub fn relative_folder(value: &str) -> Option<String> {
+    let path = value.replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    path.split('/').all(valid_name).then(|| path.to_owned())
+}
+pub enum Change {
+    File(String),
+    Directory(String),
+    Rename(String),
+    Delete,
+}
+
+// Never accept a path from the name dialog. Recheck every component of a
+// previously enumerated path: a directory may now be a junction.
+pub fn change(
+    root: &Path,
+    path: &Path,
+    dir: bool,
+    action: Change,
+    active: Option<&Path>,
+) -> io::Result<()> {
+    let deny = || io::Error::from(io::ErrorKind::PermissionDenied);
+    if root.canonicalize()? != root {
+        return Err(deny());
+    }
+    let mut cursor = root.to_owned();
+    for part in path.strip_prefix(root).map_err(|_| deny())?.components() {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err(deny());
+        }
+        cursor.push(part);
+        if cursor.symlink_metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(deny());
+        }
+    }
+    if path.canonicalize()? != path || path.metadata()?.is_dir() != dir {
+        return Err(deny());
+    }
+    let child = |name: String| {
+        if valid_name(&name) {
+            Ok(path.join(name))
+        } else {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        }
+    };
+    match action {
+        Change::File(mut name) if dir => {
+            if name.is_empty() {
+                return Err(deny());
+            }
+            if !is_markdown(Path::new(&name)) {
+                name.push_str(".md");
+            }
+            fs::File::create_new(child(name)?)?;
+            Ok(())
+        }
+        Change::Directory(name) if dir => fs::create_dir(child(name)?),
+        _ if root == path || active.is_some_and(|a| a.starts_with(path)) => Err(deny()),
+        Change::Rename(name) if valid_name(&name) && (dir || is_markdown(Path::new(&name))) => {
+            use windows::{Win32::Storage::FileSystem::MoveFileW, core::PCWSTR};
+            // MoveFileW fails on collision, unlike std::fs::rename on Windows.
+            unsafe {
+                MoveFileW(
+                    PCWSTR(crate::wide(path.as_os_str()).as_ptr()),
+                    PCWSTR(crate::wide(path.with_file_name(name).as_os_str()).as_ptr()),
+                )
+            }
+            .map_err(|_| io::Error::last_os_error())
+        }
+        Change::Delete if dir => fs::remove_dir_all(path),
+        Change::Delete => fs::remove_file(path),
+        _ => Err(deny()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn workspace_boundaries_collisions_and_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for bad in [
+            "../x",
+            r"C:\files",
+            "a:stream",
+            "aux.txt",
+            "NUL",
+            r"\\server\folder",
+            "folder/..",
+            "a//b",
+            "a.",
+        ] {
+            assert!(relative_folder(bad).is_none(), "{bad}");
+        }
+        assert!(change(&root, &root, true, Change::Delete, None).is_err());
+        assert!(
+            change(
+                &root,
+                &root,
+                true,
+                Change::Directory("../other".into()),
+                None
+            )
+            .is_err()
+        );
+        change(&root, &root, true, Change::Directory("子目录".into()), None).unwrap();
+        let dir = root.join("子目录");
+        change(&root, &dir, true, Change::File("文档".into()), None).unwrap();
+        let doc = dir.join("文档.md");
+        fs::write(&doc, b"keep").unwrap();
+        let b = dir.join("b.md");
+        fs::write(&b, b"other").unwrap();
+        assert!(change(&root, &dir, true, Change::File("文档".into()), None).is_err());
+        assert!(change(&root, &doc, false, Change::Rename("b.md".into()), None).is_err());
+        assert!(change(&root, &dir, true, Change::Delete, Some(&doc)).is_err());
+        assert!(
+            change(
+                &root,
+                &doc,
+                false,
+                Change::Rename("c.md".into()),
+                Some(&doc)
+            )
+            .is_err()
+        );
+        change(&root, &b, false, Change::Rename("c.md".into()), Some(&doc)).unwrap();
+        assert_eq!(fs::read(dir.join("c.md")).unwrap(), b"other");
+        assert_eq!(fs::read(&doc).unwrap(), b"keep");
+        change(&root, &dir, true, Change::Delete, None).unwrap();
+        assert!(!dir.exists());
+    }
 }

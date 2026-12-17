@@ -373,6 +373,12 @@ pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
         CDDS_ITEMPREPAINT => {
             let tree = item.nmcd.hdr.hwndFrom;
+            // TVM_SETITEM can synchronously request custom paint while rebuilding
+            // a hidden recent tree. Its clipped DC cannot blend the icon or
+            // active marker. ShowWindow will paint the current model in full.
+            if !unsafe { IsWindowVisible(tree).as_bool() } {
+                return CDRF_SKIPDEFAULT;
+            }
             let row = HTREEITEM(item.nmcd.dwItemSpec as isize);
             let selected = item.nmcd.uItemState.0 & CDIS_SELECTED.0 != 0;
             let hover = HOT_ROW
@@ -583,6 +589,30 @@ unsafe extern "system" fn row_hover(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // Handle the release at its own client coordinates. Native NM_RCLICK
+            // depends on GetMessagePos and can lose empty-space clicks entirely.
+            WM_RBUTTONDOWN => return LRESULT(0),
+            WM_RBUTTONUP => {
+                let mut point = POINT {
+                    x: lparam.0 as i16 as i32,
+                    y: (lparam.0 >> 16) as i16 as i32,
+                };
+                let row = pointer_hit(tree, point).hItem;
+                if ClientToScreen(tree, &mut point).as_bool() {
+                    let action = STATE.with_borrow(|s| {
+                        let s = s.as_ref()?;
+                        if id(row) == 0 && tree == s.controls.workspace {
+                            Some(Action::Context(s.root.clone()?, s.root.clone(), true))
+                        } else {
+                            row_action(s, tree, row, NM_RCLICK)
+                        }
+                    });
+                    if let Some(Action::Context(path, root, dir)) = action {
+                        context(path, root, dir, point);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_MOUSEMOVE => {
                 let pt = POINT {
                     x: i32::from(lparam.0 as i16),
@@ -1192,7 +1222,7 @@ enum Action {
     Expand(PathBuf, u64, usize, PathBuf),
     Open(PathBuf, Option<PathBuf>),
     Jump(u64, usize),
-    Context(PathBuf, Option<PathBuf>),
+    Context(PathBuf, Option<PathBuf>, bool),
 }
 
 pub unsafe fn notification(raw: *mut NMHDR) {
@@ -1266,6 +1296,13 @@ pub unsafe fn notification(raw: *mut NMHDR) {
         } else {
             return None;
         };
+        if id(item) == 0 && tree == state.controls.workspace && header.code == NM_RCLICK {
+            return Some(Action::Context(
+                state.root.clone()?,
+                state.root.clone(),
+                true,
+            ));
+        }
         if id(item) == 0 {
             return None;
         }
@@ -1282,20 +1319,20 @@ fn row_action(state: &Sidebar, tree: HWND, item: HTREEITEM, code: u32) -> Option
     if tree == state.controls.recent && code != NM_DBLCLK {
         let path = state.recent_nodes.get(&id(item))?.clone();
         return Some(if code == NM_RCLICK {
-            Action::Context(path, None)
+            Action::Context(path, None, false)
         } else {
             Action::Open(path, None)
         });
     }
     if tree == state.controls.workspace && code != NM_CLICK {
         let item = state.workspace_nodes.get(&id(item))?;
-        if item.directory {
+        if item.directory && code != NM_RCLICK {
             return None;
         }
         let path = item.path.clone();
         let root = state.root.clone();
         return Some(if code == NM_RCLICK {
-            Action::Context(path, root)
+            Action::Context(path, root, item.directory)
         } else {
             Action::Open(path, root)
         });
@@ -1310,38 +1347,140 @@ fn perform_action(action: Option<Action>) {
         }
         Some(Action::Open(path, boundary)) => app::request(Intent::Open(path, boundary)),
         Some(Action::Jump(revision, line)) => app::navigate_heading(revision, line),
-        Some(Action::Context(path, boundary)) => context(path, boundary),
+        Some(Action::Context(path, boundary, dir)) => {
+            context(path, boundary, dir, message_position())
+        }
         None => (),
     }
 }
 
-fn context(path: PathBuf, boundary: Option<PathBuf>) {
+pub fn refresh_workspace(root: PathBuf) {
+    if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.root.as_ref() == Some(&root))) {
+        start_workspace(root)
+    }
+}
+pub fn forget(path: &Path) {
+    STATE.with_borrow_mut(|s| {
+        if let Some(s) = s.as_mut() {
+            s.recent.retain(|p| p != path);
+            s.rebuild_recent();
+        }
+    })
+}
+fn context(path: PathBuf, boundary: Option<PathBuf>, dir: bool, location: POINT) {
+    use crate::{dialog::input, navigation::Change};
+    use windows::core::PCWSTR;
     let Some(owner) = app::App::host() else {
         return;
     };
-    unsafe {
+    let id = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开"));
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("在新窗口中打开"));
-        let location = message_position();
-        let selected = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            location.x,
-            location.y,
-            None,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        match selected.0 {
-            1 => app::request(Intent::Open(path, boundary)),
-            2 => app::new_window(Some(path), boundary),
-            _ => (),
+        let add = |id, label| {
+            let _ = AppendMenuW(menu, MF_STRING, id, label);
+        };
+        if !dir {
+            add(1, w!("打开"));
+            add(2, w!("在新窗口中打开"));
         }
+        add(3, w!("在资源管理器中定位"));
+        add(4, w!("复制完整路径"));
+        add(5, w!("复制所在目录"));
+        add(6, w!("复制名称"));
+        if let Some(root) = &boundary {
+            add(7, w!("新建 Markdown 文件…"));
+            add(8, w!("新建文件夹…"));
+            if root != &path {
+                add(9, w!("重命名…"));
+                add(10, w!("删除…"));
+            }
+            add(11, w!("刷新工作区"));
+        } else {
+            add(12, w!("从最近记录移除"));
+        }
+        crate::command_menu::context(menu, owner, location)
+    };
+    let display = |p: &Path| {
+        let s = p.to_string_lossy();
+        s.strip_prefix(r"\\?\UNC\")
+            .map(|v| format!(r"\\{v}"))
+            .unwrap_or_else(|| s.trim_start_matches(r"\\?\").to_owned())
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match id {
+        1 => app::request(Intent::Open(path, boundary)),
+        2 => app::new_window(Some(path), boundary),
+        3 => {
+            let Ok(system) = std::env::var("SystemRoot") else {
+                return;
+            };
+            if std::process::Command::new(Path::new(&system).join("explorer.exe"))
+                .arg("/select,")
+                .arg(display(&path))
+                .spawn()
+                .is_err()
+            {
+                app::status("无法打开资源管理器。");
+            }
+        }
+        4..=6 => {
+            let text = match id {
+                4 => display(&path),
+                5 => display(path.parent().unwrap_or(&path)),
+                _ => name.into_owned(),
+            };
+            app::status(if crate::preview_actions::copy_text(owner, &text).is_ok() {
+                "已复制。"
+            } else {
+                "无法访问剪贴板。"
+            });
+        }
+        12 => app::forget_recent(path),
+        7..=11 => {
+            let Some(root) = boundary else { return };
+            if id == 11 {
+                return refresh_workspace(root);
+            }
+            let action = match id {
+                7 => input(owner, "新建 Markdown 文件", "未命名.md").map(Change::File),
+                8 => input(owner, "新建文件夹", "新建文件夹").map(Change::Directory),
+                9 => input(owner, "重命名", &name).map(Change::Rename),
+                _ => {
+                    let what = if dir {
+                        "文件夹及其全部内容（包括未显示的文件）"
+                    } else {
+                        "文件"
+                    };
+                    let question = wide(
+                        format!(
+                            "确定永久删除以下{what}？\n\n{}\n\n此操作无法撤销。",
+                            display(&path)
+                        )
+                        .as_ref(),
+                    );
+                    (unsafe {
+                        MessageBoxW(
+                            Some(owner),
+                            PCWSTR(question.as_ptr()),
+                            w!("确认删除"),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                        )
+                    } == IDYES)
+                        .then_some(Change::Delete)
+                }
+            };
+            if let Some(action) = action {
+                if id <= 8 && !dir {
+                    if let Some(parent) = path.parent() {
+                        app::workspace_change(root, parent.to_owned(), true, action)
+                    }
+                } else {
+                    app::workspace_change(root, path, dir, action)
+                }
+            }
+        }
+        _ => (),
     }
 }
-
 fn message_position() -> POINT {
     let value = unsafe { GetMessagePos() };
     POINT {

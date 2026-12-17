@@ -59,7 +59,9 @@ pub enum Response {
     WorkspaceRoot(u64, Result<crate::navigation::Listing, Failure>),
     WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
     Recent(bool, Result<Vec<PathBuf>, Failure>),
-    ExternalCheck(u64, bool),
+    WorkspaceChanged(PathBuf, Result<(), Failure>),
+    RecentRemoved(PathBuf, Result<Vec<PathBuf>, Failure>),
+    ExternalCheck(u64, Option<u64>),
     NewWindow(Result<(), Failure>),
 }
 
@@ -163,15 +165,19 @@ impl Worker {
         revision: u64,
         selection: crate::editing::Selection,
         doc: PathBuf,
-        path: PathBuf,
+        path: images::Import,
+        folder: String,
     ) {
-        self.perform(move|log|{
- let t=Instant::now();
- log.event("image_import_started",json!({"operation":operation}));
- let result=images::import_image(&doc,&path);
- log.event("image_import_finished",json!({"operation":operation,"success":result.is_ok(),"ms":t.elapsed().as_secs_f64()*1000.0}));
- Response::ImageImported(revision,selection,doc,result)
- });
+        self.perform(move |log| {
+            let t=Instant::now();
+            log.event("image_import_started",json!({"operation":operation}));
+            let result=images::import_image(&doc,path,&folder);
+            log.event(
+                "image_import_finished",
+                json!({"operation":operation,"success":result.is_ok(),"ms":t.elapsed().as_secs_f64()*1000.0}),
+            );
+            Response::ImageImported(revision,selection,doc,result)
+        });
     }
     pub fn open(&self, operation: u64, path: PathBuf, boundary: Option<PathBuf>) {
         self.perform(move |log| {
@@ -197,7 +203,10 @@ impl Worker {
 
     pub fn recent(&self, root: PathBuf, opened: Option<PathBuf>) {
         self.perform(move |_| {
-            Response::Recent(opened.is_some(), crate::navigation::recent(&root, opened))
+            Response::Recent(
+                opened.is_some(),
+                crate::navigation::recent(&root, opened, false),
+            )
         });
     }
 
@@ -417,7 +426,7 @@ impl Worker {
         });
     }
 
-    fn perform(&self, task: impl FnOnce(Log) -> Response + Send + 'static) {
+    pub(crate) fn perform(&self, task: impl FnOnce(Log) -> Response + Send + 'static) {
         let completion = self.completion.clone();
         let log = self.log.clone();
         thread::spawn(move || completion.send(task(log)));

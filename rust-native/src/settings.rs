@@ -65,6 +65,9 @@ pub struct Settings {
     pub sidebar_visible: bool,
     pub formats: bool,
     pub number_style: u8,
+    pub image_dir: String,
+    pub auto_reload: bool,
+    pub file_reload: std::collections::BTreeMap<String, bool>,
     pub file_styles: std::collections::BTreeMap<String, u8>,
     pub sidebar_width: i32,
     pub picture_window: PictureWindow,
@@ -112,6 +115,9 @@ impl Default for Settings {
             sidebar: SidebarMode::Recent,
             sidebar_visible: true,
             formats: true,
+            image_dir: "img".into(),
+            auto_reload: false,
+            file_reload: Default::default(),
             number_style: 0,
             file_styles: Default::default(),
             sidebar_width: SIDEBAR_DEFAULT,
@@ -213,6 +219,12 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
         },
         sidebar_visible: value["sidebar_visible"].as_bool().unwrap_or(true),
         formats: value["formats"].as_bool().unwrap_or(true),
+        image_dir: value["image_dir"]
+            .as_str()
+            .and_then(crate::navigation::relative_folder)
+            .unwrap_or_else(|| "img".into()),
+        auto_reload: value["auto_reload"].as_bool().unwrap_or(false),
+        file_reload: serde_json::from_value(value["file_reload"].clone()).unwrap_or_default(),
         file_styles: value["file_styles"]
             .as_object()
             .into_iter()
@@ -270,6 +282,25 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.formats != previous.formats {
         combined.formats = changed.formats;
     }
+    if changed.image_dir != previous.image_dir {
+        combined.image_dir = changed.image_dir;
+    }
+    if changed.auto_reload != previous.auto_reload {
+        combined.auto_reload = changed.auto_reload;
+    }
+    for key in previous
+        .file_reload
+        .keys()
+        .chain(changed.file_reload.keys())
+    {
+        if previous.file_reload.get(key) != changed.file_reload.get(key) {
+            if let Some(v) = changed.file_reload.get(key) {
+                combined.file_reload.insert(key.clone(), *v);
+            } else {
+                combined.file_reload.remove(key);
+            }
+        }
+    }
     if changed.number_style != previous.number_style {
         combined.number_style = changed.number_style;
     }
@@ -293,7 +324,7 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     let picture = combined.picture_window;
     let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
         "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
-        "file_styles":combined.file_styles,"formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
+        "image_dir":combined.image_dir,"auto_reload":combined.auto_reload,"file_reload":combined.file_reload,"file_styles":combined.file_styles,"formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
             "width": picture.width, "height": picture.height, "maximized": picture.maximized,
         }}).to_string();
     document::replace(&destination, encoded.as_bytes(), bytes.as_deref(), |_| {})

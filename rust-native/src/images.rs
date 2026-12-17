@@ -21,7 +21,7 @@ use windows::Win32::{
 
 use crate::{document::Failure, engines::Engines};
 
-const MAX_INPUT: usize = 16 * 1024 * 1024;
+const MAX_INPUT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Pixels {
@@ -119,6 +119,7 @@ pub struct Picture {
 pub enum SaveFormat {
     Original,
     Png,
+    Html,
 }
 
 pub fn save_picture(
@@ -130,6 +131,7 @@ pub fn save_picture(
     let expected = match format {
         SaveFormat::Original => picture.extension,
         SaveFormat::Png => Some("png"),
+        SaveFormat::Html => Some("html"),
     };
     let extension = target.extension().and_then(|value| value.to_str());
     let correct_extension = expected.zip(extension).is_some_and(|(expected, actual)| {
@@ -158,11 +160,23 @@ pub fn save_picture(
     stage("encode");
     let bytes = match format {
         SaveFormat::Original => Cow::Borrowed(picture.original.bytes.as_slice()),
+        SaveFormat::Html => {
+            // Embed decoded pixels only. Never inline untrusted SVG markup,
+            // scripts, remote URLs or the absolute source path.
+            let png = encode_png(picture.pixels.clone()).ok_or_else(decode_error)?;
+            Cow::Owned(format!(r#"<!doctype html><meta charset="utf-8"><title>WIMD</title><style>body{{margin:0;display:grid;min-height:100vh;place-items:center;background:#222}}img{{max-width:100%;height:auto}}</style><img alt="WIMD" src="data:image/png;base64,{}">"#,STANDARD.encode(png)).into_bytes())
+        }
         SaveFormat::Png => Cow::Owned(
             encode_png(picture.pixels.clone())
                 .ok_or_else(|| Failure::at("picture_encode", io::ErrorKind::InvalidData.into()))?,
         ),
     };
+    if bytes.len() > MAX_INPUT {
+        return Err(Failure::at(
+            "picture_size",
+            io::ErrorKind::FileTooLarge.into(),
+        ));
+    }
     crate::document::replace(target, &bytes, existing.as_deref(), stage)
 }
 
@@ -180,7 +194,8 @@ enum Decode {
 }
 
 pub fn background(path: &Path) -> Result<(Vec<u8>, Pixels), Failure> {
-    let bytes = bounded_file(path).map_err(|error| Failure::at("background_read", error))?;
+    let bytes = bounded_file_with_limit(path, 16 * 1024 * 1024)
+        .map_err(|error| Failure::at("background_read", error))?;
     let loader = Loader::new(None, Path::new("."))?;
     let pixels = loader
         .factory
@@ -369,9 +384,87 @@ pub fn resolve_relative(root: &Path, destination: &str) -> Option<PathBuf> {
 
 // A fresh name prevents collisions. A stale completion drops the temporary
 // file instead of inserting a link into a different document.
-pub fn import_image(doc: &Path, source: &Path) -> io::Result<(tempfile::TempPath, String)> {
+pub enum Import {
+    File(PathBuf),
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+fn dib_png(data: &[u8]) -> Option<Vec<u8>> {
+    let word = |i: usize| Some(u16::from_le_bytes(data.get(i..i + 2)?.try_into().ok()?));
+    let int = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?));
+    let header = int(0)? as usize;
+    let width = int(4)?;
+    let signed = int(8)? as i32;
+    let height = signed.unsigned_abs();
+    let bits = word(14)?;
+    let encoding = int(16)?;
+    if !matches!(header, 40 | 108 | 124)
+        || word(12)? != 1
+        || !matches!(bits, 24 | 32)
+        || !matches!(encoding, 0 | 3)
+        || width == 0
+        || height == 0
+        || width.max(height) > 8192
+        || int(32)? != 0
+    {
+        return None;
+    }
+    if encoding == 3
+        && (bits != 32 || int(40)? != 0xff0000 || int(44)? != 0xff00 || int(48)? != 0xff)
+    {
+        return None;
+    }
+    let alpha = encoding == 3 && header >= 108 && int(52)? == 0xff000000;
+    let offset = header + if header == 40 && encoding == 3 { 12 } else { 0 };
+    let bpp = usize::from(bits / 8);
+    let stride = (width as usize * bpp).next_multiple_of(4);
+    let rows = data.get(offset..offset + stride * height as usize)?;
+    let mut values = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let i = if signed < 0 { y } else { height - 1 - y } as usize * stride;
+        for p in rows[i..i + width as usize * bpp].chunks_exact(bpp) {
+            let a = if alpha { p[3] } else { 255 };
+            values.extend(
+                p[..3]
+                    .iter()
+                    .map(|c| ((u16::from(*c) * u16::from(a) + 127) / 255) as u8),
+            );
+            values.push(a);
+        }
+    }
+    encode_png(Pixels {
+        width,
+        height,
+        values,
+        natural_width: width as f32,
+        natural_height: height as f32,
+    })
+}
+
+pub fn import_image(
+    doc: &Path,
+    input: Import,
+    folder: &str,
+) -> io::Result<(tempfile::TempPath, String)> {
     use std::io::Write;
-    let bytes = bounded_file(source)?;
+    let (source, bytes) = match input {
+        Import::File(path) => {
+            let bytes = bounded_file(&path)?;
+            (path, bytes)
+        }
+        Import::Png(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+            (PathBuf::from("截图"), bytes)
+        }
+        Import::Dib(data) => (
+            PathBuf::from("截图"),
+            dib_png(&data).ok_or(io::ErrorKind::InvalidData)?,
+        ),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    if bytes.len() > MAX_INPUT {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     // Verify the actual format and pixel bounds before creating a file.
     let xml = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     let ext = if xml.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'<') {
@@ -392,15 +485,19 @@ pub fn import_image(doc: &Path, source: &Path) -> io::Result<(tempfile::TempPath
         .parent()
         .ok_or(io::ErrorKind::InvalidInput)?
         .canonicalize()?;
-    let dir = root.join("img");
-    if let Err(e) = std::fs::create_dir(&dir)
-        && e.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
-    }
-    let dir = dir.canonicalize()?;
-    if dir.parent() != Some(root.as_path()) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    use std::os::windows::fs::MetadataExt;
+    let folder = crate::navigation::relative_folder(folder).ok_or(io::ErrorKind::InvalidInput)?;
+    let mut dir = root.clone();
+    for part in folder.split('/') {
+        dir.push(part);
+        if let Err(e) = std::fs::create_dir(&dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        if dir.symlink_metadata()?.file_attributes() & 0x400 != 0 || dir.canonicalize()? != dir {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
     let mut out = tempfile::Builder::new()
         .prefix("image-")
@@ -416,7 +513,14 @@ pub fn import_image(doc: &Path, source: &Path) -> io::Result<(tempfile::TempPath
         .replace('[', "\\[")
         .replace(']', "\\]");
     let name = out.path().file_name().unwrap().to_string_lossy();
-    let text = format!("![{alt}](./img/{name})");
+    let encoded = folder
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('(', "%28")
+        .replace(')', "%29")
+        .replace('&', "%26");
+    let text = format!("![{alt}](./{encoded}/{name})");
     Ok((out.into_temp_path(), text))
 }
 
@@ -606,6 +710,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screenshot_dib_folder_and_stale_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doc = tmp.path().join("a.md");
+        let dib = crate::preview_actions::picture_dib(Pixels {
+            width: 1,
+            height: 1,
+            values: vec![1, 2, 3, 255],
+            natural_width: 1.,
+            natural_height: 1.,
+        });
+        assert!(dib_png(&dib[..124]).is_none());
+        let (file, link) = import_image(&doc, Import::Dib(dib), "./素材/图 #1").unwrap();
+        assert!(link.starts_with("![截图](./素材/图%20%231/"));
+        let path = file.to_path_buf();
+        assert!(path.is_file());
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(import_image(&doc, Import::Png(bytes.clone()), "../bad").is_err());
+        let (second, _) = import_image(&doc, Import::Png(bytes), "img").unwrap();
+        assert!(second.is_file());
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn picture_save_protects_source_and_changed_destination() {
         let work = tempfile::tempdir().unwrap();
         let source = work.path().join("source.png");
@@ -623,6 +751,12 @@ mod tests {
         let picture = loader
             .load_picture(&Graphic::Image("source.png".into()), None, |_| {})
             .unwrap();
+        let html = work.path().join("test.html");
+        save_picture(&picture, SaveFormat::Html, &html, |_| {}).unwrap();
+        let body = std::fs::read_to_string(&html).unwrap();
+        assert!(body.contains(&format!("data:image/png;base64,{}", STANDARD.encode(&png))));
+        assert!(!body.contains("source.png"));
+        std::fs::remove_file(html).unwrap();
         let denied = save_picture(&picture, SaveFormat::Png, &source, |_| {}).unwrap_err();
         assert_eq!(denied.phase, "picture_target");
 

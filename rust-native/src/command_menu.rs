@@ -43,6 +43,40 @@ pub fn popup_ready(window: HWND) {
 }
 
 pub fn style(menu: HMENU) -> Result<()> {
+    decorate(menu, true)
+}
+
+pub fn context(menu: HMENU, owner: HWND, point: POINT) -> i32 {
+    unsafe {
+        let _ = SetMenuInfo(
+            menu,
+            &MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND,
+                hbrBack: appearance::brush(false),
+                ..Default::default()
+            },
+        );
+        let selected = if decorate(menu, false).is_ok() {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                None,
+                owner,
+                None,
+            )
+            .0
+        } else {
+            0
+        };
+        let _ = DestroyMenu(menu);
+        selected
+    }
+}
+
+fn decorate(menu: HMENU, top: bool) -> Result<()> {
     fn visit(menu: HMENU, root: bool) -> Result<()> {
         unsafe {
             // Keep MIIM_STRING intact for screen readers and keyboard mnemonics.
@@ -94,7 +128,7 @@ pub fn style(menu: HMENU) -> Result<()> {
         }
         Ok(())
     }
-    visit(menu, true)
+    visit(menu, top)
 }
 
 pub fn refresh(menu: HMENU) {
@@ -115,6 +149,33 @@ pub fn refresh(menu: HMENU) {
                 ..Default::default()
             },
         );
+        let file = GetSubMenu(menu, 0);
+        let policies = GetSubMenu(file, GetMenuItemCount(Some(file)) - 3);
+        APP.with_borrow(|slot| {
+            if let Some(a) = slot.as_ref() {
+                let key = a.numbering().1;
+                let local = key
+                    .as_ref()
+                    .and_then(|k| a.settings.file_reload.get(k))
+                    .copied();
+                for (id, on) in [
+                    (811, !a.settings.auto_reload),
+                    (812, a.settings.auto_reload),
+                    (813, local.is_none()),
+                    (814, local == Some(false)),
+                    (815, local == Some(true)),
+                ] {
+                    CheckMenuItem(policies, id, if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                    if id >= 813 {
+                        let _ = EnableMenuItem(
+                            policies,
+                            id,
+                            if key.is_some() { MF_ENABLED } else { MF_GRAYED },
+                        );
+                    }
+                }
+            }
+        });
         let view = GetSubMenu(menu, 2);
         let panes = GetSubMenu(view, GetMenuItemCount(Some(view)) - 1);
         for (parent, id, on) in [

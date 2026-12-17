@@ -26,11 +26,17 @@ pub struct FileVersion {
 }
 
 impl FileVersion {
-    pub fn changed_on_disk(&self) -> bool {
-        match read_existing(&self.path) {
-            Ok(bytes) => bytes.as_deref() != Some(self.bytes.as_ref()),
-            Err(_) => false,
+    // Suppress repeat prompts for the same bytes only. The fingerprint is
+    // never logged and never authorizes a write (save compares actual bytes).
+    pub fn changed_on_disk(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let bytes = read_existing(&self.path).ok()?;
+        if bytes.as_deref() == Some(self.bytes.as_ref()) {
+            return None;
         }
+        let mut h = DefaultHasher::new();
+        bytes.hash(&mut h);
+        Some(h.finish())
     }
 }
 

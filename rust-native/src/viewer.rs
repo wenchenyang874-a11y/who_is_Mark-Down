@@ -468,6 +468,7 @@ fn save(format: SaveFormat) {
         let extension = match format {
             SaveFormat::Original => picture.extension?,
             SaveFormat::Png => "png",
+            SaveFormat::Html => "html",
         };
         Some((viewer.window, viewer.operation, picture, extension))
     });
@@ -481,6 +482,7 @@ fn save(format: SaveFormat) {
                 let format = match format {
                     SaveFormat::Original => "original",
                     SaveFormat::Png => "png",
+                    SaveFormat::Html => "html",
                 };
                 app::log_event(
                     "picture_save_requested",
@@ -1071,6 +1073,20 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_MEASUREITEM
+                if wparam.0 == 0
+                    && lparam.0 != 0
+                    && crate::command_menu::measure(window, &mut *(lparam.0 as *mut _)) =>
+            {
+                return LRESULT(1);
+            }
+            WM_DRAWITEM
+                if wparam.0 == 0
+                    && lparam.0 != 0
+                    && crate::command_menu::draw(window, &*(lparam.0 as *const _)) =>
+            {
+                return LRESULT(1);
+            }
             WM_DRAWITEM => return appearance::paint_button(lparam),
             WM_ERASEBKGND => {
                 let area = client(window);
@@ -1143,6 +1159,19 @@ unsafe extern "system" fn canvas_proc(
     unsafe {
         match message {
             WM_ERASEBKGND => return LRESULT(1),
+            WM_CONTEXTMENU => {
+                if let Some(owner) = self::window()
+                    && let Ok(menu) = CreatePopupMenu()
+                {
+                    append_save_items(menu);
+                    if let Some(format) =
+                        save_choice(crate::command_menu::context(menu, owner, point(lparam)))
+                    {
+                        save(format);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_PAINT => paint(window),
             WM_SIZE => change_view(|view, image, area| {
                 if view.fit {
@@ -1358,6 +1387,22 @@ impl Surface {
                 palette,
             })
         }
+    }
+}
+
+pub fn append_save_items(menu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING, 801, w!("另存原图…"));
+        let _ = AppendMenuW(menu, MF_STRING, 802, w!("另存为 PNG…"));
+        let _ = AppendMenuW(menu, MF_STRING, 803, w!("另存为 HTML…"));
+    }
+}
+pub fn save_choice(id: i32) -> Option<SaveFormat> {
+    match id {
+        801 => Some(SaveFormat::Original),
+        802 => Some(SaveFormat::Png),
+        803 => Some(SaveFormat::Html),
+        _ => None,
     }
 }
 

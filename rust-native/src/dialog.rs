@@ -118,3 +118,92 @@ pub fn folder(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
         result
     }
 }
+
+// Use the dialog manager for modal keyboard routing (Enter/Escape/Tab).
+// The stack buffer remains live until DialogBoxIndirectParamW returns.
+pub fn input(owner: HWND, title: &str, initial: &str) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::*,
+    };
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> isize {
+        use crate::appearance;
+        use windows::Win32::Graphics::Gdi::HDC;
+        unsafe {
+            match m {
+                WM_CTLCOLORDLG => appearance::brush(false).0 as isize,
+                WM_CTLCOLOREDIT => appearance::control_color(HDC(w.0 as *mut _), true).0,
+                WM_CTLCOLORBTN => appearance::button_background().0,
+                WM_DRAWITEM => appearance::paint_button(l).0,
+                WM_INITDIALOG => {
+                    appearance::window_frame(h);
+                    for n in [1, 2] {
+                        if let Ok(btn) = GetDlgItem(Some(h), n) {
+                            appearance::initialize_child(btn, appearance::BUTTON);
+                        }
+                    }
+                    SetWindowLongPtrW(h, GWLP_USERDATA, l.0);
+                    let _ = SetDlgItemTextW(h, 100, PCWSTR(l.0 as *const u16));
+                    SendDlgItemMessageW(h, 100, 0xc5, WPARAM(255), LPARAM(0));
+                    1
+                }
+                WM_COMMAND if matches!(w.0 & 65535, 1 | 2) => {
+                    let id = w.0 & 65535;
+                    if id == 1 {
+                        let buf = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut u16;
+                        GetDlgItemTextW(h, 100, std::slice::from_raw_parts_mut(buf, 256));
+                    }
+                    let _ = EndDialog(h, id as isize);
+                    1
+                }
+                _ => 0,
+            }
+        }
+    }
+    // Standard DLGTEMPLATE followed by DWORD-aligned DLGITEMTEMPLATEs.
+    let mut t: Vec<u16> = vec![0x08c0, 0x80c8, 0, 0, 3, 0, 0, 242, 59, 0, 0];
+    t.extend(title.encode_utf16().chain([0, 9]));
+    t.extend("Microsoft YaHei UI".encode_utf16().chain([0]));
+    for (x, y, width, id, class, flags, label) in [
+        (9, 9, 224, 100, 0x81, 0x0080, ""),
+        (123, 34, 52, 1, 0x80, 11, "确定"),
+        (181, 34, 52, 2, 0x80, 11, "取消"),
+    ] {
+        if !t.len().is_multiple_of(2) {
+            t.push(0);
+        }
+        t.extend([
+            flags,
+            if id == 100 { 0x5081 } else { 0x5001 },
+            0,
+            0,
+            x,
+            y,
+            width,
+            16,
+            id,
+            0xffff,
+            class,
+        ]);
+        t.extend(label.encode_utf16().chain([0, 0]));
+    }
+    let mut data = vec![0u32; t.len().div_ceil(2)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(t.as_ptr(), data.as_mut_ptr().cast(), t.len());
+    }
+    let mut buf = [0u16; 256];
+    for (unit, c) in buf[..255].iter_mut().zip(initial.encode_utf16()) {
+        *unit = c;
+    }
+    let result = unsafe {
+        DialogBoxIndirectParamW(
+            None,
+            data.as_ptr().cast(),
+            Some(owner),
+            Some(proc),
+            LPARAM(buf.as_mut_ptr() as isize),
+        )
+    };
+    (result == 1)
+        .then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|v| *v == 0).unwrap_or(255)]))
+}

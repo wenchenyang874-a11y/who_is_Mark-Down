@@ -123,6 +123,53 @@ pub fn launch_link(owner: HWND, uri: &str) -> std::result::Result<(), isize> {
     if result > 32 { Ok(()) } else { Err(result) }
 }
 
+// Copy the owned bytes before closing the clipboard. Decoding, validating
+// and writing all happen on the import worker, never under the clipboard lock.
+pub fn pasted_image(owner: HWND) -> Option<crate::images::Import> {
+    use crate::images::Import;
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{DataExchange::*, Memory::GlobalSize, Ole::CF_DIB},
+    };
+    unsafe {
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        if IsClipboardFormatAvailable(CF_UNICODETEXT.0.into()).is_ok() {
+            return None;
+        }
+        let formats = [png, CF_DIBV5.0.into(), CF_DIB.0.into()];
+        if !formats
+            .iter()
+            .any(|f| *f != 0 && IsClipboardFormatAvailable(*f).is_ok())
+        {
+            return None;
+        }
+        OpenClipboard(Some(owner)).ok()?;
+        let value = formats.into_iter().filter(|id| *id != 0).find_map(|id| {
+            let mem = HGLOBAL(GetClipboardData(id).ok()?.0);
+            let size = GlobalSize(mem);
+            if size == 0 || size > 32 * 1024 * 1024 {
+                return None;
+            }
+            let ptr = GlobalLock(mem).cast::<u8>();
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+            let _ = GlobalUnlock(mem);
+            if id == png && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return None;
+            }
+            Some(if id == png {
+                Import::Png(bytes)
+            } else {
+                Import::Dib(bytes)
+            })
+        });
+        let _ = CloseClipboard();
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

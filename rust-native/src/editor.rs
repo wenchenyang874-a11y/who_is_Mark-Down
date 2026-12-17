@@ -37,7 +37,7 @@ const SCI_SETIMEINTERACTION: u32 = 2678;
 const SCI_EMPTYUNDOBUFFER: u32 = 2175;
 const SCI_SETMARGINS: u32 = 2252;
 const SCI_GETEOLMODE: u32 = 2030;
-const SCI_LINEFROMPOSITION: u32 = 2166;
+pub const SCI_LINEFROMPOSITION: u32 = 2166;
 const SCI_POSITIONFROMLINE: u32 = 2167;
 const SCI_LINELENGTH: u32 = 2350;
 const SCI_GETLINE: u32 = 2153;
@@ -288,6 +288,13 @@ pub fn enter_list(editor: HWND) -> bool {
         _ => "\n",
     };
     let Some(mut edit) = crate::editing::list_enter(value, sel.caret - start, eol, |indent| {
+        // Only trust the index for the exact snapshot. Typing can outrun parsing.
+        if let Some(found) = crate::app::APP.with_borrow(|slot| {
+            let app = slot.as_ref()?;
+            (app.parsed_revision == Some(app.revision)).then(|| app.layout.is_list_line(line))
+        }) {
+            return found;
+        }
         // Ordinary Enter never copies the document. Only a candidate marker
         // needs preceding block context; later lines cannot close an open fence here.
         let end = start + value.len();

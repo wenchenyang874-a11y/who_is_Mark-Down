@@ -83,6 +83,7 @@ pub struct Block {
 /// renderer's job; navigation uses this ordered source index in every view.
 #[derive(Default)]
 pub struct Layout {
+    list_lines: Vec<usize>,
     blocks: Vec<Block>,
     headings: Vec<Heading>,
     anchors: Vec<usize>,
@@ -121,13 +122,28 @@ impl Layout {
                 .anchor
                 .cmp(&document.headings[right].anchor)
         });
+        fn collect(nodes: &[crate::Node], lines: &mut Vec<usize>) {
+            for node in nodes {
+                if matches!(node.kind, NodeKind::ListItem) {
+                    lines.push(node.source.start_line);
+                }
+                collect(&node.children, lines);
+            }
+        }
+        let mut list_lines = Vec::new();
+        collect(&document.nodes, &mut list_lines);
         Self {
+            list_lines,
             blocks,
             headings: document.headings.clone(),
             anchors,
             heading_ends,
             footnotes,
         }
+    }
+
+    pub fn is_list_line(&self, line: usize) -> bool {
+        self.list_lines.binary_search(&line).is_ok()
     }
 
     pub fn blocks(&self) -> &[Block] {
