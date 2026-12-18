@@ -668,6 +668,7 @@ pub enum Icon {
     Check,
     Edit,
     Help,
+    Keyboard,
 }
 
 impl Icon {
@@ -697,6 +698,7 @@ impl Icon {
             Self::Check => 21,
             Self::Edit => 22,
             Self::Help => 23,
+            Self::Keyboard => 24,
         }
     }
 
@@ -723,6 +725,9 @@ impl Icon {
             }
             Self::Edit => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M3 17L4 13L14 3Q15 2 16 3L17 4Q18 5 17 6L7 16Z M12.5 4.5L15.5 7.5" stroke="black" stroke-width="1.5" stroke-linejoin="round" fill="none"/></svg>"#
+            }
+            Self::Keyboard => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round"><rect x="1.5" y="4" width="17" height="12" rx="2"/><path d="M5 7.5h.2m3 0h.2m3 0h.2m3 0h.2M5 10.2h.2m3 0h.2m3 0h.2m3 0h.2M7 13h6"/></g></svg>"#
             }
             Self::Help => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g stroke="black" stroke-width="1.5" fill="none" stroke-linecap="round"><circle cx="10" cy="10" r="8"/><path d="M7.6 7.8C7.7 4.4 13.6 4.7 12.3 8.4C12 9.4 10 9.6 10 11.6M10 14v.2"/></g></svg>"#
@@ -1104,6 +1109,7 @@ mod tests {
             Icon::Check,
             Icon::Edit,
             Icon::Help,
+            Icon::Keyboard,
         ] {
             for size in [16, 20, 24] {
                 let coverage = render_icon(icon, size).expect("icon renders");

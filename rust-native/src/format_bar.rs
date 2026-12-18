@@ -153,20 +153,37 @@ impl Bar {
     }
 }
 
-pub fn shortcut(key: usize, shift: bool) -> Option<usize> {
-    let i = match (key, shift) {
-        (0x31..=0x36, false) => key - 0x31,
-        (0x45, false) => 10,
-        (0x4b, false) => 12,
-        (0x39, true) => 9,
-        (0x4b, true) => 11,
-        (0x49, true) => 13,
-        (0x38, true) => 14,
-        (0x37, true) => 15,
-        (0x4c, true) => 17,
-        _ => return None,
+fn label_for(index: usize, bindings: &crate::keys::Bindings) -> Vec<u16> {
+    let tip = unsafe { ITEMS[index].1.to_string() }.unwrap_or_default();
+    let name = tip.split(" (Ctrl+").next().unwrap_or(&tip);
+    let text = match crate::keys::label(FIRST + index, bindings) {
+        Some(key) => format!("{name} ({key})"),
+        None => name.to_owned(),
     };
-    Some(FIRST + i)
+    crate::wide(text.as_ref())
+}
+impl Bar {
+    pub fn update_keys(self, host: HWND, bindings: &crate::keys::Bindings) {
+        for (i, button) in self.buttons.iter().enumerate() {
+            let mut label = label_for(i, bindings);
+            let tool = TTTOOLINFOW {
+                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                hwnd: host,
+                uId: button.0 as usize,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                lpszText: PWSTR(label.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.tips,
+                    TTM_UPDATETIPTEXTW,
+                    None,
+                    Some(LPARAM(&tool as *const _ as isize)),
+                );
+            }
+        }
+    }
 }
 
 fn pick(w: Window, anchor: HWND, build: impl FnOnce(HMENU) -> Result<()>) -> Option<usize> {
@@ -197,9 +214,11 @@ pub fn command(id: usize) {
     let h = w.formats.buttons[i];
     if id == MORE {
         let choice = pick(w, h, |m| unsafe {
-            for (n, &(_, label, _)) in ITEMS[..20].iter().enumerate() {
+            let bindings = crate::keys::current();
+            for n in 0..20 {
                 if !IsWindowVisible(w.formats.buttons[n]).as_bool() {
-                    AppendMenuW(m, MF_STRING, FIRST + n, label)?;
+                    let tip = label_for(n, &bindings);
+                    AppendMenuW(m, MF_STRING, FIRST + n, PCWSTR(tip.as_ptr()))?;
                 }
             }
             Ok(())

@@ -18,8 +18,10 @@ mod editor;
 mod engines;
 mod find_bar;
 mod fonts;
+mod footer;
 mod format_bar;
 mod images;
+mod keys;
 mod math_spacing;
 mod navigation;
 mod pdf;
@@ -37,6 +39,7 @@ mod settings;
 mod sidebar;
 mod theme_frame;
 mod viewer;
+mod wallpaper;
 mod worker;
 
 use app::{APP, App, Intent};
@@ -76,7 +79,7 @@ const STARTED: u32 = WM_APP + 2;
 const HEARTBEAT: u32 = WM_APP + 3;
 const PARSE_TIMER: usize = 1;
 const CLOSE_TIMER: usize = 2;
-const FIRST_FRAME_TIMER: usize = 3;
+const FIRST_FRAME_TIMER: usize = 4;
 const NEW: usize = 101;
 const OPEN: usize = 102;
 const SAVE: usize = 103;
@@ -134,6 +137,9 @@ pub struct Window {
     editor_scroll: HWND,
     preview_scroll: HWND,
     status: HWND,
+    path: HWND,
+    stats: HWND,
+    cursor: HWND,
     sidebar: sidebar::Controls,
 }
 
@@ -288,7 +294,15 @@ unsafe fn run(
         )?;
         let left_label = child(w!("STATIC"), w!("Markdown 源文"), WS_CLIPSIBLINGS, 0)?;
         let right_label = child(w!("STATIC"), w!("预览"), WS_CLIPSIBLINGS, 0)?;
-        let status = child(w!("STATIC"), w!("就绪"), WS_VISIBLE, 0)?;
+        let status = child(
+            w!("STATIC"),
+            w!("就绪"),
+            WS_VISIBLE | WS_CLIPSIBLINGS | WINDOW_STYLE(0x4080),
+            833,
+        )?;
+        let path = child(w!("STATIC"), w!("未命名"), WINDOW_STYLE(0x8080), 830)?;
+        let stats = child(w!("STATIC"), w!(""), WINDOW_STYLE(0x4082), 831)?;
+        let cursor = child(w!("STATIC"), w!("行 1，列 1"), WINDOW_STYLE(0x4082), 832)?;
         let splitter = child(classes[2].0, w!("分隔条"), WS_TABSTOP | WS_CLIPSIBLINGS, 0)?;
         let sidebar_splitter = child(
             classes[4].0,
@@ -412,6 +426,9 @@ unsafe fn run(
             editor_scroll,
             preview_scroll,
             status,
+            path,
+            stats,
+            cursor,
             sidebar: side,
         };
         apply_chrome_fonts(window);
@@ -419,6 +436,7 @@ unsafe fn run(
         appearance::activate(appearance::resolve(appearance::Theme::System));
         appearance::window_frame(window.host);
         apply_window_palette(window);
+        keys::refresh();
         let _ = repaint::palette(host, false);
         layout(host);
         // Showing here used to expose white child rectangles while the
@@ -496,10 +514,16 @@ fn present_first_frame(host: HWND, fallback: bool) -> Result<()> {
         let _ = ShowWindow(host, SW_SHOWNORMAL);
     }
     app::focus_current();
+    footer::cursor();
+    footer::sample(host);
+    unsafe {
+        SetTimer(Some(host), footer::TIMER, 1000, None);
+    }
     repaint::flush_children(host);
     if held {
         cloak(0)?;
     }
+    wallpaper::sync(host);
     app::log_event("window_shown", json!({"held":held,"fallback":fallback}));
     Ok(())
 }
@@ -551,7 +575,14 @@ fn make_menu() -> Result<HMENU> {
                     (APPEARANCE, w!("外观设置…")),
                 ],
             ),
-            (w!("帮助(&H)"), vec![(EXPORT_LOG, w!("导出本次诊断日志…"))]),
+            (
+                w!("帮助(&H)"),
+                vec![
+                    (825, w!("关于 WIMD…")),
+                    (826, w!("打开日志文件夹")),
+                    (EXPORT_LOG, w!("导出本次诊断日志…")),
+                ],
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -576,6 +607,16 @@ fn make_menu() -> Result<HMENU> {
                 AppendMenuW(popup, MF_STRING, QUIT, w!("退出\tAlt+F4"))?;
             }
             if index == 2 {
+                let modes = CreatePopupMenu()?;
+                for (id, name) in [
+                    (820, w!("沿用上次模式")),
+                    (821, w!("仅编辑")),
+                    (822, w!("编辑 + 预览")),
+                    (823, w!("仅预览")),
+                ] {
+                    AppendMenuW(modes, MF_STRING, id, name)?;
+                }
+                AppendMenuW(popup, MF_POPUP, modes.0 as usize, w!("打开文件时的模式"))?;
                 let panes = CreatePopupMenu()?;
                 for (id, label) in [
                     (sidebar::WORKSPACE_TAB, w!("工作区")),
@@ -588,6 +629,9 @@ fn make_menu() -> Result<HMENU> {
                 AppendMenuW(popup, MF_POPUP, panes.0 as usize, w!("侧栏"))?;
             }
             AppendMenuW(menu, MF_POPUP, popup.0 as usize, name)?;
+            if index == 2 {
+                AppendMenuW(menu, MF_STRING, 824, w!("快捷键设置(&K)…"))?;
+            }
         }
         command_menu::style(menu)?;
         Ok(menu)
@@ -609,7 +653,7 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
             0x46 => Some(0),
             0x45 => Some(1),
             0x56 => Some(2),
-            0x48 => Some(3),
+            0x48 => Some(4),
             _ => None,
         };
         if let Some(menu) = menu.filter(|_| !editor::composing(message.hwnd)) {
@@ -617,7 +661,9 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
             return true;
         }
     }
-    if message.message != WM_KEYDOWN {
+    if message.message != WM_KEYDOWN
+        && !keys::system_f10(message.message, message.wParam, message.lParam)
+    {
         return false;
     }
     let control = unsafe { GetKeyState(0x11) } < 0;
@@ -664,32 +710,19 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         return id == 0
             || unsafe { PostMessageW(Some(host), WM_COMMAND, WPARAM(id), LPARAM(0)).is_ok() };
     }
-    let id = match (message.wParam.0, control, shift) {
-        (0x78, false, _) => CYCLE,
-        (0x79, false, _) => COMMAND_MENU,
-        (0x74, false, _) => RELOAD,
-        (0x75, false, false) => FOCUS_NEXT,
-        (0x75, false, true) => FOCUS_PREVIOUS,
-        (0x4e, true, false) => NEW,
-        (0x4e, true, true) => NEW_WINDOW,
-        (0x42, true, true) => sidebar::SIDEBAR_TOGGLE,
-        (0x4f, true, false) => OPEN,
-        (0x53, true, false) => SAVE,
-        (0x53, true, true) => SAVE_AS,
-        (0x46, true, false) => FIND,
-        (0x48, true, false) => REPLACE_TEXT,
-        (0x72, false, false) => find_bar::NEXT,
-        (0x72, false, true) => find_bar::PREVIOUS,
-        (0x1b, false, _) if overlay_has_focus(message.hwnd) => sidebar::SIDEBAR_TOGGLE,
-        (0x1b, false, _) if find_bar::is_open(host) => find_bar::CLOSE,
-        (0x42, true, false) if from_editor => BOLD,
-        (0x49, true, false) if from_editor => ITALIC,
-        (0x58, true, true) if from_editor => STRIKE,
-        (key, true, shift) if from_editor => match format_bar::shortcut(key, shift) {
-            Some(id) => id,
-            None => return false,
-        },
-        _ => return false,
+    let id = if !control && message.wParam.0 == 0x1b {
+        if overlay_has_focus(message.hwnd) {
+            sidebar::SIDEBAR_TOGGLE
+        } else if find_bar::is_open(host) {
+            find_bar::CLOSE
+        } else {
+            return false;
+        }
+    } else {
+        let Some(id) = keys::resolve(message.wParam.0, control, shift, from_editor) else {
+            return false;
+        };
+        id
     };
     if editor::composing(message.hwnd) {
         return false;
@@ -706,6 +739,9 @@ fn command(id: usize) {
         WORKSPACE => app::command_workspace(),
         NEW_WINDOW => app::new_window(None, None),
         810..=815 => app::configure_file(id),
+        820..=823 => app::configure_open_mode(id),
+        824 => keys::show(),
+        825 | 826 => footer::help(id),
         RELOAD => app::reload(),
         sidebar::WORKSPACE_TAB => app::set_sidebar_mode(SidebarMode::Workspace),
         sidebar::RECENT_TAB => app::set_sidebar_mode(SidebarMode::Recent),
@@ -1271,14 +1307,41 @@ fn layout_window(host: HWND, split_only: bool) {
         if let Some(dirty) = band {
             repaint::exposed(host, &dirty, false);
         }
-        position(
-            window.status,
-            inset,
-            (area.height - footer + area.scale(7)).max(0),
-            (area.width - inset * 2).max(0),
-            footer,
-            true,
-        );
+        let total = (area.width - 2 * inset).max(0);
+        let coords = area.scale(150).min(total / 2);
+        let resources = if total >= area.scale(725) {
+            area.scale(224)
+        } else {
+            0
+        };
+        let space = total - resources - coords;
+        let info = if space >= area.scale(380) {
+            space * 46 / 100
+        } else {
+            space
+        };
+        let mut x = inset;
+        for (h, width) in [
+            (window.status, info),
+            (window.path, space - info),
+            (window.stats, resources),
+            (window.cursor, coords),
+        ] {
+            // MoveWindow can copy the newly expanded sidebar's pixels from the
+            // old status location. Discard those bits when the footer moves.
+            placement::place(
+                h,
+                RECT {
+                    left: x,
+                    top: (area.height - footer + area.scale(7)).max(0),
+                    right: x + width,
+                    bottom: area.height,
+                },
+                width > 0,
+                false,
+            );
+            x += width;
+        }
         if side_drawn && sidebar::restack() {
             sidebar::raise_panel(window.sidebar);
         }
@@ -1499,7 +1562,7 @@ unsafe extern "system" fn main_proc(
                     b'f' => Some(0),
                     b'e' => Some(1),
                     b'v' => Some(2),
-                    b'h' => Some(3),
+                    b'h' => Some(4),
                     _ => None,
                 };
                 open_menu(section);
@@ -1555,8 +1618,12 @@ unsafe extern "system" fn main_proc(
                 layout(window);
                 app::publish_outline();
                 viewer::owner_position_changed(window);
+                wallpaper::sync(window);
             }
-            WM_MOVE => viewer::owner_position_changed(window),
+            WM_MOVE => {
+                viewer::owner_position_changed(window);
+                wallpaper::sync(window);
+            }
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(window).max(96) as i32;
@@ -1615,6 +1682,7 @@ unsafe extern "system" fn main_proc(
                 let notification = lparam.0 as *mut NMHDR;
                 if (*notification).code == editor::SCN_UPDATEUI {
                     app::editor_scrolled();
+                    footer::cursor();
                     find_bar::paint_source();
                     if let Some(window) =
                         APP.with_borrow(|slot| slot.as_ref().map(|app| app.window))
@@ -1628,6 +1696,7 @@ unsafe extern "system" fn main_proc(
                 }
             }
             WM_ACTIVATE if wparam.0 & 0xffff != 0 => app::check_external(),
+            WM_TIMER if wparam.0 == footer::TIMER => footer::sample(window),
             WM_TIMER if wparam.0 == FIRST_FRAME_TIMER => (),
             WM_TIMER if wparam.0 == PARSE_TIMER => {
                 let _ = KillTimer(Some(window), PARSE_TIMER);
@@ -1651,6 +1720,7 @@ unsafe extern "system" fn main_proc(
                 }
             }),
             WM_DESTROY => {
+                wallpaper::clear();
                 sidebar::clear_icons();
                 // Child handles can be recycled by the next window, so no
                 // remembered placement may survive this one.
@@ -1697,6 +1767,9 @@ fn apply_chrome_fonts(window: Window) {
         window.left_label,
         window.right_label,
         window.status,
+        window.path,
+        window.stats,
+        window.cursor,
         window.editor_tab,
         window.preview_tab,
         window.split_tab,
@@ -2049,7 +2122,7 @@ unsafe extern "system" fn preview_proc(
                         }
                         app.update_preview_size(size.width, area.dpi, area.height as f32 * 96.0 / area.dpi as f32);
                         let scene = preview::Scene {
-                            background: app.background_image.as_ref().map(|image| (app.background_revision, image, app.appearance.background.opacity)),
+                            background: app.background_image.as_ref().filter(|_|!app.appearance.background.global).map(|image| (app.background_revision, image, app.appearance.background.opacity)),
                             layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start, offset: app.preview_offset,
                             folded: &app.folded, details: &app.details, images: &app.assets.ready, image_revision: app.image_revision,
                             code_offsets: &app.code_offsets,

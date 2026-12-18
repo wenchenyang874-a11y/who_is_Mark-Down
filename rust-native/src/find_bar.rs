@@ -255,6 +255,7 @@ impl Controls {
         match result {
             Ok(controls) => {
                 controls.install_tips(host);
+                controls.update_keys(host, &crate::keys::current());
                 for b in [
                     controls.previous,
                     controls.next,
@@ -327,6 +328,34 @@ impl Controls {
                 SendMessageW(
                     self.tips,
                     TTM_ADDTOOLW,
+                    None,
+                    Some(LPARAM(&tool as *const _ as isize)),
+                );
+            }
+        }
+    }
+    pub fn update_keys(self, host: HWND, bindings: &crate::keys::Bindings) {
+        use windows::Win32::UI::Controls::*;
+        for (button, id, name) in [
+            (self.previous, PREVIOUS, "上一个匹配项"),
+            (self.next, NEXT, "下一个匹配项"),
+            (self.toggle, crate::REPLACE_TEXT, "展开或收起替换"),
+        ] {
+            let label = crate::keys::label(id, bindings)
+                .map_or_else(|| name.to_owned(), |k| format!("{name} ({k})"));
+            let mut units = crate::wide(label.as_ref());
+            let tool = TTTOOLINFOW {
+                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                hwnd: host,
+                uId: button.0 as usize,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                lpszText: windows::core::PWSTR(units.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.tips,
+                    TTM_UPDATETIPTEXTW,
                     None,
                     Some(LPARAM(&tool as *const _ as isize)),
                 );

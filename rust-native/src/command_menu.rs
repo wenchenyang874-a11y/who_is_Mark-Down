@@ -177,6 +177,24 @@ pub fn refresh(menu: HMENU) {
             }
         });
         let view = GetSubMenu(menu, 2);
+        let modes = GetSubMenu(view, GetMenuItemCount(Some(view)) - 2);
+        let chosen = APP.with_borrow(|s| match s.as_ref().and_then(|a| a.settings.open_mode) {
+            None => 820,
+            Some(Mode::Editor) => 821,
+            Some(Mode::Split) => 822,
+            Some(Mode::Preview) => 823,
+        });
+        for id in 820..=823 {
+            CheckMenuItem(
+                modes,
+                id,
+                if id == chosen {
+                    MF_CHECKED.0
+                } else {
+                    MF_UNCHECKED.0
+                },
+            );
+        }
         let panes = GetSubMenu(view, GetMenuItemCount(Some(view)) - 1);
         for (parent, id, on) in [
             (view, format_bar::TOGGLE, formats),
@@ -351,7 +369,13 @@ pub fn draw(host: HWND, item: &DRAWITEMSTRUCT) -> bool {
         if state & ODS_CHECKED.0 != 0 {
             chrome_paint::icon(dc, &slot, Icon::Check, ink);
         } else if data & ROOT != 0 {
-            let icons = [Icon::Document, Icon::Edit, Icon::PanelLeft, Icon::Help];
+            let icons = [
+                Icon::Document,
+                Icon::Edit,
+                Icon::PanelLeft,
+                Icon::Keyboard,
+                Icon::Help,
+            ];
             if let Some(&icon) = icons.get(data & POSITION) {
                 chrome_paint::icon(dc, &slot, icon, ink);
             }

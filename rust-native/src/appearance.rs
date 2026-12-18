@@ -187,6 +187,7 @@ fn decode(bytes: &[u8]) -> Option<Appearance> {
         ..Default::default()
     };
     let backdrop = &value["background"];
+    appearance.background.global = backdrop["global"].as_bool().unwrap_or(false);
     appearance.background.asset = backdrop["asset"]
         .as_str()
         .filter(|name| background::valid_asset(name))
@@ -379,6 +380,9 @@ pub fn save(
             stored.points = next.points;
         }
     }
+    if draft.background.global != previous.background.global {
+        result.background.global = draft.background.global;
+    }
     if draft.background.opacity != previous.background.opacity {
         result.background.opacity = draft.background.opacity;
     }
@@ -398,7 +402,7 @@ pub fn save(
         "editor": {"family": result.editor.family, "points": result.editor.points},
         "preview": {"family": result.preview.family, "points": result.preview.points},
         "code": {"family": result.code.family, "points": result.code.points},
-        "background": {"asset": result.background.asset, "opacity": result.background.opacity}})
+        "background": {"asset": result.background.asset, "opacity": result.background.opacity,"global":result.background.global}})
     .to_string();
     if bytes.as_deref() != Some(encoded.as_bytes()) {
         document::replace(&file, encoded.as_bytes(), bytes.as_deref(), &mark)?;

@@ -77,9 +77,9 @@ class BitmapInfo(ct.Structure):
     ]
 
 
-def grab(box):
+def grab(box, window=None):
     left, top, width, height = box
-    screen = user32.GetDC(None)
+    screen = user32.GetDC(window)
     memory = gdi32.CreateCompatibleDC(screen)
     bitmap = gdi32.CreateCompatibleBitmap(screen, width, height)
     previous = gdi32.SelectObject(memory, bitmap)
@@ -94,7 +94,7 @@ def grab(box):
         gdi32.SelectObject(memory, previous)
         gdi32.DeleteObject(bitmap)
         gdi32.DeleteDC(memory)
-        user32.ReleaseDC(None, screen)
+        user32.ReleaseDC(window, screen)
 
 
 def background(pixels):

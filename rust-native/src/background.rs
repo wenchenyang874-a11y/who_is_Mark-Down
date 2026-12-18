@@ -16,6 +16,7 @@ use crate::{
 pub struct Background {
     pub asset: Option<String>,
     pub opacity: u8,
+    pub global: bool,
 }
 
 impl Default for Background {
@@ -23,6 +24,7 @@ impl Default for Background {
         Self {
             asset: None,
             opacity: 35,
+            global: false,
         }
     }
 }

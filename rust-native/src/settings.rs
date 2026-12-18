@@ -58,6 +58,8 @@ impl SidebarMode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub mode: Mode,
+    pub open_mode: Option<Mode>,
+    pub bindings: crate::keys::Bindings,
     pub ratio: u32,
     pub width: i32,
     pub height: i32,
@@ -109,6 +111,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: Mode::Split,
+            open_mode: None,
+            bindings: Default::default(),
             ratio: 500,
             width: 1100,
             height: 730,
@@ -204,6 +208,13 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
     );
     picture_window.maximized = picture["maximized"].as_bool().unwrap_or(false);
     Some(Settings {
+        open_mode: match value["open_mode"].as_str() {
+            Some("editor") => Some(Mode::Editor),
+            Some("preview") => Some(Mode::Preview),
+            Some("split") => Some(Mode::Split),
+            _ => None,
+        },
+        bindings: crate::keys::decode(&value["bindings"]),
         mode: match value["mode"].as_str() {
             Some("editor") => Mode::Editor,
             Some("preview") => Mode::Preview,
@@ -261,6 +272,12 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     safe_entry(&destination).map_err(|error| Failure::at("settings_path", error))?;
     let bytes = document::read_existing(&destination)?;
     let mut combined = bytes.as_deref().and_then(decode).unwrap_or_default();
+    if changed.open_mode != previous.open_mode {
+        combined.open_mode = changed.open_mode;
+    }
+    if changed.bindings != previous.bindings {
+        combined.bindings = changed.bindings;
+    }
     if changed.mode != previous.mode {
         combined.mode = changed.mode;
     }
@@ -322,7 +339,7 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
         combined.picture_window = changed.picture_window;
     }
     let picture = combined.picture_window;
-    let encoded = json!({"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
+    let encoded = json!({"open_mode":combined.open_mode.map(Mode::key),"bindings":combined.bindings,"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
         "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
         "image_dir":combined.image_dir,"auto_reload":combined.auto_reload,"file_reload":combined.file_reload,"file_styles":combined.file_styles,"formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
             "width": picture.width, "height": picture.height, "maximized": picture.maximized,

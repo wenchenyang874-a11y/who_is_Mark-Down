@@ -57,6 +57,7 @@ mod backdrop;
 const BG_SAMPLE: usize = 433;
 const BG_SLIDER: usize = 434;
 const BG_CHOOSE: usize = 417;
+const BG_SCOPE: usize = 439;
 const BG_CLEAR: usize = 418;
 const BG_OPACITY: usize = 419;
 const BG_NAME: usize = 420;
@@ -72,9 +73,9 @@ const CODE_SAMPLE: usize = 429;
 const FIRST_PAGE: usize = 430;
 const SAVE_PROGRESS_TIMER: usize = 1;
 const SAVE_PROGRESS_DELAY: Duration = Duration::from_millis(200);
-const PAGES: [PCWSTR; 3] = [w!("主题"), w!("字体"), w!("预览背景")];
+const PAGES: [PCWSTR; 3] = [w!("主题"), w!("字体"), w!("背景图片")];
 const FIRST_CARD: usize = 450;
-const FIELDS: [usize; 13] = [
+const FIELDS: [usize; 14] = [
     EDITOR_FONT,
     PREVIEW_FONT,
     EDITOR_SIZE,
@@ -87,6 +88,7 @@ const FIELDS: [usize; 13] = [
     LICENSE,
     BG_CHOOSE,
     BG_CLEAR,
+    BG_SCOPE,
     BG_OPACITY,
 ];
 
@@ -116,6 +118,7 @@ struct State {
     page: usize,
     scroll: [i32; 3],
     background: background::Edit,
+    global: bool,
     sample_op: Option<u64>,
     sample_image: Option<crate::images::Pixels>,
     syncing: bool,
@@ -309,6 +312,7 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                 (LICENSE, w!("字体许可")),
                 (BG_CHOOSE, w!("选择图片…")),
                 (BG_CLEAR, w!("移除")),
+                (BG_SCOPE, w!("范围 · 仅预览")),
                 (APPLY, w!("应用")),
                 (SAVE, w!("保存")),
                 (CANCEL, w!("取消")),
@@ -358,6 +362,7 @@ fn create(owner: HWND, draft: &Appearance) -> Result<HWND> {
                 page: 0,
                 scroll: [0; 3],
                 background: background::Edit::Keep,
+                global: draft.background.global,
                 sample_op: None,
                 sample_image: None,
                 syncing: false,
@@ -618,10 +623,11 @@ fn layout(window: HWND) -> Option<RECT> {
         BG_NAME,
         margin,
         controls + 7,
-        (width - 2 * margin - 190).max(60),
+        (width - 2 * margin - 330).max(20),
         24,
         page == 2,
     );
+    put(BG_SCOPE, right - 316, controls, 134, 32, page == 2);
     put(BG_CHOOSE, right - 174, controls, 108, 32, page == 2);
     put(BG_CLEAR, right - 59, controls, 59, 32, page == 2);
     put(BG_AMOUNT, margin, controls + 55, 74, 24, page == 2);
@@ -764,11 +770,25 @@ fn scroll_by(window: HWND, delta: i32) {
     layout(window);
 }
 
+fn scope_label(window: HWND, global: bool) {
+    if let Some(h) = item(window, BG_SCOPE) {
+        text(
+            h,
+            if global {
+                "范围 · 整个窗口"
+            } else {
+                "范围 · 仅预览"
+            },
+        );
+        appearance::set_tab(h, global);
+    }
+}
 fn sync(window: HWND, draft: &Appearance) {
     set_theme(window, draft.theme);
     let old_samples = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
         state.background = background::Edit::Keep;
+        state.global = draft.background.global;
         state.sample_op = None;
         state.sample_image = None;
         Some(std::mem::replace(
@@ -780,6 +800,7 @@ fn sync(window: HWND, draft: &Appearance) {
             ],
         ))
     });
+    scope_label(window, draft.background.global);
     if let Some(label) = item(window, BG_NAME) {
         text(
             label,
@@ -1093,6 +1114,7 @@ fn submit(window: HWND, close: bool) {
         return;
     };
     draft.background.opacity = opacity;
+    draft.background.global = STATE.with_borrow(|s| s.as_ref().is_some_and(|a| a.global));
     let background = STATE
         .with_borrow(|slot| slot.as_ref().map(|state| state.background.clone()))
         .unwrap_or_default();
@@ -1443,6 +1465,15 @@ unsafe extern "system" fn procedure(
                     match id {
                         FIRST_PAGE..=432 => select_page(window, id - FIRST_PAGE),
                         BG_CHOOSE => choose_background(window),
+                        BG_SCOPE => {
+                            let global = STATE.with_borrow_mut(|s| {
+                                s.as_mut().is_some_and(|a| {
+                                    a.global = !a.global;
+                                    a.global
+                                })
+                            });
+                            scope_label(window, global);
+                        }
                         BG_CLEAR => set_background(window, background::Edit::Clear, "待移除背景"),
                         APPLY => submit(window, false),
                         SAVE => submit(window, true),

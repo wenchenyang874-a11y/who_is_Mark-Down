@@ -74,7 +74,14 @@ def main(exe, out):
         return USER32.GetDlgItem(host, 300 + index)
 
     def body():
-        return bytes(message(editor, 2007, i) & 255 for i in range(message(editor, 2006))).decode()
+        # An asynchronous Enter can move a UTF-8 boundary mid-read. Discard
+        # that sample before decoding, but still fail for stable invalid text.
+        for _ in range(3):
+            length = message(editor, 2006)
+            data = bytes(message(editor, 2007, i) & 255 for i in range(length))
+            if length == message(editor, 2006):
+                return data.decode()
+        raise AssertionError("Editor kept changing during the sample")
 
     def press(index):
         button = control(index)

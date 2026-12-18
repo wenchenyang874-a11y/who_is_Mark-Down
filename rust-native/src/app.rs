@@ -236,7 +236,7 @@ impl App {
 
     // Serialize confirmations and the close-time update. A late worker must
     // never overwrite a newer file override or the final window dimensions.
-    fn persist_settings(&mut self) {
+    pub(crate) fn persist_settings(&mut self) {
         if self.settings_pending.is_some() {
             return;
         }
@@ -247,6 +247,8 @@ impl App {
         if self.closing {
             next = self.settings.clone();
         } else {
+            next.open_mode = self.settings.open_mode;
+            next.bindings.clone_from(&self.settings.bindings);
             next.image_dir.clone_from(&self.settings.image_dir);
             next.auto_reload = self.settings.auto_reload;
             next.file_reload.clone_from(&self.settings.file_reload);
@@ -1172,6 +1174,22 @@ pub fn receive_work() {
                 });
                 match (current, loaded) {
                     (Some((true, restore_view, fragment)), Ok(value)) => {
+                        // Only successful opens adopt the preference. F5 and automatic
+                        // reloads carry an editor view and must not reset a manual switch.
+                        if restore_view.is_none()
+                            && let Some(host) = APP.with_borrow_mut(|s| {
+                                let a = s.as_mut()?;
+                                let mode = a.settings.open_mode?;
+                                if mode == a.settings.mode {
+                                    return None;
+                                }
+                                a.settings.mode = mode;
+                                a.narrow_preview = false;
+                                Some(a.window.host)
+                            })
+                        {
+                            layout(host);
+                        }
                         apply_text(&value.text, Some(value.version), restore_view, fragment);
                         status("文档已打开。");
                     }
@@ -1199,9 +1217,16 @@ pub fn receive_work() {
                             picture_window: app.settings.picture_window,
                             ..value.clone()
                         };
+                        // The file worker can finish before settings arrive.
+                        if app.saved.is_some()
+                            && let Some(mode) = value.open_mode
+                        {
+                            app.settings.mode = mode;
+                        }
                         Some(app.window.host)
                     });
                     if let Some(host) = apply {
+                        crate::keys::refresh();
                         crate::restore_dimensions(host, value);
                         set_view_after_restore(host);
                     }
@@ -1811,6 +1836,7 @@ fn apply_appearance(
     } else if preview_changed {
         invalidate_preview();
     }
+    crate::wallpaper::sync(window.host);
     // Finish the Apply button and settings status while the previous frame is held.
     finish_controls();
     if recolor {
@@ -2796,6 +2822,20 @@ pub fn refresh_title() {
         return;
     };
     text(host, &title);
+    if let Some((window, path)) = APP.with_borrow(|s| {
+        let a = s.as_ref()?;
+        Some((a.window.path, a.saved.as_ref().map(|f| f.path.clone())))
+    }) {
+        let value = path
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or("未命名".into());
+        let display = value
+            .strip_prefix(r"\\?\UNC\")
+            .map(|s| format!(r"\\{s}"))
+            .unwrap_or_else(|| value.trim_start_matches(r"\\?\").to_owned());
+        text(window, &display);
+    }
 }
 
 pub fn status(value: &str) {
@@ -2971,4 +3011,19 @@ pub fn configure_file(id: usize) {
         }
     });
     status("文件设置已更新。");
+}
+
+pub fn configure_open_mode(id: usize) {
+    APP.with_borrow_mut(|slot| {
+        if let Some(a) = slot.as_mut() {
+            a.settings.open_mode = match id {
+                821 => Some(Mode::Editor),
+                822 => Some(Mode::Split),
+                823 => Some(Mode::Preview),
+                _ => None,
+            };
+            a.persist_settings();
+        }
+    });
+    status("设置已更新，下次打开文件时生效。");
 }

@@ -79,7 +79,7 @@ def profile(output):
 def check_toolbars(child, host, editor, preview):
     assert all(USER32.IsWindowVisible(item(host,id)) for id in (190,102,103,170,121,129))
     assert USER32.PostMessageW(item(host,190),0x00F5,0,0)
-    assert [label.split("(&")[0] for label in menu_strings(child,host)] == ["文件","编辑","视图","帮助"]
+    assert [label.split("(&")[0] for label in menu_strings(child,host)] == ["文件","编辑","视图","快捷键设置","帮助"]
     # The message is sent only to this app's child, with the real Alt context bit.
     assert USER32.PostMessageW(editor,0x0104,0x56,1 << 29)
     assert any("仅预览" in label for label in menu_strings(child,host))
