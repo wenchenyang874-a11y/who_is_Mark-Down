@@ -90,6 +90,17 @@ pub fn exposed(host: HWND, area: &RECT, immediate: bool) {
     }
 }
 
+pub fn sidebar_drag(host: HWND, band: RECT) {
+    unsafe {
+        let _ = RedrawWindow(
+            Some(host),
+            Some(&band),
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+}
+
 pub fn moved_pane(window: HWND) {
     unsafe {
         let _ = RedrawWindow(

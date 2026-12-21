@@ -2,7 +2,7 @@ use crate::{
     Geometry,
     app::{self, Intent},
     appearance, chrome_paint,
-    navigation::Listing,
+    navigation::{Listing, same_recent},
     settings::SidebarMode,
     wide,
 };
@@ -596,6 +596,32 @@ unsafe extern "system" fn row_hover(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        // TreeView can erase its client before the first NM_CUSTOMDRAW even
+        // with TVS_EX_DOUBLEBUFFER. During resize, compose the background and
+        // all visible rows in a single buffer before copying to the window.
+        if matches!(msg, WM_ERASEBKGND | WM_PAINT)
+            && crate::sidebar_dragging()
+            && !appearance::current().high_contrast()
+        {
+            if msg == WM_ERASEBKGND {
+                return LRESULT(1);
+            }
+            let mut client = RECT::default();
+            if GetClientRect(tree, &mut client).is_ok() {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(tree, &mut ps);
+                chrome_paint::buffered(dc, &client, appearance::current().navigation(), |buffer| {
+                    DefSubclassProc(
+                        tree,
+                        WM_PRINTCLIENT,
+                        WPARAM(buffer.0 as usize),
+                        LPARAM(PRF_CLIENT as isize),
+                    );
+                });
+                let _ = EndPaint(tree, &ps);
+                return LRESULT(0);
+            }
+        }
         if matches!(
             msg,
             WM_MOUSELEAVE
@@ -810,7 +836,6 @@ pub fn clear_icons() {
     });
 }
 
-
 pub fn start_workspace(path: PathBuf) {
     let epoch = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
@@ -946,7 +971,7 @@ impl Sidebar {
                 }
                 _ => file,
             };
-            let current = self.active.as_ref() == Some(path);
+            let current = self.active.as_ref().is_some_and(|a| same_recent(a, path));
             let icon = if current {
                 nav_icons::CURRENT
             } else {
@@ -970,7 +995,7 @@ pub fn recent_received(paths: Vec<PathBuf>) {
         let Some(state) = slot.as_mut() else { return };
         let mut result = state.recent.clone();
         for path in paths {
-            if !result.contains(&path) {
+            if !result.iter().any(|item| same_recent(item, &path)) {
                 result.push(path);
             }
         }
@@ -985,12 +1010,26 @@ pub fn recent_received(paths: Vec<PathBuf>) {
 pub fn record_open(path: &Path) {
     STATE.with_borrow_mut(|slot| {
         let Some(state) = slot.as_mut() else { return };
-        if !state.recent.iter().any(|item| item == path) {
+        if !state.recent.iter().any(|item| same_recent(item, path)) {
             state.recent.insert(0, path.to_owned());
             state.recent.truncate(40);
             state.rebuild_recent();
         }
     });
+}
+
+// TreeView moves its caret before the asynchronous open can fail.
+// Restore the caret only on a failed open, preserving keyboard navigation.
+pub fn restore_recent_selection() {
+    let target = STATE.with_borrow(|slot| {
+        let s = slot.as_ref()?;
+        Some((s.controls.recent, s.active_recent.unwrap_or_default()))
+    });
+    if let Some((tree, row)) = target
+        && handle(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) != row.0
+    {
+        handle(tree, TVM_SELECTITEM, TVGN_CARET as usize, row.0);
+    }
 }
 
 pub fn active_document(path: Option<&Path>) {
@@ -1005,10 +1044,9 @@ pub fn active_document(path: Option<&Path>) {
             })
         });
         let recent = path.and_then(|path| {
-            state
-                .recent_nodes
-                .iter()
-                .find_map(|(&item, file)| (file == path).then_some(HTREEITEM(item as isize)))
+            state.recent_nodes.iter().find_map(|(&item, file)| {
+                same_recent(file, path).then_some(HTREEITEM(item as isize))
+            })
         });
         for (tree, previous, current) in [
             (state.controls.workspace, state.active_workspace, workspace),
@@ -1369,7 +1407,7 @@ pub fn refresh_workspace(root: PathBuf) {
 pub fn forget(path: &Path) {
     STATE.with_borrow_mut(|s| {
         if let Some(s) = s.as_mut() {
-            s.recent.retain(|p| p != path);
+            s.recent.retain(|p| !same_recent(p, path));
             s.rebuild_recent();
         }
     })

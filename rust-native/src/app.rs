@@ -635,7 +635,7 @@ pub fn toggle_sidebar() {
     }
 }
 
-pub fn resize_sidebar(host: HWND, width: i32) {
+pub fn resize_sidebar(host: HWND, width: i32) -> bool {
     let changed = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return false;
@@ -650,6 +650,7 @@ pub fn resize_sidebar(host: HWND, width: i32) {
     if changed {
         layout(host);
     }
+    changed
 }
 
 pub fn publish_outline() {
@@ -1193,7 +1194,10 @@ pub fn receive_work() {
                         apply_text(&value.text, Some(value.version), restore_view, fragment);
                         status("文档已打开。");
                     }
-                    (Some((true, _, _)), Err(error)) => report("打开失败", operation, &error),
+                    (Some((true, _, _)), Err(error)) => {
+                        sidebar::restore_recent_selection();
+                        report("打开失败", operation, &error)
+                    }
                     (Some((false, _, _)), _) => status("打开期间文档已有新的编辑，保留当前内容。"),
                     (None, _) => (),
                 }

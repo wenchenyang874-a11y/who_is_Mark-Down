@@ -1255,11 +1255,19 @@ fn layout_window(host: HWND, split_only: bool) {
             finish_pane_layout(window);
             return;
         }
-        for (control, x, y, width, height, visible) in panes {
-            if control == window.left_label || control == window.right_label {
-                position_chrome(control, x, y, width, height, visible);
-            } else {
-                position(control, x, y, width, height, visible);
+        // During a sidebar drag the editor and preview also move. Commit
+        // them together without copying pixels from their former positions.
+        if sidebar_dragging() {
+            let places = panes
+                .map(|(control, x, y, w, h, visible)| (control, pane_rect(x, y, w, h), visible));
+            placement::batch(&places);
+        } else {
+            for (control, x, y, width, height, visible) in panes {
+                if control == window.left_label || control == window.right_label {
+                    position_chrome(control, x, y, width, height, visible);
+                } else {
+                    position(control, x, y, width, height, visible);
+                }
             }
         }
         let controls_compact = area.width < area.scale(745);
@@ -1343,7 +1351,7 @@ fn layout_window(host: HWND, split_only: bool) {
             }),
             sidebar::restack(),
         );
-        position(
+        position_chrome(
             window.sidebar_splitter,
             side_width - area.scale(3),
             band_top,
@@ -1360,6 +1368,21 @@ fn layout_window(host: HWND, split_only: bool) {
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        if sidebar_dragging() {
+            // The old splitter can be under an already valid child after
+            // placement. Flush alone misses it. Keep the forced erase to the
+            // right of the resized tree: its own buffered paint covers the old
+            // splitter when expanding, including any newly exposed columns.
+            repaint::sidebar_drag(
+                host,
+                RECT {
+                    left: (side_width - area.scale(10)).max(0),
+                    top: band_top,
+                    right: area.width,
+                    bottom: area.height - footer,
+                },
             );
         }
         CheckMenuRadioItem(
@@ -1820,9 +1843,16 @@ const SPLIT_DRAG_TIMER: usize = 1;
 const LEFT_BUTTON_HELD: usize = 1;
 
 #[derive(Clone, Copy)]
+enum DragTarget {
+    Sidebar(i32),
+    Panes(u32),
+}
+
+#[derive(Clone, Copy)]
 struct SplitDrag {
+    sidebar: bool,
     grab: i32,
-    pending: Option<(HWND, u32)>,
+    pending: Option<(HWND, DragTarget)>,
     moves: usize,
     layouts: usize,
 }
@@ -1831,25 +1861,38 @@ thread_local! {
     static SPLIT_DRAG: std::cell::Cell<Option<SplitDrag>> = const { std::cell::Cell::new(None) };
 }
 
-fn queue_split_drag(host: HWND, splitter: HWND, area: &Geometry, x: i32) {
+fn sidebar_dragging() -> bool {
+    SPLIT_DRAG.get().is_some_and(|drag| drag.sidebar)
+}
+
+fn queue_split_drag(host: HWND, splitter: HWND, area: &Geometry, x: i32, sidebar_drag: bool) {
     let Some(mut drag) = SPLIT_DRAG.get() else {
         return;
     };
-    let dock = APP.with_borrow(|slot| {
-        slot.as_ref().map_or(0, |app| {
-            if area.width < area.scale(900) && app.sidebar_overlay {
-                0
-            } else if app.settings.sidebar_visible && area.width >= area.scale(900) {
-                sidebar::width(area, app.settings.sidebar_width) + area.scale(4)
-            } else {
-                area.scale(sidebar::COLLAPSED)
-            }
-        })
-    });
-    let usable = (area.width - dock - 2 * area.scale(10) - area.scale(SPLIT_GAP)).max(1);
-    let left = x - dock - area.scale(10) - area.scale(SPLIT_PAD) - drag.grab;
-    let ratio = ((left * 1000 + usable / 2) / usable).clamp(180, 820) as u32;
-    let already_pending = drag.pending.replace((host, ratio)).is_some();
+    let target = if sidebar_drag {
+        let edge = x - drag.grab + area.scale(3);
+        DragTarget::Sidebar(
+            ((edge * 96 + area.dpi / 2) / area.dpi)
+                .clamp(settings::SIDEBAR_MIN, settings::SIDEBAR_MAX),
+        )
+    } else {
+        let dock = APP.with_borrow(|slot| {
+            slot.as_ref().map_or(0, |app| {
+                if area.width < area.scale(900) && app.sidebar_overlay {
+                    0
+                } else if app.settings.sidebar_visible && area.width >= area.scale(900) {
+                    sidebar::width(area, app.settings.sidebar_width) + area.scale(4)
+                } else {
+                    area.scale(sidebar::COLLAPSED)
+                }
+            })
+        });
+        let usable = (area.width - dock - 2 * area.scale(10) - area.scale(SPLIT_GAP)).max(1);
+        let left = x - dock - area.scale(10) - area.scale(SPLIT_PAD) - drag.grab;
+        let ratio = ((left * 1000 + usable / 2) / usable).clamp(180, 820) as u32;
+        DragTarget::Panes(ratio)
+    };
+    let already_pending = drag.pending.replace((host, target)).is_some();
     drag.moves += 1;
     SPLIT_DRAG.set(Some(drag));
     if !already_pending && unsafe { SetTimer(Some(splitter), SPLIT_DRAG_TIMER, 16, None) } == 0 {
@@ -1860,12 +1903,14 @@ fn queue_split_drag(host: HWND, splitter: HWND, area: &Geometry, x: i32) {
 fn flush_split_drag(splitter: HWND) {
     let _ = unsafe { KillTimer(Some(splitter), SPLIT_DRAG_TIMER) };
     if let Some(mut drag) = SPLIT_DRAG.get()
-        && let Some((host, ratio)) = drag.pending.take()
+        && let Some((host, target)) = drag.pending.take()
     {
         SPLIT_DRAG.set(Some(drag));
-        if change_ratio(host, ratio)
-            && let Some(mut active) = SPLIT_DRAG.get()
-        {
+        let changed = match target {
+            DragTarget::Panes(ratio) => change_ratio(host, ratio),
+            DragTarget::Sidebar(width) => app::resize_sidebar(host, width),
+        };
+        if changed && let Some(mut active) = SPLIT_DRAG.get() {
             active.layouts += 1;
             SPLIT_DRAG.set(Some(active));
         }
@@ -1913,21 +1958,18 @@ unsafe extern "system" fn splitter_proc(
         match message {
             WM_LBUTTONDOWN => {
                 SetCapture(window);
-                if !is_sidebar {
-                    SPLIT_DRAG.set(Some(SplitDrag {
-                        grab: i32::from(lparam.0 as i16),
-                        pending: None,
-                        moves: 0,
-                        layouts: 0,
-                    }));
-                }
+                SPLIT_DRAG.set(Some(SplitDrag {
+                    sidebar: is_sidebar,
+                    grab: i32::from(lparam.0 as i16),
+                    pending: None,
+                    moves: 0,
+                    layouts: 0,
+                }));
                 let _ = SetFocus(Some(window));
                 crate::repaint::control(window);
             }
             WM_LBUTTONUP | WM_CANCELMODE => {
-                if !is_sidebar {
-                    finish_split_drag(window, message == WM_LBUTTONUP);
-                }
+                finish_split_drag(window, message == WM_LBUTTONUP);
                 if GetCapture() == window {
                     let _ = ReleaseCapture();
                 }
@@ -1944,7 +1986,7 @@ unsafe extern "system" fn splitter_proc(
                 repaint::control(window);
             }
             WM_MOUSELEAVE | WM_CAPTURECHANGED => {
-                if message == WM_CAPTURECHANGED && !is_sidebar {
+                if message == WM_CAPTURECHANGED {
                     finish_split_drag(window, false);
                 }
                 let mut cursor = POINT::default();
@@ -1956,7 +1998,7 @@ unsafe extern "system" fn splitter_proc(
                 repaint::forget(window);
                 return DefWindowProcW(window, message, wparam, lparam);
             }
-            WM_TIMER if !is_sidebar && wparam.0 == SPLIT_DRAG_TIMER => flush_split_drag(window),
+            WM_TIMER if wparam.0 == SPLIT_DRAG_TIMER => flush_split_drag(window),
             WM_SIZE => {
                 crate::repaint::control(window);
             }
@@ -1973,15 +2015,7 @@ unsafe extern "system" fn splitter_proc(
                     && ScreenToClient(host, &mut cursor).as_bool()
                     && let Some(geometry) = Geometry::of(host)
                 {
-                    if is_sidebar {
-                        app::resize_sidebar(
-                            host,
-                            (cursor.x * 96 / geometry.dpi)
-                                .clamp(settings::SIDEBAR_MIN, settings::SIDEBAR_MAX),
-                        );
-                        return LRESULT(0);
-                    }
-                    queue_split_drag(host, window, &geometry, cursor.x);
+                    queue_split_drag(host, window, &geometry, cursor.x, is_sidebar);
                 }
             }
             WM_MOUSEMOVE => fade_splitter(window, true, false),

@@ -108,14 +108,42 @@ fn is_markdown(path: &Path) -> bool {
         })
 }
 
+// Legacy paths use DOS/UNC spelling. canonicalize() returns verbatim paths.
+// Compare components without probing the disk, rewriting the stored path, or
+// folding case-sensitive names in directories that support them.
+pub fn same_recent(a: &Path, b: &Path) -> bool {
+    use std::path::{Component::Prefix, Prefix::*};
+    if a == b {
+        return true;
+    }
+    let (mut left, mut right) = (a.components(), b.components());
+    let (Some(Prefix(x)), Some(Prefix(y))) = (left.next(), right.next()) else {
+        return false;
+    };
+    let root = match (x.kind(), y.kind()) {
+        (Disk(a), VerbatimDisk(b)) | (VerbatimDisk(a), Disk(b)) => a == b,
+        (UNC(a, b), VerbatimUNC(c, d)) | (VerbatimUNC(a, b), UNC(c, d)) => a == c && b == d,
+        _ => false,
+    };
+    root && left.eq(right)
+}
+
 fn decode(bytes: &[u8]) -> Vec<PathBuf> {
-    serde_json::from_slice::<Vec<String>>(bytes)
+    let mut seen = Vec::<PathBuf>::new();
+    for path in serde_json::from_slice::<Vec<String>>(bytes)
         .unwrap_or_default()
         .into_iter()
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .take(RECENT_LIMIT)
-        .collect()
+    {
+        if !seen.iter().any(|p| same_recent(p, &path)) {
+            seen.push(path);
+            if seen.len() == RECENT_LIMIT {
+                break;
+            }
+        }
+    }
+    seen
 }
 
 pub fn recent(root: &Path, opened: Option<PathBuf>, remove: bool) -> Result<Vec<PathBuf>, Failure> {
@@ -129,7 +157,7 @@ pub fn recent(root: &Path, opened: Option<PathBuf>, remove: bool) -> Result<Vec<
     let before = document::read_existing(&file)?;
     let mut files = before.as_deref().map(decode).unwrap_or_default();
     if let Some(path) = opened {
-        files.retain(|existing| *existing != path);
+        files.retain(|existing| !same_recent(existing, &path));
         if !remove {
             files.insert(0, path);
         }
@@ -293,5 +321,26 @@ mod tests {
         assert_eq!(fs::read(&doc).unwrap(), b"keep");
         change(&root, &dir, true, Change::Delete, None).unwrap();
         assert!(!dir.exists());
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    #[test]
+    fn migrated_paths_share_one_row_without_merging_distinct_files() {
+        let names = [
+            r"Z:\资料\a.md",
+            r"\\?\Z:\资料\a.md",
+            r"\\?\UNC\server\share\b.md",
+            r"\\server\share\b.md",
+            r"Z:\other\a.md",
+            r"Z:\资料\A.md",
+        ];
+        let decoded = decode(&serde_json::to_vec(&names).unwrap());
+        assert_eq!(
+            decoded,
+            [names[0], names[2], names[4], names[5]].map(PathBuf::from)
+        );
     }
 }
