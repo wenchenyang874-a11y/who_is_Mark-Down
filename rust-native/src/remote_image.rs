@@ -39,6 +39,17 @@ fn win32(error: Error) -> io::Error {
 }
 
 pub fn get(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
+    fetch(url, limit, None)
+}
+
+pub fn release(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
+    fetch(url, limit, Some(5))
+}
+
+fn fetch(url: &Url, limit: usize, hops: Option<usize>) -> io::Result<Vec<u8>> {
+    if hops.is_some() && !crate::update::trusted(url) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -53,7 +64,7 @@ pub fn get(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
     let https = url.scheme() == "https";
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("WIMD-Native/0.5"),
+            w!("WIMD/2"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -74,7 +85,14 @@ pub fn get(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
                 WINHTTP_OPEN_REQUEST_FLAGS(0)
             },
         ))?;
-        let disabled = (WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION).to_le_bytes();
+        let disabled = (WINHTTP_DISABLE_COOKIES
+            | WINHTTP_DISABLE_AUTHENTICATION
+            | if hops.is_some() {
+                WINHTTP_DISABLE_REDIRECTS
+            } else {
+                0
+            })
+        .to_le_bytes();
         WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
@@ -94,6 +112,28 @@ pub fn get(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
             std::ptr::null_mut(),
         )
         .map_err(win32)?;
+        if let Some(left) = hops {
+            if left > 0 && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let mut location = [0u16; 4096];
+                let mut bytes = size_of_val(&location) as u32;
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(location.as_mut_ptr().cast()),
+                    &mut bytes,
+                    std::ptr::null_mut(),
+                )
+                .map_err(win32)?;
+                let target =
+                    String::from_utf16(&location[..bytes as usize / 2]).map_err(|_| invalid())?;
+                let next = url.join(&target).map_err(|_| invalid())?;
+                return fetch(&next, limit, Some(left - 1));
+            }
+            if status != 200 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
         if !(200..300).contains(&status) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -101,7 +141,9 @@ pub fn get(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut buffer = [0u8; 16384];
         loop {
-            if started.elapsed() > std::time::Duration::from_secs(10) {
+            if started.elapsed()
+                > std::time::Duration::from_secs(if hops.is_some() { 180 } else { 10 })
+            {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let mut count = 0;

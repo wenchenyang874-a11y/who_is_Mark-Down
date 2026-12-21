@@ -1,8 +1,18 @@
-# WIMD 原生便携原型
+# WIMD 2.0 原生版候选
 
-Windows x64 原生原型使用 Win32、Scintilla 与 DirectWrite / Direct2D。支持新建、打开 UTF-8 Markdown、保存、另存为、未保存确认、F9 三种视图和双向源码行滚动。可显示标题、段落、列表、引用、代码、表格和独立段落中的本地栅格图片。窗口尺寸、分栏比例和视图模式写入原生版独立设置目录。“帮助 → 导出本次诊断日志”可将当前会话日志保存到本地。
+Windows x64 原生版使用 Win32、Scintilla 与 DirectWrite / Direct2D。支持新建、打开 UTF-8 Markdown、保存、另存为、未保存确认、F9 三种视图和双向源码行滚动。可显示标题、段落、列表、引用、代码、表格和独立段落中的本地栅格图片。窗口尺寸、分栏比例和视图模式写入原生版独立设置目录。“帮助 → 导出本次诊断日志”可将当前会话日志保存到本地。
 
-双击便携目录中的程序可新建空文档。命令行可直接传入 Markdown 路径，或者使用 `--state-dir <独立测试目录>` 和 `--log <新 JSONL 文件>` 运行隔离测试。默认数据目录为 `%LocalAppData%\WIMD.NativePreview`。正式版、Tauri 废案和原生原型的设置及日志分别保存。
+双击便携目录中的程序可新建空文档。命令行可直接传入 Markdown 路径，或者使用 `--state-dir <独立测试目录>` 和 `--log <新 JSONL 文件>` 运行隔离测试。便携测试程序 `wimd-native-probe.exe` 继续使用 `%LocalAppData%\WIMD.NativePreview`。请勿将测试程序改名为 `WIMD.exe`，该文件名启用安装版迁移和会话恢复。显式传入 `--state-dir` 可停用自动迁移和更新会话。
+
+## 安装和升级
+
+安装器沿用 WPF 1.9.5 的安装身份、原安装路径和打开方式。安装版首次启动会将旧版设置备份到 `%LocalAppData%\WIMD.v2\settings.v1.bak`，再使用新版目录保存配置。已有新版目录时跳过首次迁移。仅导入支持的字体、主题、受管背景、打开模式、最近文件、列表编号、外部修改策略、本地图片目录及快捷键。旧版独有设置保留在备份中。
+
+「帮助 → 检查更新」由用户触发。下载前与安装前分别确认。安装更新时，编辑中的文档以未保存草稿恢复，需要另存。普通退出不生成升级快照。
+
+在 Windows 上运行 `build-portable.ps1` 后，用同一 CARGO_TARGET_DIR 运行 `build-installer.ps1 -Compiler <ISCC.exe> -Portable <便携目录> -LegacyPublish <原版1.9.5发布目录> -OutputDirectory <输出目录>`。旧版目录仅用于计算旧依赖的文件名与哈希。此命令生成安装包，不运行安装程序。
+
+`qa/installer_payload.py <ISCC.exe> <安装包输出目录> <原版发布目录> <新测试目录>` 仅测试文件替换和清理。输出目录应与便携目录 candidate 同级。`qa/upgrade.py <WIMD.exe> <新测试目录>` 使用子进程独立的 LocalAppData 测试设置导入、取消和恢复。
 
 ## 工作区和目录导航
 

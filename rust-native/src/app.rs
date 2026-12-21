@@ -103,6 +103,7 @@ pub struct App {
     pending_fragment: Option<String>,
     pending_reader: bool,
     pending_save: Option<SaveRequest>,
+    recovered_draft: bool,
     saving_old_revision: Option<String>,
     active_open: Option<OpenRequest>,
     queued_open: Option<OpenRequest>,
@@ -120,6 +121,7 @@ pub struct App {
     external_reported: Option<u64>,
     recent_writes: usize,
     settings_pending: Option<Settings>,
+    options_loaded: bool,
     appearance_ready: bool,
     appearance_pending: Option<(u64, bool)>,
 }
@@ -212,6 +214,7 @@ impl App {
             pending_fragment: None,
             pending_reader: false,
             pending_save: None,
+            recovered_draft: false,
             saving_old_revision: None,
             active_open: None,
             queued_open: None,
@@ -229,6 +232,7 @@ impl App {
             external_reported: None,
             recent_writes: 0,
             settings_pending: None,
+            options_loaded: appearance_ready,
             appearance_ready,
             appearance_pending: None,
         }
@@ -702,7 +706,15 @@ pub fn scan_workspace(root: PathBuf, epoch: u64, node: Option<(usize, PathBuf)>)
 pub fn new_window(document: Option<PathBuf>, boundary: Option<PathBuf>) {
     APP.with_borrow(|slot| {
         if let Some(app) = slot.as_ref() {
-            app.worker.new_window(app.root.clone(), document, boundary);
+            app.worker.new_window(
+                if crate::restart::active() {
+                    None
+                } else {
+                    app.root.clone()
+                },
+                document,
+                boundary,
+            );
         }
     });
 }
@@ -912,13 +924,20 @@ pub fn save(as_new: bool, after: Option<Intent>) {
     status("正在保存…");
 }
 
-fn dirty() -> bool {
-    let Some((editor, previous)) = APP.with_borrow(|slot| {
+pub(crate) fn dirty() -> bool {
+    let Some((editor, previous, recovered)) = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
-        Some((app.window.editor, app.saving_old_revision.clone()))
+        Some((
+            app.window.editor,
+            app.saving_old_revision.clone(),
+            app.recovered_draft,
+        ))
     }) else {
         return false;
     };
+    if recovered {
+        return true;
+    }
     match previous {
         Some(saved) => editor::snapshot(editor) != saved,
         None => editor::is_dirty(editor),
@@ -949,6 +968,7 @@ fn apply_text(
         if let Some(renderer) = app.renderer.as_mut() {
             renderer.drop_images();
         }
+        app.recovered_draft = false;
         app.saving_old_revision = None;
         app.layout = Arc::default();
         app.preview_start = 0;
@@ -1207,6 +1227,7 @@ pub fn receive_work() {
                 Ok((value, fallback)) => {
                     let apply = APP.with_borrow_mut(|slot| {
                         let app = slot.as_mut()?;
+                        app.options_loaded = true;
                         app.options_origin = value.clone();
                         if fallback {
                             app.diagnostics.log.event("settings_fallback", json!({}));
@@ -1235,7 +1256,14 @@ pub fn receive_work() {
                         set_view_after_restore(host);
                     }
                 }
-                Err(error) => report("无法读取窗口设置", 0, &error),
+                Err(error) => {
+                    APP.with_borrow_mut(|s| {
+                        if let Some(a) = s.as_mut() {
+                            a.options_loaded = true;
+                        }
+                    });
+                    report("无法读取窗口设置", 0, &error);
+                }
             },
             Response::SettingsSaved(result) => {
                 APP.with_borrow_mut(|slot| {
@@ -1585,6 +1613,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
         }
         app.file_epoch += 1;
         app.external_reported = None;
+        app.recovered_draft = false;
         app.saving_old_revision = (!current).then_some(pending.snapshot);
         app.diagnostics.log.event(
             "save_completed",
@@ -3033,4 +3062,57 @@ pub fn configure_open_mode(id: usize) {
         }
     });
     status("设置已更新，下次打开文件时生效。");
+}
+
+pub fn session_snapshot() -> Option<serde_json::Value> {
+    let (editor, path, mode, host) = APP.with_borrow(|s| {
+        let a = s.as_ref()?;
+        if a.direct_save.is_some()
+            || a.latest_open.is_some()
+            || a.pdf_export.is_some()
+            || a.pending_save.is_some()
+        {
+            return None;
+        }
+        Some((
+            a.window.editor,
+            a.saved.as_ref().map(|f| f.path.clone()),
+            a.settings.mode,
+            a.window.host,
+        ))
+    })?;
+    let text = editor::snapshot(editor);
+    let caret = editor::selection(editor).caret;
+    Some(
+        json!({"DocumentPath":path,"WorkspacePath":sidebar::current_root(),
+       "DocumentText":dirty().then_some(&text),"CaretOffset":text.get(..caret)?.encode_utf16().count(),
+       "ViewMode":match mode {Mode::Editor=>"EditorOnly",Mode::Preview=>"PreviewOnly",Mode::Split=>"EditorAndPreview"},
+       "IsMaximized":unsafe{windows::Win32::UI::WindowsAndMessaging::IsZoomed(host).as_bool()}}),
+    )
+}
+
+pub fn restore_ready(path: Option<&std::path::Path>) -> Option<HWND> {
+    APP.with_borrow(|s| {
+        let a = s.as_ref()?;
+        (a.appearance_ready
+            && a.options_loaded
+            && a.latest_open.is_none()
+            && match (a.saved.as_ref(), path) {
+                (None, None) => true,
+                (Some(file), Some(request)) => crate::restart::same_file_name(&file.path, request),
+                _ => false,
+            })
+        .then_some(a.window.editor)
+    })
+}
+pub fn restore_draft(text: &str) {
+    apply_text(text, None, None, None);
+    // An empty recovered document still needs Save As, even at the editor save point.
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            a.recovered_draft = true;
+        }
+    });
+    refresh_title();
+    status("已恢复未保存内容，请另存为。原文件保持不变。");
 }

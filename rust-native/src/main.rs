@@ -23,6 +23,7 @@ mod format_bar;
 mod images;
 mod keys;
 mod math_spacing;
+mod migration;
 mod navigation;
 mod pdf;
 mod placement;
@@ -33,11 +34,13 @@ mod preview_selection;
 mod reader;
 mod remote_image;
 mod repaint;
+mod restart;
 mod scrollbar;
 mod search;
 mod settings;
 mod sidebar;
 mod theme_frame;
+mod update;
 mod viewer;
 mod wallpaper;
 mod worker;
@@ -150,6 +153,9 @@ fn main() {
     let mut root = settings::default_root();
     let mut document = None;
     let mut workspace = None;
+    let mut explicit = false;
+    let mut resume = None;
+    let mut restore = false;
     while let Some(arg) = args.next() {
         if arg == OsStr::new("--log") {
             log = args.next().map(PathBuf::from);
@@ -157,7 +163,16 @@ fn main() {
             let Some(path) = args.next() else {
                 std::process::exit(2);
             };
+            explicit = true;
             root = Some(PathBuf::from(path));
+        } else if arg == OsStr::new("--restore-update-session") {
+            restore = true;
+        } else if arg == OsStr::new("--resume-id") {
+            resume = Some(
+                args.next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_default(),
+            );
         } else if arg == OsStr::new("--workspace") {
             let Some(path) = args.next() else {
                 std::process::exit(2);
@@ -168,6 +183,24 @@ fn main() {
         } else {
             std::process::exit(2);
         }
+    }
+    if !explicit && restart::installed() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+            std::process::exit(2)
+        };
+        root = Some(local.join("WIMD.v2"));
+        if migration::import(&local).is_err() {
+            unsafe {
+                MessageBoxW(
+                    None,
+                    w!("旧版设置迁移失败，原文件已保留。请检查文件或目录权限后重试。"),
+                    w!("WIMD"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            std::process::exit(1)
+        }
+        restart::start(&local, restore, resume, &mut document, &mut workspace);
     }
     let diagnostics = Diagnostics::new(entry, log.clone(), root.as_deref());
     if let Err(error) = unsafe { run(diagnostics, root, document, workspace) } {
@@ -182,8 +215,8 @@ fn main() {
             unsafe {
                 let _ = MessageBoxW(
                     None,
-                    w!("无法启动原型，请检查 Scintilla.dll 与运行环境。"),
-                    w!("WIMD 原生便携原型"),
+                    w!("无法启动 WIMD，请检查 Scintilla.dll 与运行环境。"),
+                    w!("WIMD"),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -535,13 +568,13 @@ fn make_menu() -> Result<HMENU> {
             (
                 w!("文件(&F)"),
                 vec![
-                    (NEW, w!("新建\tCtrl+N")),
-                    (NEW_WINDOW, w!("新窗口\tCtrl+Shift+N")),
-                    (OPEN, w!("打开…\tCtrl+O")),
+                    (NEW, w!("新建")),
+                    (NEW_WINDOW, w!("新窗口")),
+                    (OPEN, w!("打开…")),
                     (WORKSPACE, w!("打开工作区文件夹…")),
-                    (RELOAD, w!("重新加载\tF5")),
-                    (SAVE, w!("保存\tCtrl+S")),
-                    (SAVE_AS, w!("另存为…\tCtrl+Shift+S")),
+                    (RELOAD, w!("重新加载")),
+                    (SAVE, w!("保存")),
+                    (SAVE_AS, w!("另存为…")),
                     (EXPORT_PDF, w!("导出为 PDF…")),
                     (CANCEL_PDF, w!("取消 PDF 导出")),
                 ],
@@ -549,13 +582,13 @@ fn make_menu() -> Result<HMENU> {
             (
                 w!("编辑(&E)"),
                 vec![
-                    (FIND, w!("查找…\tCtrl+F")),
-                    (REPLACE_TEXT, w!("替换…\tCtrl+H")),
-                    (find_bar::NEXT, w!("查找下一个\tF3")),
-                    (find_bar::PREVIOUS, w!("查找上一个\tShift+F3")),
-                    (BOLD, w!("粗体\tCtrl+B")),
-                    (ITALIC, w!("斜体\tCtrl+I")),
-                    (STRIKE, w!("删除线\tCtrl+Shift+X")),
+                    (FIND, w!("查找…")),
+                    (REPLACE_TEXT, w!("替换…")),
+                    (find_bar::NEXT, w!("查找下一个")),
+                    (find_bar::PREVIOUS, w!("查找上一个")),
+                    (BOLD, w!("粗体")),
+                    (ITALIC, w!("斜体")),
+                    (STRIKE, w!("删除线")),
                     (INLINE_CODE, w!("行内代码")),
                     (HEADING_ONE, w!("一级标题")),
                     (HEADING_TWO, w!("二级标题")),
@@ -566,11 +599,11 @@ fn make_menu() -> Result<HMENU> {
                 w!("视图(&V)"),
                 vec![
                     (format_bar::TOGGLE, w!("显示或隐藏格式栏")),
-                    (CYCLE, w!("循环切换\tF9")),
+                    (CYCLE, w!("循环切换")),
                     (SPLIT, w!("编辑 + 预览")),
                     (EDITOR, w!("仅编辑")),
                     (PREVIEW, w!("仅预览")),
-                    (FOCUS_NEXT, w!("切换窗格焦点\tF6")),
+                    (FOCUS_NEXT, w!("切换窗格焦点")),
                     (ACCESSIBLE_PREVIEW, w!("辅助阅读预览…")),
                     (APPEARANCE, w!("外观设置…")),
                 ],
@@ -579,6 +612,7 @@ fn make_menu() -> Result<HMENU> {
                 w!("帮助(&H)"),
                 vec![
                     (825, w!("关于 WIMD…")),
+                    (827, w!("检查更新…")),
                     (826, w!("打开日志文件夹")),
                     (EXPORT_LOG, w!("导出本次诊断日志…")),
                 ],
@@ -622,7 +656,7 @@ fn make_menu() -> Result<HMENU> {
                     (sidebar::WORKSPACE_TAB, w!("工作区")),
                     (sidebar::RECENT_TAB, w!("最近文件")),
                     (sidebar::OUTLINE_TAB, w!("文档目录")),
-                    (sidebar::SIDEBAR_TOGGLE, w!("显示或隐藏侧栏\tCtrl+Shift+B")),
+                    (sidebar::SIDEBAR_TOGGLE, w!("显示或隐藏侧栏")),
                 ] {
                     AppendMenuW(panes, MF_STRING, id, label)?;
                 }
@@ -742,6 +776,7 @@ fn command(id: usize) {
         820..=823 => app::configure_open_mode(id),
         824 => keys::show(),
         825 | 826 => footer::help(id),
+        827 => update::check(),
         RELOAD => app::reload(),
         sidebar::WORKSPACE_TAB => app::set_sidebar_mode(SidebarMode::Workspace),
         sidebar::RECENT_TAB => app::set_sidebar_mode(SidebarMode::Recent),
@@ -1721,13 +1756,36 @@ unsafe extern "system" fn main_proc(
                 let _ = KillTimer(Some(window), find_bar::TIMER);
                 find_bar::timer();
             }
-            WM_CLOSE => app::request(Intent::Close),
-            WORK_READY => app::receive_work(),
-            STARTED => APP.with_borrow(|slot| {
-                if let Some(app) = slot.as_ref() {
-                    app.ready_for_input();
+            WM_QUERYENDSESSION if lparam.0 & 1 != 0 => {
+                if let Some(ok) = restart::capture() {
+                    return LRESULT(ok as isize);
                 }
-            }),
+                if restart::active() && app::dirty() {
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_ENDSESSION if lparam.0 & 1 != 0 && restart::captured() => {
+                if wparam.0 == 0 {
+                    restart::cancel();
+                } else {
+                    let _ = DestroyWindow(window);
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => app::request(Intent::Close),
+            WORK_READY => {
+                app::receive_work();
+                restart::finish(window);
+            }
+            STARTED => {
+                restart::finish(window);
+                APP.with_borrow(|slot| {
+                    if let Some(app) = slot.as_ref() {
+                        app.ready_for_input();
+                    }
+                });
+            }
             HEARTBEAT => APP.with_borrow(|slot| {
                 if let Some(app) = slot.as_ref() {
                     app.diagnostics.log.acknowledge(wparam.0 as u64);

@@ -13,24 +13,24 @@ pub const MORE: usize = 320;
 pub const TOGGLE: usize = 321;
 pub const HEIGHT: i32 = 42;
 const ITEMS: [(PCWSTR, PCWSTR, i32); 21] = [
-    (w!("H1"), w!("一级标题 (Ctrl+1)"), 34),
-    (w!("H2"), w!("二级标题 (Ctrl+2)"), 34),
-    (w!("H3"), w!("三级标题 (Ctrl+3)"), 34),
-    (w!("H4"), w!("四级标题 (Ctrl+4)"), 34),
-    (w!("H5"), w!("五级标题 (Ctrl+5)"), 34),
-    (w!("H6"), w!("六级标题 (Ctrl+6)"), 34),
-    (w!("B"), w!("粗体 (Ctrl+B)"), 30),
-    (w!("I"), w!("斜体 (Ctrl+I)"), 30),
-    (w!("S"), w!("删除线 (Ctrl+Shift+X)"), 30),
-    (w!("引用"), w!("引用 (Ctrl+Shift+9)"), 30),
-    (w!("</>"), w!("行内代码 (Ctrl+E)"), 40),
-    (w!("代码块"), w!("代码块 (Ctrl+Shift+K)"), 60),
-    (w!("链接"), w!("链接 (Ctrl+K)"), 46),
-    (w!("图片"), w!("选择本地图片 (Ctrl+Shift+I)"), 46),
-    (w!("• 列表"), w!("无序列表 (Ctrl+Shift+8)"), 58),
-    (w!("1. 列表"), w!("有序列表 (Ctrl+Shift+7)"), 62),
+    (w!("H1"), w!("一级标题"), 34),
+    (w!("H2"), w!("二级标题"), 34),
+    (w!("H3"), w!("三级标题"), 34),
+    (w!("H4"), w!("四级标题"), 34),
+    (w!("H5"), w!("五级标题"), 34),
+    (w!("H6"), w!("六级标题"), 34),
+    (w!("B"), w!("粗体"), 30),
+    (w!("I"), w!("斜体"), 30),
+    (w!("S"), w!("删除线"), 30),
+    (w!("引用"), w!("引用"), 30),
+    (w!("</>"), w!("行内代码"), 40),
+    (w!("代码块"), w!("代码块"), 60),
+    (w!("链接"), w!("链接"), 46),
+    (w!("图片"), w!("选择本地图片"), 46),
+    (w!("• 列表"), w!("无序列表"), 58),
+    (w!("1. 列表"), w!("有序列表"), 62),
     (w!("编号样式"), w!("有序列表编号样式"), 24),
-    (w!("☑ 任务"), w!("任务列表 (Ctrl+Shift+L)"), 64),
+    (w!("☑ 任务"), w!("任务列表"), 64),
     (w!("表格"), w!("插入表格"), 44),
     (w!("—"), w!("插入分割线"), 34),
     (w!("更多"), w!("更多格式"), 54),
@@ -154,11 +154,10 @@ impl Bar {
 }
 
 fn label_for(index: usize, bindings: &crate::keys::Bindings) -> Vec<u16> {
-    let tip = unsafe { ITEMS[index].1.to_string() }.unwrap_or_default();
-    let name = tip.split(" (Ctrl+").next().unwrap_or(&tip);
+    let name = unsafe { ITEMS[index].1.to_string() }.unwrap_or_default();
     let text = match crate::keys::label(FIRST + index, bindings) {
         Some(key) => format!("{name} ({key})"),
-        None => name.to_owned(),
+        None => name,
     };
     crate::wide(text.as_ref())
 }

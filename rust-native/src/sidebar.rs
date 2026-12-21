@@ -836,6 +836,10 @@ pub fn clear_icons() {
     });
 }
 
+pub fn current_root() -> Option<PathBuf> {
+    STATE.with_borrow(|s| s.as_ref()?.root.clone())
+}
+
 pub fn start_workspace(path: PathBuf) {
     let epoch = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;

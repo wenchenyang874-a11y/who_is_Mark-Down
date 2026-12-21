@@ -1,4 +1,4 @@
-#define MyAppName "WIMD"
+﻿#define MyAppName "WIMD"
 #ifndef MyAppVersion
   #error MyAppVersion must be supplied by packaging/build-release.ps1
 #endif
@@ -53,7 +53,11 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："; Flags: unchecked
 
 [Files]
+#ifdef NativePayload
+#include NativePayload
+#else
 Source: "..\artifacts\publish\win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Registry]
@@ -70,7 +74,11 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\WIM
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD"; ValueType: string; ValueData: "用 WIMD 打开"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+#ifdef NativePayload
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --workspace ""%1"""
+#else
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+#endif
 
 [Icons]
 Name: "{autoprograms}\WIMD"; Filename: "{app}\{#MyAppExeName}"
@@ -80,10 +88,13 @@ Name: "{autodesktop}\WIMD"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopico
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-update-session"; Description: "重新打开并恢复 WIMD 窗口"; Flags: nowait postinstall skipifsilent; Check: ShouldRestoreUpdateSession
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 WIMD"; Flags: nowait postinstall skipifsilent; Check: ShouldLaunchNormally
 
+#ifndef NativePayload
 [UninstallDelete]
 ; WIMD owns only this per-user settings/cache directory. User Markdown files,
 ; document assets and custom background source files are never stored here.
 Type: filesandordirs; Name: "{localappdata}\WIMD"
+
+#endif
 
 [Code]
 const
@@ -203,8 +214,43 @@ begin
       '请先在 WIMD 中手动保存文档，然后重试。';
 end;
 
+#ifdef NativePayload
+function NativeAttributes(Path: string): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+procedure RemoveLegacyFile(RelativePath, ExpectedHash: string);
+var
+  Target, Parent: string;
+begin
+  Target := AddBackslash(ExpandConstant('{app}')) + RelativePath;
+  if not FileExists(Target) then Exit;
+  Parent := Target;
+  repeat
+    if (NativeAttributes(Parent) and $400) <> 0 then Exit;
+    if CompareText(Parent, ExpandConstant('{app}')) = 0 then Break;
+    if ExtractFileDir(Parent) = Parent then Exit;
+    Parent := ExtractFileDir(Parent);
+  until False;
+  try
+    if CompareText(GetSHA256OfFile(Target), ExpectedHash) = 0 then
+      if not DeleteFile(Target) then Log('Legacy file retained: ' + RelativePath);
+  except
+    Log('Legacy file not verified: ' + RelativePath);
+  end;
+end;
+
+procedure RemoveVerifiedLegacyFiles;
+begin
+  if not ExistingInstallFound or (ExistingInstallVersion <> '1.9.5') then Exit;
+#include LegacyManifest
+end;
+#endif
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+#ifdef NativePayload
+  if CurStep = ssPostInstall then RemoveVerifiedLegacyFiles;
+#endif
   if (CurStep = ssPostInstall) and RestartRequestCreated then
   begin
     InstallationCompleted := True;

@@ -106,7 +106,7 @@ def exercise(exe, out):
         wait_until(lambda: not USER32.IsWindow(dialog), child)
         assert USER32.PostMessageW(editor, 0x104, ord("H"), 1 << 29)
         wait_until(popup, child)
-        snapshot("help", 3)
+        snapshot("help", 4)
         key(27)
         # Alt+V opens the View menu directly at the button, with no root.
         assert USER32.PostMessageW(editor, 0x104, ord("V"), 1 << 29)

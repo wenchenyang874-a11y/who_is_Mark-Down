@@ -307,10 +307,10 @@ impl Controls {
             for (button, label) in [
                 (self.replace, w!("替换当前匹配项 (Enter)")),
                 (self.replace_all, w!("全部替换")),
-                (self.previous, w!("上一个匹配项 (Shift+F3)")),
-                (self.next, w!("下一个匹配项 (F3)")),
+                (self.previous, w!("上一个匹配项")),
+                (self.next, w!("下一个匹配项")),
                 (self.close, w!("关闭 (Esc)")),
-                (self.toggle, w!("展开或收起替换 (Ctrl+H)")),
+                (self.toggle, w!("展开或收起替换")),
                 (self.regex, w!("使用正则表达式")),
                 (self.match_case, w!("区分大小写")),
                 (self.query, w!("查找 (Ctrl+Enter 换行)")),
