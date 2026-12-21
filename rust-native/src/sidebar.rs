@@ -9,7 +9,7 @@ use crate::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use wimd_markdown::Heading;
@@ -29,6 +29,14 @@ use windows::{
 
 #[path = "sidebar_icons.rs"]
 mod nav_icons;
+#[path = "sidebar_tip.rs"]
+mod tip;
+
+pub fn dismiss_tip() {
+    if let Some((tree, _, _)) = HOT_ROW.get() {
+        tip::dismiss(tree);
+    }
+}
 
 /// Corner radius for hovered and selected tree rows, in DIP.
 const ROW_RADIUS: f32 = 4.0;
@@ -588,6 +596,29 @@ unsafe extern "system" fn row_hover(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        if matches!(
+            msg,
+            WM_MOUSELEAVE
+                | WM_NCDESTROY
+                | WM_MOUSEWHEEL
+                | WM_VSCROLL
+                | WM_KEYDOWN
+                | WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_SHOWWINDOW
+                | WM_WINDOWPOSCHANGING
+                | WM_CANCELMODE
+                | TVM_DELETEITEM
+                | TVM_EXPAND
+                | TVM_ENSUREVISIBLE
+                | TVM_SELECTITEM
+        ) {
+            tip::dismiss(tree);
+        }
+        if msg == WM_TIMER && wparam.0 == tip::TIMER {
+            tip::show(tree);
+            return LRESULT(0);
+        }
         match msg {
             // Handle the release at its own client coordinates. Native NM_RCLICK
             // depends on GetMessagePos and can lose empty-space clicks entirely.
@@ -627,11 +658,13 @@ unsafe extern "system" fn row_hover(
                         current.set(row.map(|(hwnd, item)| (hwnd, item, Instant::now())))
                     });
                     if let Some((owner, item)) = previous {
+                        tip::dismiss(owner);
                         repaint_row(owner, item);
                     }
                     if let Some((owner, item)) = row {
                         repaint_row(owner, item);
                         SetTimer(Some(tree), HOVER_TIMER, 16, None);
+                        SetTimer(Some(tree), tip::TIMER, 380, None);
                     }
                 }
                 if changed && hovered(tree) {
@@ -776,6 +809,7 @@ pub fn clear_icons() {
         }
     });
 }
+
 
 pub fn start_workspace(path: PathBuf) {
     let epoch = STATE.with_borrow_mut(|slot| {
@@ -1241,33 +1275,6 @@ pub unsafe fn notification(raw: *mut NMHDR) {
         let mut slot = state.try_borrow_mut().ok()?;
         let state = slot.as_mut()?;
         let tree = header.hwndFrom;
-        if header.code == TVN_GETINFOTIPW {
-            let tip = unsafe { &mut *raw.cast::<NMTVGETINFOTIPW>() };
-            let item = id(tip.hItem);
-            let path = if tree == state.controls.recent {
-                state.recent_nodes.get(&item)
-            } else if tree == state.controls.workspace {
-                state.workspace_nodes.get(&item).map(|node| &node.path)
-            } else {
-                None
-            };
-            if let Some(path) = path {
-                let mut units = wide(path.as_os_str());
-                let path = match path.components().next() {
-                    Some(Component::Prefix(prefix)) => match prefix.kind() {
-                        Prefix::VerbatimDisk(_) => &units[4..],
-                        Prefix::VerbatimUNC(..) => {
-                            units[6] = u16::from(b'\\');
-                            &units[6..]
-                        }
-                        _ => &units[..],
-                    },
-                    _ => &units[..],
-                };
-                fill_tip(tip, path);
-            }
-            return None;
-        }
         if header.code == TVN_ITEMEXPANDINGW && tree == state.controls.workspace {
             let details = unsafe { &*raw.cast::<NMTREEVIEWW>() };
             if details.action != TVE_EXPAND || state.pending_directories >= 4 {
@@ -1367,6 +1374,13 @@ pub fn forget(path: &Path) {
         }
     })
 }
+fn display(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\UNC\")
+        .map(|v| format!(r"\\{v}"))
+        .unwrap_or_else(|| s.trim_start_matches(r"\\?\").to_owned())
+}
+
 fn context(path: PathBuf, boundary: Option<PathBuf>, dir: bool, location: POINT) {
     use crate::{dialog::input, navigation::Change};
     use windows::core::PCWSTR;
@@ -1398,12 +1412,6 @@ fn context(path: PathBuf, boundary: Option<PathBuf>, dir: bool, location: POINT)
             add(12, w!("从最近记录移除"));
         }
         crate::command_menu::context(menu, owner, location)
-    };
-    let display = |p: &Path| {
-        let s = p.to_string_lossy();
-        s.strip_prefix(r"\\?\UNC\")
-            .map(|v| format!(r"\\{v}"))
-            .unwrap_or_else(|| s.trim_start_matches(r"\\?\").to_owned())
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     match id {
@@ -1517,25 +1525,6 @@ fn pointer_hit(tree: HWND, pt: POINT) -> TVHITTESTINFO {
     };
     handle(tree, TVM_HITTEST, 0, std::ptr::from_mut(&mut hit) as isize);
     hit
-}
-
-fn fill_tip(tip: &mut NMTVGETINFOTIPW, text: &[u16]) {
-    if tip.pszText.is_null() || tip.cchTextMax <= 0 {
-        return;
-    }
-    let count = text
-        .len()
-        .saturating_sub(1)
-        .min(tip.cchTextMax as usize - 1);
-    let count = if count > 0 && (0xd800..=0xdbff).contains(&text[count - 1]) {
-        count - 1
-    } else {
-        count
-    };
-    unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), tip.pszText.0, count);
-        tip.pszText.0.add(count).write(0);
-    }
 }
 
 fn native_scroll(tree: HWND) -> SCROLLINFO {

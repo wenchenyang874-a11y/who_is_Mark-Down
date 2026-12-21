@@ -60,7 +60,7 @@ use windows::{
             Controls::{
                 DRAWITEMSTRUCT, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
                 NM_CUSTOMDRAW, NMHDR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES,
-                TVS_INFOTIP, TVS_LINESATROOT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+                TVS_LINESATROOT, TVS_NOHSCROLL, TVS_NOTOOLTIPS, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
                 WM_MOUSELEAVE,
             },
             HiDpi::*,
@@ -345,7 +345,8 @@ unsafe fn run(
                     | TVS_LINESATROOT
                     | TVS_SHOWSELALWAYS
                     | TVS_DISABLEDRAGDROP
-                    | TVS_NOHSCROLL,
+                    | TVS_NOHSCROLL
+                    | TVS_NOTOOLTIPS,
             );
         let side = sidebar::Controls {
             panel: child(
@@ -372,20 +373,19 @@ unsafe fn run(
             workspace: child(
                 WC_TREEVIEWW,
                 w!("工作区文件树"),
-                tree_flags | WINDOW_STYLE(TVS_INFOTIP),
+                tree_flags,
                 sidebar::WORKSPACE_TREE,
             )?,
             recent: child(
                 WC_TREEVIEWW,
                 w!("最近文件"),
-                tree_flags | WINDOW_STYLE(TVS_INFOTIP),
+                tree_flags,
                 sidebar::RECENT_TREE,
             )?,
             outline: child(
                 WC_TREEVIEWW,
                 w!("文档目录"),
-                // Suppress native truncated-label tips as well as callback tips.
-                tree_flags | WINDOW_STYLE(windows::Win32::UI::Controls::TVS_NOTOOLTIPS),
+                tree_flags,
                 sidebar::OUTLINE_TREE,
             )?,
         };
@@ -1610,6 +1610,7 @@ unsafe extern "system" fn main_proc(
                 wallpaper::sync(window);
             }
             WM_MOVE => {
+                sidebar::dismiss_tip();
                 viewer::owner_position_changed(window);
                 wallpaper::sync(window);
             }
@@ -1685,6 +1686,7 @@ unsafe extern "system" fn main_proc(
                 }
             }
             WM_ACTIVATE if wparam.0 & 0xffff != 0 => app::check_external(),
+            WM_ACTIVATE => sidebar::dismiss_tip(),
             WM_TIMER if wparam.0 == footer::TIMER => footer::sample(window),
             WM_TIMER if wparam.0 == FIRST_FRAME_TIMER => (),
             WM_TIMER if wparam.0 == PARSE_TIMER => {
