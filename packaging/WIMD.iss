@@ -76,8 +76,8 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --workspace ""%1"""
 
 [Icons]
-Name: "{autoprograms}\WIMD"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\WIMD"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\WIMD"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; IconIndex: 0
+Name: "{autodesktop}\WIMD"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; IconIndex: 0; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-update-session"; Description: "重新打开并恢复 WIMD 窗口"; Flags: nowait postinstall skipifsilent; Check: ShouldRestoreUpdateSession

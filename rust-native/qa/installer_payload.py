@@ -2,6 +2,7 @@
 
 No WIMD registry keys, application shutdown, uninstaller or launch commands are included.
 """
+import ctypes
 import hashlib
 from pathlib import Path
 import shutil
@@ -24,6 +25,10 @@ def exercise(compiler, setup, legacy, out):
     shipping = (Path(__file__).resolve().parents[2] / "packaging/WIMD.iss").read_text(encoding="utf-8-sig")
     assert 'AppId={{A278F55A-4D41-46B4-A1D9-DA41D8C7D655}' in shipping
     assert ' --workspace ""%1""' in shipping
+    shortcuts = shipping.split("[Icons]", 1)[1].split("[Run]", 1)[0]
+    for folder in ("autoprograms", "autodesktop"):
+        entry = next(line for line in shortcuts.splitlines() if "{" + folder + "}" in line)
+        assert r'IconFilename: "{app}\app.ico"; IconIndex: 0' in entry
     functions = shipping.split("function NativeAttributes", 1)[1].split("procedure CurStepChanged", 1)[0]
     assert "[Registry]" not in functions and "[Run]" not in functions
     script = out / "isolated.iss"
@@ -32,7 +37,7 @@ def exercise(compiler, setup, legacy, out):
 [Setup]
 AppName=WIMD payload QA
 AppId=WimdPayloadIsolatedQA
-AppVersion=2.0.0
+AppVersion=2.0.1
 OutputDir={out}
 OutputBaseFilename=isolated
 DefaultDirName={dest}
@@ -63,6 +68,17 @@ end;
     assert (dest / "Scintilla-LICENSE.txt").is_file()
     assert not list(dest.glob("unins*.exe"))
     exe = dest / "WIMD.exe"
+    # Search and file associations must work without starting WIMD.
+    extract = ctypes.windll.shell32.ExtractIconExW
+    for source in (exe, dest / "app.ico"):
+        assert extract(str(source), -1, None, None, 0) == 1
+        for size in (16, 32, 48, 256):
+            icon = ctypes.c_void_p()
+            assert ctypes.windll.shell32.SHDefExtractIconW(
+                str(source), 0, 0, ctypes.byref(icon), None, size
+            ) == 0 and icon.value
+            ctypes.windll.user32.DestroyIcon(icon)
+
     assert hashlib.sha256(exe.read_bytes()).digest() == hashlib.sha256(
         (setup.parent / "candidate/wimd-native-probe.exe").read_bytes()).digest()
     print("PASS installed payload, removed original DLL, retained modified DLL and unknown files")

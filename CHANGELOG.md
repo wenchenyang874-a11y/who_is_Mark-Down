@@ -2,6 +2,11 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.0.1] - 2026-12-21
+
+- 修复 Windows 搜索中 WIMD 显示通用程序图标的问题。程序内嵌多尺寸图标，开始菜单和桌面快捷方式明确指定应用图标。
+- 固定图标许可证的换行格式，避免 Windows 检出源码时改变文件校验值。
+
 ## [2.0.0] - 2026-12-21
 
 - 主程序切换至 Rust 原生版本，使用 Win32、Scintilla、DirectWrite 和 Direct2D。
@@ -513,6 +518,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.0.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.5...v2.0.0
 [1.9.5]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.4...v1.9.5
 [1.9.4]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.3...v1.9.4

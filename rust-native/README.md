@@ -99,7 +99,7 @@ Markdown 源码 → Document（语义、源码范围、标题）
 
 ## 构建和验证
 
-构建需要 Windows x64 Rust/MSVC、系统 VC 运行库及 Cargo.lock 对应的本地依赖缓存。使用 [Scintilla 官方下载页](https://www.scintilla.org/SciTEDownload.html) 的 SciTE 5.6.9 x64 发布包：
+构建需要 Windows x64 Rust/MSVC、Windows SDK（非默认安装位置可用环境变量 `RC` 指定 `rc.exe` 完整路径）、系统 VC 运行库及 Cargo.lock 对应的本地依赖缓存。使用 [Scintilla 官方下载页](https://www.scintilla.org/SciTEDownload.html) 的 SciTE 5.6.9 x64 发布包：
 
 ```powershell
 cargo test --workspace --offline --locked

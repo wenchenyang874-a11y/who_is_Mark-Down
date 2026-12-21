@@ -6,3 +6,4 @@ assets/fonts/**/AUTHORS.txt -text -whitespace
 
 *.rs text eol=lf
 *.py text eol=lf
+rust-native/assets/icons/LICENSE text eol=lf
