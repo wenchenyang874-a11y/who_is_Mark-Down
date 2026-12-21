@@ -1,6 +1,12 @@
 ﻿#define MyAppName "WIMD"
 #ifndef MyAppVersion
-  #error MyAppVersion must be supplied by packaging/build-release.ps1
+  #error MyAppVersion must be supplied by rust-native/build-installer.ps1
+#endif
+#ifndef NativePayload
+  #error NativePayload is required
+#endif
+#ifndef LegacyManifest
+  #error LegacyManifest is required
 #endif
 #define MyAppPublisher "wenchenyang874-a11y"
 #define MyAppURL "https://github.com/wenchenyang874-a11y/who_is_Mark-Down"
@@ -31,10 +37,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 CloseApplications=yes
-; Bug fix: the self-contained runtime contains hundreds of DLLs. Registering all
-; of them makes BOTH Preparing and RmShutdown rescan every dependency. The apphost
-; and managed entry assembly identify WIMD (including dotnet-hosted launches)
-; without probing all runtime/satellite DLLs or changing graceful close behavior.
+; Also detect running WPF 1.9.5 instances during an in-place upgrade.
 CloseApplicationsFilter={#MyAppExeName},WIMD.dll
 RestartApplications=no
 ; Local-only, timestamped phase logs make future installer delays diagnosable.
@@ -53,11 +56,7 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："; Flags: unchecked
 
 [Files]
-#ifdef NativePayload
 #include NativePayload
-#else
-Source: "..\artifacts\publish\win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-#endif
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Registry]
@@ -74,11 +73,7 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\WIM
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD"; ValueType: string; ValueData: "用 WIMD 打开"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-#ifdef NativePayload
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --workspace ""%1"""
-#else
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\WIMD\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
-#endif
 
 [Icons]
 Name: "{autoprograms}\WIMD"; Filename: "{app}\{#MyAppExeName}"
@@ -87,14 +82,6 @@ Name: "{autodesktop}\WIMD"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopico
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-update-session"; Description: "重新打开并恢复 WIMD 窗口"; Flags: nowait postinstall skipifsilent; Check: ShouldRestoreUpdateSession
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 WIMD"; Flags: nowait postinstall skipifsilent; Check: ShouldLaunchNormally
-
-#ifndef NativePayload
-[UninstallDelete]
-; WIMD owns only this per-user settings/cache directory. User Markdown files,
-; document assets and custom background source files are never stored here.
-Type: filesandordirs; Name: "{localappdata}\WIMD"
-
-#endif
 
 [Code]
 const
@@ -214,7 +201,6 @@ begin
       '请先在 WIMD 中手动保存文档，然后重试。';
 end;
 
-#ifdef NativePayload
 function NativeAttributes(Path: string): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
@@ -244,13 +230,10 @@ begin
   if not ExistingInstallFound or (ExistingInstallVersion <> '1.9.5') then Exit;
 #include LegacyManifest
 end;
-#endif
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-#ifdef NativePayload
   if CurStep = ssPostInstall then RemoveVerifiedLegacyFiles;
-#endif
   if (CurStep = ssPostInstall) and RestartRequestCreated then
   begin
     InstallationCompleted := True;

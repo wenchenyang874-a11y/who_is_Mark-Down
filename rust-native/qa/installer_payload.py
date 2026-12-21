@@ -24,7 +24,7 @@ def exercise(compiler, setup, legacy, out):
     shipping = (Path(__file__).resolve().parents[2] / "packaging/WIMD.iss").read_text(encoding="utf-8-sig")
     assert 'AppId={{A278F55A-4D41-46B4-A1D9-DA41D8C7D655}' in shipping
     assert ' --workspace ""%1""' in shipping
-    functions = shipping.split("function NativeAttributes", 1)[1].split("#endif", 1)[0]
+    functions = shipping.split("function NativeAttributes", 1)[1].split("procedure CurStepChanged", 1)[0]
     assert "[Registry]" not in functions and "[Run]" not in functions
     script = out / "isolated.iss"
     script.write_text(f"""

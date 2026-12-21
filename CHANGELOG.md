@@ -2,6 +2,13 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.0.0] - 2026-12-21
+
+- 主程序切换至 Rust 原生版本，使用 Win32、Scintilla、DirectWrite 和 Direct2D。
+- 支持在源码与预览间切换查找，提供正则匹配、多行输入、格式栏和自定义快捷键。
+- 改进工作区、最近文件与目录，修复升级后最近记录重复、打开失败选中错位和侧栏拖动闪烁。
+- 沿用原安装身份，支持从 WPF 1.9.5 导入设置与恢复更新会话。首次升级前请保存文档。
+
 ## [1.9.5] - 2026-12-03
 
 ### 修复
@@ -506,6 +513,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.0.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.5...v2.0.0
 [1.9.5]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.4...v1.9.5
 [1.9.4]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.3...v1.9.4
 [1.9.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.2...v1.9.3
