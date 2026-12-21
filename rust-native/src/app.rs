@@ -1245,6 +1245,9 @@ pub fn receive_work() {
                 });
                 if let Err(error) = result {
                     report("窗口设置保存失败", 0, &error);
+                    if error.phase == "shortcut_conflict" {
+                        status("快捷键已被其他窗口占用，设置未保存。请更换按键。");
+                    }
                 }
                 close_when_idle();
             }

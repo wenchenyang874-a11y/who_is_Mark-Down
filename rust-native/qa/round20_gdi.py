@@ -54,7 +54,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--cycles", type=int, default=1, help="Repeat the six theme changes")
     args = parser.parse_args()
+    if args.cycles < 1:
+        parser.error("--cycles must be positive")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
 
@@ -80,7 +83,7 @@ def main():
         )
         start = gdi_objects(child.pid)
         samples = []
-        for index, theme in enumerate(THEMES):
+        for index, theme in enumerate(THEMES * args.cycles):
             before = len([r for r in records(log) if r["stage"] == "appearance_applied"])
             command(settings, theme)
             command(settings, 407)

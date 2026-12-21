@@ -1308,22 +1308,11 @@ fn layout_window(host: HWND, split_only: bool) {
             repaint::exposed(host, &dirty, false);
         }
         let total = (area.width - 2 * inset).max(0);
-        let coords = area.scale(150).min(total / 2);
-        let resources = if total >= area.scale(725) {
-            area.scale(224)
-        } else {
-            0
-        };
-        let space = total - resources - coords;
-        let info = if space >= area.scale(380) {
-            space * 46 / 100
-        } else {
-            space
-        };
+        let [info, path, resources, coords] = footer::widths(&area, total);
         let mut x = inset;
         for (h, width) in [
             (window.status, info),
-            (window.path, space - info),
+            (window.path, path),
             (window.stats, resources),
             (window.cursor, coords),
         ] {

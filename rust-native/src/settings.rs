@@ -276,7 +276,25 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
         combined.open_mode = changed.open_mode;
     }
     if changed.bindings != previous.bindings {
-        combined.bindings = changed.bindings;
+        // Each process edits a snapshot. Replacing the full map silently
+        // drops other windows' edits. Validate only after applying all deltas
+        // so that swapping two keys in a single dialog remains possible.
+        for id in previous.bindings.keys() {
+            if !changed.bindings.contains_key(id) {
+                combined.bindings.remove(id);
+            }
+        }
+        for (id, binding) in changed.bindings {
+            if previous.bindings.get(&id) != Some(&binding) {
+                combined.bindings.insert(id, binding);
+            }
+        }
+        if crate::keys::has_conflict(&combined.bindings) {
+            return Err(Failure::at(
+                "shortcut_conflict",
+                io::Error::other("其他窗口已占用该快捷键"),
+            ));
+        }
     }
     if changed.mode != previous.mode {
         combined.mode = changed.mode;
@@ -371,6 +389,25 @@ pub fn lock_entry(lock_path: &Path) -> Result<File, Failure> {
 #[cfg(test)]
 mod numbering_tests {
     use super::*;
+    #[test]
+    fn independent_shortcuts_survive_reset_and_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Settings::default();
+        let mut a = base.clone();
+        a.bindings.insert(crate::SAVE, 0x71);
+        save(dir.path(), base.clone(), a.clone()).unwrap();
+        let mut b = base.clone();
+        b.bindings.insert(crate::OPEN, 0x71);
+        let error = save(dir.path(), base.clone(), b.clone()).unwrap_err();
+        assert_eq!(error.phase, "shortcut_conflict");
+        assert_eq!(load(dir.path()).unwrap().0, a);
+        b.bindings.insert(crate::OPEN, 0x73);
+        save(dir.path(), base.clone(), b.clone()).unwrap();
+        assert_eq!(load(dir.path()).unwrap().0.bindings.len(), 2);
+        save(dir.path(), a, base).unwrap();
+        assert_eq!(load(dir.path()).unwrap().0, b);
+    }
+
     #[test]
     fn file_styles_merge_independent_windows_and_remove_overrides() {
         let dir = tempfile::tempdir().unwrap();

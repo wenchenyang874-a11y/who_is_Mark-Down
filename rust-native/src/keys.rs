@@ -91,14 +91,17 @@ fn conflict(b: &Bindings, id: usize, k: u16) -> Option<&'static str> {
 pub fn decode(v: &serde_json::Value) -> Bindings {
     let mut b: Bindings = serde_json::from_value(v.clone()).unwrap_or_default();
     b.retain(|i, k| ACTIONS.iter().any(|a| a.0 == *i) && valid(*k));
-    if ACTIONS
-        .iter()
-        .any(|&(id, _, d)| conflict(&b, id, key(id, d, &b)).is_some())
-    {
+    if has_conflict(&b) {
         b.clear();
     }
     b
 }
+pub fn has_conflict(b: &Bindings) -> bool {
+    ACTIONS
+        .iter()
+        .any(|&(id, _, d)| conflict(b, id, key(id, d, b)).is_some())
+}
+
 pub fn current() -> Bindings {
     APP.with_borrow(|s| {
         s.as_ref()

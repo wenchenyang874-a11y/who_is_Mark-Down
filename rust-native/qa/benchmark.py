@@ -25,7 +25,8 @@ def one(engine, command, log, environment):
             if log.exists():
                 if engine == "native":
                     by_stage = {event["stage"]: event["elapsed_ms"] for event in records(log)}
-                    if "preview_first_draw" in by_stage:
+                    # First paint can precede the input loop while the frame is held.
+                    if {"preview_first_draw", "input_message_loop_ready", "editor_document_applied"} <= by_stage.keys():
                         preview = by_stage["preview_first_draw"]
                         ready = max(by_stage["input_message_loop_ready"], by_stage["editor_document_applied"])
                         break

@@ -65,7 +65,13 @@ def run(exe, out):
             strip.save(out / f"status-{state}.png")
             low, high = strip.convert("L").getextrema()
             assert high-low > 30, "Status label disappeared on resize"
-        print("PASS footer and maximized message")
+        x, y, width, height = box_of(host)
+        scale = USER32.GetDpiForWindow(host) / 96
+        for dip in (720, 770, 820):
+            USER32.MoveWindow(host, x, y, round(dip * scale), height, True)
+            assert USER32.IsWindowVisible(item(host, 830)), dip
+        USER32.MoveWindow(host, x, y, width, height, True)
+        print("PASS footer, width thresholds and maximized message")
         command(host, 824)
         dlg = wait_until(lambda: matching_window(child.pid, "#32770"), child)
         message(item(dlg, 10), 0x186, 3)

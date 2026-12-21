@@ -96,3 +96,46 @@ pub fn help(id: usize) {
         app::status("本次运行没有可用的日志文件夹。");
     }
 }
+
+pub(super) fn widths(area: &Geometry, total: i32) -> [i32; 4] {
+    let coords = area.scale(150).min(total / 2);
+    let available = total - coords;
+    let pair = area.scale(380);
+    let stats = area.scale(224);
+    // Reserve space for both labels before introducing CPU/memory. A separate
+    // threshold made the path disappear again while widening the window.
+    let resources = if available >= pair + stats { stats } else { 0 };
+    let space = available - resources;
+    let info = if space >= pair {
+        space * 46 / 100
+    } else {
+        space
+    };
+    [info, space - info, resources, coords]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wider_footer_never_hides_a_visible_field() {
+        for dpi in [96, 120, 144, 192] {
+            let area = Geometry {
+                width: 0,
+                height: 0,
+                dpi,
+            };
+            let mut previous = [0; 4];
+            for width in 0..=area.scale(1920) {
+                let fields = widths(&area, width);
+                assert_eq!(fields.iter().sum::<i32>(), width);
+                for (old, new) in previous.into_iter().zip(fields) {
+                    assert!(new >= 0 && (old == 0 || new > 0), "{dpi} dpi, {width} px");
+                }
+                previous = fields;
+            }
+            assert!(previous.iter().all(|v| *v > 0));
+        }
+    }
+}
