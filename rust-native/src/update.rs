@@ -1,4 +1,4 @@
-//! User-initiated updates only. The published digest comes from the official
+//! Manual or explicitly enabled startup checks. The published digest comes from the official
 //! release metadata; no filename or destination is accepted from a redirect.
 use crate::{app, remote_image, wide};
 use serde_json::Value;
@@ -86,7 +86,7 @@ fn prompt(text: &str, style: MESSAGEBOX_STYLE) -> bool {
     let msg = wide(OsStr::new(text));
     unsafe { MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("WIMD 更新"), style) == IDYES }
 }
-fn run() -> Result<(), &'static str> {
+fn run(automatic: bool) -> Result<(), &'static str> {
     let bytes = remote_image::release(&Url::parse(API).unwrap(), 1024 * 1024)
         .map_err(|_| "无法连接 GitHub，请稍后重试。")?;
     let Some(asset) = serde_json::from_slice(&bytes)
@@ -94,7 +94,9 @@ fn run() -> Result<(), &'static str> {
         .and_then(|v| parse(&v))
         .ok_or("发布信息无效或缺少可信校验值。")?
     else {
-        prompt("当前没有更高版本的正式发布。", MB_OK | MB_ICONINFORMATION);
+        if !automatic {
+            prompt("当前没有更高版本的正式发布。", MB_OK | MB_ICONINFORMATION);
+        }
         return Ok(());
     };
     if !prompt(
@@ -152,14 +154,20 @@ fn run() -> Result<(), &'static str> {
     let _ = dir.keep();
     Ok(())
 }
-pub fn check() {
+pub fn check(automatic: bool) {
     if BUSY.swap(true, Ordering::AcqRel) {
-        app::status("正在检查更新。");
+        if !automatic {
+            app::status("正在检查更新。");
+        }
         return;
     }
-    app::status("已发起更新检查，结果将在单独的窗口显示。");
-    std::thread::spawn(|| {
-        if let Err(e) = run() {
+    if !automatic {
+        app::status("已发起更新检查，结果将在单独的窗口显示。");
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = run(automatic)
+            && !automatic
+        {
             prompt(e, MB_ICONERROR | MB_OK);
         }
         BUSY.store(false, Ordering::Release);

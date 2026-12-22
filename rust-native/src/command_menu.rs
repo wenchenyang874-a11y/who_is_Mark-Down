@@ -197,6 +197,11 @@ pub fn refresh(menu: HMENU) {
         }
         let panes = GetSubMenu(view, GetMenuItemCount(Some(view)) - 1);
         for (parent, id, on) in [
+            (
+                GetSubMenu(menu, 4),
+                828,
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.settings.startup_updates)),
+            ),
             (view, format_bar::TOGGLE, formats),
             (panes, sidebar::SIDEBAR_TOGGLE, visible),
             (

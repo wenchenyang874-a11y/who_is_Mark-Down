@@ -168,6 +168,72 @@ fn multiline_preview(
     Ok(result)
 }
 
+const MAX_EDIT_BYTES: usize = 64 * 1024 * 1024;
+
+// Resolve references once, before building an edit. A typo must not erase
+// matched text. Unmatched optional groups, unlike unknown groups, are empty.
+enum Part<'a> {
+    Text(&'a str),
+    Group(usize),
+}
+
+fn template<'a>(matcher: &regex::Regex, mut s: &'a str) -> Result<Vec<Part<'a>>, &'static str> {
+    let mut parts = Vec::new();
+    while let Some((prefix, rest)) = s.split_once('$') {
+        if !prefix.is_empty() {
+            parts.push(Part::Text(prefix));
+        }
+        if let Some(after) = rest.strip_prefix('$') {
+            parts.push(Part::Text("$"));
+            s = after;
+            continue;
+        }
+        let key;
+        if let Some(after) = rest.strip_prefix('{') {
+            (key, s) = after.split_once('}').ok_or("capture")?;
+        } else {
+            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if n == 0 {
+                parts.push(Part::Text("$"));
+                s = rest;
+                continue;
+            }
+            (key, s) = rest.split_at(n);
+        }
+        let group = key
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < matcher.captures_len())
+            .or_else(|| matcher.capture_names().position(|name| name == Some(key)))
+            .ok_or("capture")?;
+        parts.push(Part::Group(group));
+    }
+    if !s.is_empty() {
+        parts.push(Part::Text(s));
+    }
+    Ok(parts)
+}
+
+fn expand(
+    parts: &[Part<'_>],
+    captures: regex::Captures<'_>,
+    out: &mut String,
+) -> Result<(), &'static str> {
+    out.clear();
+    for part in parts {
+        let segment = match part {
+            Part::Text(text) => *text,
+            Part::Group(i) => captures.get(*i).map_or("", |m| m.as_str()),
+        };
+        if out.len().saturating_add(segment.len()) > MAX_EDIT_BYTES {
+            return Err("size");
+        }
+        out.try_reserve(segment.len()).map_err(|_| "size")?;
+        out.push_str(segment);
+    }
+    Ok(())
+}
+
 pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'static str> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("cancelled");
@@ -281,6 +347,12 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
     let mut last = None;
     let mut candidate = None;
     let mut replace_all = Replacement::new(request.selection);
+    let parts = (request.regex
+        && matches!(request.action, Action::Replace | Action::ReplaceAll)
+        && request.replacement.contains('$'))
+    .then(|| template(&matcher, &request.replacement))
+    .transpose()?;
+    let mut expanded = String::new();
     for matched in matcher.find_iter(&request.document) {
         if cancelled.load(Ordering::Relaxed) {
             return Err("cancelled");
@@ -319,7 +391,20 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
                 first.get_or_insert((count, range));
             }
             Action::ReplaceAll => {
-                replace_all.add(&request.document, range, &request.replacement)?;
+                let value = if let Some(parts) = &parts {
+                    // Preserve boundary and anchor context by matching in the full document.
+                    expand(
+                        parts,
+                        matcher
+                            .captures_at(&request.document, range.start)
+                            .ok_or("capture")?,
+                        &mut expanded,
+                    )?;
+                    &expanded
+                } else {
+                    &request.replacement
+                };
+                replace_all.add(&request.document, range, value)?;
             }
         }
     }
@@ -338,6 +423,16 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
         result.replaced = replace_all.changed;
         result.edit = replace_all.finish();
     } else if let Some((ordinal, range)) = candidate.or(first).or(last) {
+        if let Some(parts) = &parts {
+            expand(
+                parts,
+                matcher
+                    .captures_at(&request.document, range.start)
+                    .ok_or("capture")?,
+                &mut expanded,
+            )?;
+            request.replacement = expanded;
+        }
         if request.action == Action::Replace
             && request.document[range.clone()] != request.replacement
         {
@@ -391,7 +486,6 @@ impl Replacement {
         let gap = &source[range.end..hit.start];
         let added = gap.len().checked_add(replacement.len()).ok_or("size")?;
         // Keep the temporary edit and Scintilla's undo snapshot within a bounded budget.
-        const MAX_EDIT_BYTES: usize = 64 * 1024 * 1024;
         if self.buffer.len().saturating_add(added) > MAX_EDIT_BYTES {
             return Err("size");
         }
@@ -437,6 +531,30 @@ mod tests {
             replacement: String::new(),
             match_case: false,
             regex: false,
+        }
+    }
+
+    #[test]
+    fn capture_replacements_are_checked_and_keep_context() {
+        for action in [Action::Replace, Action::ReplaceAll] {
+            let mut r = request("甲12 乙", r"(?P<word>[甲乙])(\d+)?", action);
+            r.regex = true;
+            r.replacement = "$2:${word}:$$:$0".into();
+            let out = run(r, &AtomicBool::new(false)).unwrap();
+            assert_eq!(
+                out.edit.unwrap().text,
+                if action == Action::Replace {
+                    "12:甲:$:甲12"
+                } else {
+                    "12:甲:$:甲12 :乙:$:乙"
+                }
+            );
+        }
+        for bad in ["$2", "${bad}", "${"] {
+            let mut r = request("abc", "(abc)", Action::ReplaceAll);
+            r.regex = true;
+            r.replacement = bad.into();
+            assert!(matches!(run(r, &AtomicBool::new(false)), Err("capture")));
         }
     }
 

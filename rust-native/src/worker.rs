@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub enum Response {
+    Counted(u64, Option<(usize, usize)>),
     DraftSaved(std::io::Result<()>),
     DraftFound(std::io::Result<Option<(crate::draft::Lease, String)>>),
     BackgroundSample(u64, Result<images::Pixels, Failure>),
@@ -35,7 +36,7 @@ pub enum Response {
         PathBuf,
         std::io::Result<(tempfile::TempPath, String)>,
     ),
-    Loaded(u64, Result<Loaded, Failure>),
+    Loaded(u64, Result<Loaded, Failure>, Option<(usize, usize)>),
     Saved(u64, Result<FileVersion, Failure>),
     Parsed {
         revision: u64,
@@ -215,7 +216,13 @@ impl Worker {
             Response::ImageImported(revision,selection,doc,result)
         });
     }
-    pub fn open(&self, operation: u64, path: PathBuf, boundary: Option<PathBuf>) {
+    pub fn open(
+        &self,
+        operation: u64,
+        path: PathBuf,
+        boundary: Option<PathBuf>,
+        profile: Option<PathBuf>,
+    ) {
         self.perform(move |log| {
             log.event("open_worker_started", json!({"operation": operation}));
             let loaded = match boundary {
@@ -224,7 +231,13 @@ impl Worker {
                 }
                 None => document::load(&path),
             };
-            Response::Loaded(operation, loaded)
+            // Startup settings may still be in flight. Fetch the bookmark off
+            // the UI thread, before publishing the document, never after input.
+            let reading = profile.and_then(|root| {
+                let file = &loaded.as_ref().ok()?.version.path;
+                settings::load(&root).ok()?.0.reading.get(file)
+            });
+            Response::Loaded(operation, loaded, reading)
         });
     }
 

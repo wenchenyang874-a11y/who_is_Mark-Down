@@ -73,6 +73,7 @@ pub enum Mode {
 pub struct State {
     pub controls: Option<Controls>,
     pub mode: Option<Mode>,
+    history: [History; 2],
     generation: u64,
     active: Option<(u64, Arc<AtomicBool>)>,
     pending: Option<Action>,
@@ -313,8 +314,8 @@ impl Controls {
                 (self.toggle, w!("展开或收起替换")),
                 (self.regex, w!("使用正则表达式")),
                 (self.match_case, w!("区分大小写")),
-                (self.query, w!("查找 (Ctrl+Enter 换行)")),
-                (self.value, w!("替换为 (Ctrl+Enter 换行)")),
+                (self.query, w!("查找 (↑↓ 历史，Ctrl+Enter 换行)")),
+                (self.value, w!("替换为 (↑↓ 历史，正则支持 $1、${name}、$$)")),
             ] {
                 let tool = TTTOOLINFOW {
                     // Unmanifested comctl32 rejects the v6-only reserved tail.
@@ -907,6 +908,15 @@ pub fn open(mode: Mode) {
 }
 
 pub fn close() {
+    if let Some(c) = APP.with_borrow(|s| s.as_ref()?.find.controls) {
+        let query = text(c.query);
+        APP.with_borrow_mut(|s| {
+            if let Some(a) = s.as_mut() {
+                a.find.history[0].record(query);
+                a.find.history[1].browsing = None;
+            }
+        });
+    }
     if let Some(panel) = APP.with_borrow(|s| {
         let f = &s.as_ref()?.find;
         f.drag?;
@@ -1055,12 +1065,95 @@ fn line_counts(c: Controls) -> [i32; 2] {
         .map(|h| unsafe { SendMessageW(h, EM_GETLINECOUNT, None, None).0.clamp(1, 5) as i32 })
 }
 
+// Keep potentially sensitive queries in this window only. Never remember
+// intermediate debounce requests or persist search text in the profile.
+#[derive(Default)]
+struct History {
+    entries: Vec<String>,
+    browsing: Option<(usize, String)>,
+    recalling: bool,
+}
+
+impl History {
+    fn record(&mut self, value: String) {
+        self.browsing = None;
+        if value.is_empty() || value.len() > 16 * 1024 {
+            return;
+        }
+        self.entries.retain(|s| s != &value);
+        self.entries.insert(0, value);
+        self.entries.truncate(20);
+    }
+
+    fn step(&mut self, current: String, older: bool) -> Option<String> {
+        if older {
+            let index = self.browsing.as_ref().map_or_else(
+                || usize::from(self.entries.first() == Some(&current)),
+                |(i, _)| i + 1,
+            );
+            let value = self.entries.get(index)?.clone();
+            self.browsing.get_or_insert((index, current)).0 = index;
+            Some(value)
+        } else {
+            let (index, original) = self.browsing.take()?;
+            if index == 0 || (index == 1 && self.entries.first() == Some(&original)) {
+                return Some(original);
+            }
+            self.browsing = Some((index - 1, original));
+            self.entries.get(index - 1).cloned()
+        }
+    }
+}
+
+pub fn history_key(control: HWND, older: bool, force: bool) -> bool {
+    let Some(index) = APP.with_borrow(|s| {
+        let f = &s.as_ref()?.find;
+        f.mode?;
+        let c = f.controls?;
+        if control == c.query {
+            Some(0)
+        } else if control == c.value {
+            Some(1)
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    let current = text(control);
+    let value = APP.with_borrow_mut(|s| {
+        let h = &mut s.as_mut()?.find.history[index];
+        if !force && h.browsing.is_none() && current.contains(['\n', '\r']) {
+            return None;
+        }
+        let value = h.step(current, older)?;
+        h.recalling = true;
+        Some(value)
+    });
+    let Some(value) = value else { return false };
+    // WM_SETTEXT synchronously sends EN_CHANGE back to the parent.
+    set_text(control, &value);
+    unsafe {
+        SendMessageW(control, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    }
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            a.find.history[index].recalling = false;
+        }
+    });
+    true
+}
+
 pub fn changed(host: HWND, control: HWND, query: bool) {
     let Some(c) = APP.with_borrow(|s| s.as_ref()?.find.controls) else {
         return;
     };
     let counts = line_counts(c);
     if APP.with_borrow_mut(|s| {
+        let history = &mut s.as_mut().unwrap().find.history[usize::from(!query)];
+        if !history.recalling {
+            history.browsing = None;
+        }
         std::mem::replace(&mut s.as_mut().unwrap().find.lines, counts) != counts
     }) {
         layout(host);
@@ -1135,6 +1228,25 @@ pub fn document_changed() {
 }
 
 pub fn request(action: Action, debounce: bool) {
+    // Cached F3/Next navigation never dispatches a worker request.
+    if action != Action::Count
+        && let Some(c) = APP.with_borrow(|s| {
+            let f = &s.as_ref()?.find;
+            f.mode?;
+            f.controls
+        })
+    {
+        let query = text(c.query);
+        let value = matches!(action, Action::Replace | Action::ReplaceAll).then(|| text(c.value));
+        APP.with_borrow_mut(|s| {
+            if let Some(a) = s.as_mut() {
+                a.find.history[0].record(query);
+                if let Some(value) = value {
+                    a.find.history[1].record(value);
+                }
+            }
+        });
+    }
     schedule(action, debounce, false);
 }
 
@@ -1384,6 +1496,7 @@ pub fn complete(
                     set_text(controls.count, &format!("{total} 处"));
                 }
             }
+            Err("capture") => set_text(controls.count, "捕获组有误"),
             Err("regex") => set_text(controls.count, "正则有误"),
             Err("size") => set_text(controls.count, "替换结果过大"),
             Err("cancelled") => (),
@@ -1603,6 +1716,20 @@ mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
 
+    #[test]
+    fn history_restores_unsubmitted_text() {
+        let mut h = History::default();
+        for v in ["a", "b", "a"] {
+            h.record(v.into());
+        }
+        assert_eq!(h.entries.len(), 2);
+        assert_eq!(h.step("new".into(), true).unwrap(), "a");
+        assert_eq!(h.step("a".into(), true).unwrap(), "b");
+        assert_eq!(h.step("b".into(), false).unwrap(), "a");
+        assert_eq!(h.step("a".into(), false).unwrap(), "new");
+        assert_eq!(h.step("a".into(), true).unwrap(), "b");
+        assert_eq!(h.step("b".into(), false).unwrap(), "a");
+    }
     #[test]
     fn find_buttons_follow_shared_input_and_skip_redundant_layout() {
         unsafe {

@@ -614,6 +614,7 @@ fn make_menu() -> Result<HMENU> {
                 vec![
                     (825, w!("关于 WIMD…")),
                     (827, w!("检查更新…")),
+                    (828, w!("启动时检查更新")),
                     (826, w!("打开日志文件夹")),
                     (EXPORT_LOG, w!("导出本次诊断日志…")),
                 ],
@@ -707,6 +708,14 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         slot.as_ref()
             .is_some_and(|app| message.hwnd == app.window.editor)
     });
+    if !shift
+        && matches!(message.wParam.0, 0x26 | 0x28)
+        && !from_editor
+        && !editor::composing(message.hwnd)
+        && find_bar::history_key(message.hwnd, message.wParam.0 == 0x26, control)
+    {
+        return true;
+    }
     if from_editor
         && control
         && !shift
@@ -777,7 +786,8 @@ fn command(id: usize) {
         820..=823 => app::configure_open_mode(id),
         824 => keys::show(),
         825 | 826 => footer::help(id),
-        827 => update::check(),
+        827 => update::check(false),
+        828 => app::toggle_startup_updates(),
         RELOAD => app::reload(),
         sidebar::WORKSPACE_TAB => app::set_sidebar_mode(SidebarMode::Workspace),
         sidebar::RECENT_TAB => app::set_sidebar_mode(SidebarMode::Recent),
@@ -1375,6 +1385,7 @@ fn layout_window(host: HWND, split_only: bool) {
             );
             x += width;
         }
+        footer::layout_changed(show_editor, show_preview);
         if side_drawn && sidebar::restack() {
             sidebar::raise_panel(window.sidebar);
         }
@@ -1749,6 +1760,10 @@ unsafe extern "system" fn main_proc(
                 app::check_external()
             }
             WM_ACTIVATE => sidebar::dismiss_tip(),
+            WM_TIMER if wparam.0 == footer::COUNT_TIMER => {
+                let _ = KillTimer(Some(window), footer::COUNT_TIMER);
+                footer::measure();
+            }
             WM_TIMER if wparam.0 == footer::TIMER => footer::sample(window),
             WM_TIMER if wparam.0 == FIRST_FRAME_TIMER => (),
             WM_TIMER if wparam.0 == PARSE_TIMER => {

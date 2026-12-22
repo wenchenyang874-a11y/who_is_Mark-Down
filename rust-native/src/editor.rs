@@ -252,6 +252,23 @@ pub fn selection(editor: HWND) -> Selection {
     }
 }
 
+pub fn selected_text(editor: HWND) -> Option<String> {
+    const SCI_GETSELTEXT: u32 = 2161;
+    if !single_selection(editor) {
+        return None;
+    }
+    // Scintilla 5.6.9 reports the payload length without the terminator.
+    // Reserve one extra byte and retain the final UTF-8 code point.
+    let size = usize::try_from(call(editor, SCI_GETSELTEXT, 0, 0)).ok()?;
+    if size == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size.checked_add(1)?];
+    call(editor, SCI_GETSELTEXT, 0, bytes.as_mut_ptr() as isize);
+    bytes.pop();
+    String::from_utf8(bytes).ok()
+}
+
 pub fn single_selection(editor: HWND) -> bool {
     call(editor, SCI_GETSELECTIONS, 0, 0) == 1 && call(editor, SCI_SELECTIONISRECTANGLE, 0, 0) == 0
 }
@@ -356,11 +373,22 @@ pub fn view(editor: HWND) -> View {
     }
 }
 
+impl View {
+    pub fn reading(first_line: usize, caret: usize) -> Self {
+        Self {
+            first_line,
+            caret,
+            anchor: caret,
+        }
+    }
+}
+
 pub fn restore_view(editor: HWND, text: &str, view: View) {
     let anchor = text.floor_char_boundary(view.anchor.min(text.len()));
     let caret = text.floor_char_boundary(view.caret.min(text.len()));
     call(editor, SCI_SETSEL, anchor, caret as isize);
-    scroll_to_source(editor, view.first_line);
+    let lines = call(editor, SCI_GETLINECOUNT, 0, 0).max(1) as usize;
+    scroll_to_source(editor, view.first_line.min(lines - 1));
 }
 
 pub fn middle_source_line(editor: HWND) -> usize {

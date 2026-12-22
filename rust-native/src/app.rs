@@ -290,6 +290,8 @@ impl App {
             next.open_mode = self.settings.open_mode;
             next.bindings.clone_from(&self.settings.bindings);
             next.image_dir.clone_from(&self.settings.image_dir);
+            next.reading.clone_from(&self.settings.reading);
+            next.startup_updates = self.settings.startup_updates;
             next.auto_reload = self.settings.auto_reload;
             next.file_reload.clone_from(&self.settings.file_reload);
             next.number_style = self.settings.number_style;
@@ -770,6 +772,23 @@ pub fn reload() {
     }
 }
 
+pub fn toggle_startup_updates() {
+    let enabled = APP.with_borrow_mut(|s| {
+        let a = s.as_mut()?;
+        if !a.options_loaded || a.root.is_none() || a.closing {
+            return None;
+        }
+        a.settings.startup_updates = !a.settings.startup_updates;
+        a.persist_settings();
+        Some(a.settings.startup_updates)
+    });
+    status(match enabled {
+        Some(true) => "已开启启动时检查更新，下次启动时检查 GitHub 正式版。",
+        Some(false) => "已关闭启动时检查更新。",
+        None => "窗口设置尚不可用。",
+    });
+}
+
 pub fn sync_recent() {
     APP.with_borrow(|slot| {
         if let Some(app) = slot.as_ref().filter(|a| !a.closing)
@@ -915,8 +934,12 @@ fn load(path: PathBuf, boundary: Option<PathBuf>, restore: bool, fragment: Optio
         if app.active_open.is_some() {
             app.queued_open = Some(request);
         } else {
-            app.worker
-                .open(operation, request.path.clone(), request.boundary.clone());
+            app.worker.open(
+                operation,
+                request.path.clone(),
+                request.boundary.clone(),
+                app.root.clone().filter(|_| !app.options_loaded),
+            );
             app.active_open = Some(request);
         }
     });
@@ -1000,12 +1023,39 @@ pub(crate) fn dirty() -> bool {
     }
 }
 
+fn remember_reading(closing: bool) {
+    APP.with_borrow_mut(|s| {
+        let Some(a) = s.as_mut() else { return };
+        let Some(file) = a.saved.as_ref() else { return };
+        if !a.options_loaded || a.root.is_none() {
+            return;
+        }
+        let editor = a.window.editor;
+        let line = if !a.show_editor && a.show_preview {
+            a.layout
+                .blocks()
+                .get(a.preview_start)
+                .map_or(a.editor_line, |b| b.source.start_line)
+        } else {
+            editor::first_source_line(editor)
+        };
+        a.settings
+            .reading
+            .remember(&file.path, line, editor::selection(editor).caret);
+        // Close persists dimensions and the reading position in a single write.
+        if !closing {
+            a.persist_settings();
+        }
+    });
+}
+
 fn apply_text(
     text: &str,
     saved: Option<FileVersion>,
     restore_view: Option<editor::View>,
     fragment: Option<String>,
 ) {
+    remember_reading(false);
     let opened = saved.as_ref().map(|file| file.path.clone());
     let Some(editor) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
@@ -1060,12 +1110,22 @@ fn apply_text(
             app.setting_text = false;
             app.suppress_scroll = false;
             app.editor_line = editor_line;
+            // Do not jump back to an off-screen caret when the first parse arrives.
+            if restore_view.is_some() {
+                app.caret_line = Some(editor::call(
+                    editor,
+                    editor::SCI_LINEFROMPOSITION,
+                    editor::selection(editor).caret,
+                    0,
+                ) as usize);
+            }
             app.diagnostics
                 .log
                 .event("editor_document_applied", json!({}));
         }
     });
     refresh_title();
+    crate::footer::cursor();
     find_bar::document_changed();
     if let Some(path) = opened {
         record_recent(path);
@@ -1138,6 +1198,7 @@ pub fn receive_work() {
             return;
         };
         match reply {
+            Response::Counted(generation, result) => crate::footer::counted(generation, result),
             Response::DraftSaved(result) => {
                 APP.with_borrow_mut(|s| {
                     if let Some(a) = s.as_mut() {
@@ -1267,13 +1328,17 @@ pub fn receive_work() {
                     show_reader();
                 }
             }
-            Response::Loaded(operation, loaded) => {
+            Response::Loaded(operation, loaded, reading) => {
                 let current = APP.with_borrow_mut(|slot| {
                     let app = slot.as_mut()?;
                     let request = app.active_open.take()?;
                     if let Some(next) = app.queued_open.take() {
-                        app.worker
-                            .open(next.operation, next.path.clone(), next.boundary.clone());
+                        app.worker.open(
+                            next.operation,
+                            next.path.clone(),
+                            next.boundary.clone(),
+                            app.root.clone().filter(|_| !app.options_loaded),
+                        );
                         app.active_open = Some(next);
                     }
                     if app.latest_open != Some(operation) || app.closing {
@@ -1304,6 +1369,26 @@ pub fn receive_work() {
                         {
                             layout(host);
                         }
+                        // Explicit navigation and update snapshots outrank bookmarks.
+                        let restore_view = restore_view.or_else(|| {
+                            if fragment.is_some() || crate::restart::pending() {
+                                return None;
+                            }
+                            let (line, caret) = APP.with_borrow(|s| {
+                                let a = s.as_ref()?;
+                                if a.saved
+                                    .as_ref()
+                                    .is_some_and(|f| f.path == value.version.path)
+                                {
+                                    return Some((
+                                        editor::first_source_line(a.window.editor),
+                                        editor::selection(a.window.editor).caret,
+                                    ));
+                                }
+                                a.settings.reading.get(&value.version.path).or(reading)
+                            })?;
+                            Some(editor::View::reading(line, caret))
+                        });
                         apply_text(&value.text, Some(value.version), restore_view, fragment);
                         status("文档已打开。");
                     }
@@ -1322,6 +1407,17 @@ pub fn receive_work() {
                         let app = slot.as_mut()?;
                         app.options_loaded = true;
                         app.options_origin = value.clone();
+                        // Never contact GitHub before the saved opt-in is known.
+                        // Session fan-out must not prompt once for every restored window.
+                        app.settings.startup_updates = value.startup_updates;
+                        app.settings.reading.clone_from(&value.reading);
+                        if !app.closing
+                            && !fallback
+                            && value.startup_updates
+                            && !crate::restart::pending()
+                        {
+                            crate::update::check(true);
+                        }
                         if fallback {
                             app.diagnostics.log.event("settings_fallback", json!({}));
                         }
@@ -1740,6 +1836,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
 }
 
 fn close() {
+    remember_reading(true);
     cancel_open();
     cancel_pdf();
     if let Some(placement) = viewer::placement() {
@@ -2599,6 +2696,7 @@ fn apply_preview_action(action: Option<Interaction>) {
 }
 
 pub fn preview_begin_selection(x: f32, y: f32) -> bool {
+    crate::footer::schedule(true);
     let captured = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return false;
@@ -2652,6 +2750,7 @@ pub fn preview_move_selection(x: f32, y: f32) {
         true
     });
     if changed {
+        crate::footer::schedule(true);
         invalidate_preview();
     }
 }

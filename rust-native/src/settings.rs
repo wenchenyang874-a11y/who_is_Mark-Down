@@ -55,6 +55,45 @@ impl SidebarMode {
     }
 }
 
+// Store only path fingerprints, source lines and caret offsets. Avoid another
+// plaintext path list and never carry a selection into a newly opened file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading(Vec<(String, usize, usize, u64)>);
+impl Reading {
+    fn key(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{:x}",
+            Sha256::digest(path.to_string_lossy().to_lowercase().as_bytes())
+        )
+    }
+    pub fn get(&self, path: &Path) -> Option<(usize, usize)> {
+        let key = Self::key(path);
+        self.0.iter().find(|v| v.0 == key).map(|v| (v.1, v.2))
+    }
+    pub fn remember(&mut self, path: &Path, line: usize, caret: usize) {
+        let key = Self::key(path);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        self.0.retain(|v| v.0 != key);
+        self.0.insert(0, (key, line, caret, stamp));
+        self.0.truncate(40);
+    }
+    fn merge(&mut self, prior: &Self, changed: &Self) {
+        for row in &changed.0 {
+            if prior.0.contains(row) || self.0.iter().any(|v| v.0 == row.0 && v.3 > row.3) {
+                continue;
+            }
+            self.0.retain(|v| v.0 != row.0);
+            self.0.push(row.clone());
+        }
+        self.0.sort_by_key(|v| std::cmp::Reverse(v.3));
+        self.0.truncate(40);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub mode: Mode,
@@ -68,6 +107,8 @@ pub struct Settings {
     pub formats: bool,
     pub number_style: u8,
     pub image_dir: String,
+    pub reading: Reading,
+    pub startup_updates: bool,
     pub auto_reload: bool,
     pub file_reload: std::collections::BTreeMap<String, bool>,
     pub file_styles: std::collections::BTreeMap<String, u8>,
@@ -120,6 +161,8 @@ impl Default for Settings {
             sidebar_visible: true,
             formats: true,
             image_dir: "img".into(),
+            reading: Reading::default(),
+            startup_updates: false,
             auto_reload: false,
             file_reload: Default::default(),
             number_style: 0,
@@ -234,6 +277,13 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
             .as_str()
             .and_then(crate::navigation::relative_folder)
             .unwrap_or_else(|| "img".into()),
+        reading: {
+            let mut r =
+                Reading(serde_json::from_value(value["reading"].clone()).unwrap_or_default());
+            r.0.truncate(40);
+            r
+        },
+        startup_updates: value["startup_updates"].as_bool().unwrap_or(false),
         auto_reload: value["auto_reload"].as_bool().unwrap_or(false),
         file_reload: serde_json::from_value(value["file_reload"].clone()).unwrap_or_default(),
         file_styles: value["file_styles"]
@@ -320,6 +370,10 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
     if changed.image_dir != previous.image_dir {
         combined.image_dir = changed.image_dir;
     }
+    combined.reading.merge(&previous.reading, &changed.reading);
+    if changed.startup_updates != previous.startup_updates {
+        combined.startup_updates = changed.startup_updates;
+    }
     if changed.auto_reload != previous.auto_reload {
         combined.auto_reload = changed.auto_reload;
     }
@@ -357,7 +411,7 @@ pub fn save(root: &Path, previous: Settings, changed: Settings) -> Result<(), Fa
         combined.picture_window = changed.picture_window;
     }
     let picture = combined.picture_window;
-    let encoded = json!({"open_mode":combined.open_mode.map(Mode::key),"bindings":combined.bindings,"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
+    let encoded = json!({"reading":combined.reading.0,"startup_updates":combined.startup_updates,"open_mode":combined.open_mode.map(Mode::key),"bindings":combined.bindings,"mode": combined.mode.key(), "ratio": combined.ratio, "width": combined.width, "height": combined.height,
         "sidebar": combined.sidebar.key(), "sidebar_visible": combined.sidebar_visible,
         "image_dir":combined.image_dir,"auto_reload":combined.auto_reload,"file_reload":combined.file_reload,"file_styles":combined.file_styles,"formats":combined.formats,"number_style":combined.number_style,"sidebar_width": combined.sidebar_width, "picture_window": {
             "width": picture.width, "height": picture.height, "maximized": picture.maximized,
@@ -389,6 +443,27 @@ pub fn lock_entry(lock_path: &Path) -> Result<File, Failure> {
 #[cfg(test)]
 mod numbering_tests {
     use super::*;
+    #[test]
+    fn reading_and_update_preference_merge_across_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let before = Settings::default();
+        assert!(!before.startup_updates);
+        let mut a = before.clone();
+        a.startup_updates = true;
+        a.reading.remember(Path::new("甲.md"), 42, 128);
+        save(root.path(), before.clone(), a).unwrap();
+        let mut b = before.clone();
+        b.reading.remember(Path::new("乙.md"), 15, 8);
+        save(root.path(), before, b).unwrap();
+        let (mut actual, _) = load(root.path()).unwrap();
+        assert!(actual.startup_updates);
+        assert_eq!(actual.reading.get(Path::new("甲.md")), Some((42, 128)));
+        assert_eq!(actual.reading.get(Path::new("乙.md")), Some((15, 8)));
+        for i in 0..60 {
+            actual.reading.remember(Path::new(&i.to_string()), i, 0);
+        }
+        assert_eq!(actual.reading.0.len(), 40);
+    }
     #[test]
     fn independent_shortcuts_survive_reset_and_conflict() {
         let dir = tempfile::tempdir().unwrap();
