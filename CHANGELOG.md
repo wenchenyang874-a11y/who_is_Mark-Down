@@ -2,6 +2,14 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.1.0] - 2026-12-22
+
+- 查找栏支持用方向键调出本窗口的查找与替换历史，正则替换支持数字及命名捕获组。
+- 重新打开文件时恢复阅读位置和光标。编辑区和预览区选中文字时，状态栏显示字数和字符数。
+- 「帮助」菜单新增「启动时检查更新」，默认关闭。下载与安装仍分别确认。
+- 新增本地草稿恢复。升级后延迟启动也可恢复多窗口。
+- 改进保存期间继续输入的响应、多个窗口的最近文件同步和大目录分页加载。
+
 ## [2.0.1] - 2026-12-21
 
 - 修复 Windows 搜索中 WIMD 显示通用程序图标的问题。程序内嵌多尺寸图标，开始菜单和桌面快捷方式明确指定应用图标。
@@ -518,6 +526,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.1.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.5...v2.0.0
 [1.9.5]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.4...v1.9.5
