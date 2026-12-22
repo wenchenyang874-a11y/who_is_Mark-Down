@@ -10,7 +10,7 @@ use crate::{
 };
 
 const RECENT_LIMIT: usize = 40;
-pub const WORKSPACE_LIMIT: usize = 1500;
+pub const WORKSPACE_PAGE: usize = 256;
 
 pub struct Entry {
     pub name: String,
@@ -21,7 +21,6 @@ pub struct Entry {
 pub struct Listing {
     pub directory: PathBuf,
     pub entries: Vec<Entry>,
-    pub limited: bool,
 }
 
 /// Enumerate only the expanded directory. Ignore reparse entries and verify a
@@ -47,7 +46,6 @@ pub fn list(root: &Path, directory: &Path) -> Result<Listing, Failure> {
     }
     let contents = fs::read_dir(&selected).map_err(|error| Failure::at("workspace_list", error))?;
     let mut entries = Vec::new();
-    let mut limited = false;
     for result in contents {
         let Ok(item) = result else { continue };
         let Ok(metadata) = item.metadata() else {
@@ -60,10 +58,6 @@ pub fn list(root: &Path, directory: &Path) -> Result<Listing, Failure> {
         let directory = metadata.is_dir();
         if !directory && !is_markdown(&path) {
             continue;
-        }
-        if entries.len() == WORKSPACE_LIMIT {
-            limited = true;
-            break;
         }
         entries.push(Entry {
             name: item.file_name().to_string_lossy().into_owned(),
@@ -81,7 +75,6 @@ pub fn list(root: &Path, directory: &Path) -> Result<Listing, Failure> {
     Ok(Listing {
         directory: selected,
         entries,
-        limited,
     })
 }
 

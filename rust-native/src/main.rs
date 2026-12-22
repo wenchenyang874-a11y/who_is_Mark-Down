@@ -13,6 +13,7 @@ mod command_menu;
 mod diagnostics;
 mod dialog;
 mod document;
+mod draft;
 mod editing;
 mod editor;
 mod engines;
@@ -155,7 +156,7 @@ fn main() {
     let mut workspace = None;
     let mut explicit = false;
     let mut resume = None;
-    let mut restore = false;
+
     while let Some(arg) = args.next() {
         if arg == OsStr::new("--log") {
             log = args.next().map(PathBuf::from);
@@ -166,7 +167,7 @@ fn main() {
             explicit = true;
             root = Some(PathBuf::from(path));
         } else if arg == OsStr::new("--restore-update-session") {
-            restore = true;
+            // A deferred launch must restore the same windows as an immediate one.
         } else if arg == OsStr::new("--resume-id") {
             resume = Some(
                 args.next()
@@ -200,7 +201,7 @@ fn main() {
             }
             std::process::exit(1)
         }
-        restart::start(&local, restore, resume, &mut document, &mut workspace);
+        restart::start(&local, resume, &mut document, &mut workspace);
     }
     let diagnostics = Diagnostics::new(entry, log.clone(), root.as_deref());
     if let Err(error) = unsafe { run(diagnostics, root, document, workspace) } {
@@ -1743,14 +1744,19 @@ unsafe extern "system" fn main_proc(
                     sidebar::notification(notification);
                 }
             }
-            WM_ACTIVATE if wparam.0 & 0xffff != 0 => app::check_external(),
+            WM_ACTIVATE if wparam.0 & 0xffff != 0 => {
+                app::sync_recent();
+                app::check_external()
+            }
             WM_ACTIVATE => sidebar::dismiss_tip(),
             WM_TIMER if wparam.0 == footer::TIMER => footer::sample(window),
             WM_TIMER if wparam.0 == FIRST_FRAME_TIMER => (),
             WM_TIMER if wparam.0 == PARSE_TIMER => {
                 let _ = KillTimer(Some(window), PARSE_TIMER);
+                app::settle_title();
                 app::submit_preview();
             }
+            WM_TIMER if wparam.0 == draft::TIMER => app::backup_tick(window),
             WM_TIMER if wparam.0 == CLOSE_TIMER => app::finish_close(),
             WM_TIMER if wparam.0 == find_bar::TIMER => {
                 let _ = KillTimer(Some(window), find_bar::TIMER);
@@ -1769,7 +1775,7 @@ unsafe extern "system" fn main_proc(
                 if wparam.0 == 0 {
                     restart::cancel();
                 } else {
-                    let _ = DestroyWindow(window);
+                    app::end_update_session();
                 }
                 return LRESULT(0);
             }
@@ -1780,6 +1786,9 @@ unsafe extern "system" fn main_proc(
             }
             STARTED => {
                 restart::finish(window);
+                if !restart::pending() {
+                    app::recover_orphan();
+                }
                 APP.with_borrow(|slot| {
                     if let Some(app) = slot.as_ref() {
                         app.ready_for_input();

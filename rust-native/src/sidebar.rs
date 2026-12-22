@@ -124,6 +124,7 @@ struct Sidebar {
     workspace_epoch: u64,
     root: Option<PathBuf>,
     workspace_nodes: HashMap<usize, WorkspaceNode>,
+    pages: HashMap<usize, (HTREEITEM, std::vec::IntoIter<crate::navigation::Entry>)>,
     pending_directories: usize,
     recent: Vec<PathBuf>,
     recent_nodes: HashMap<usize, PathBuf>,
@@ -158,6 +159,7 @@ pub fn initialize(controls: Controls) {
         workspace_epoch: 0,
         root: None,
         workspace_nodes: HashMap::new(),
+        pages: HashMap::new(),
         pending_directories: 0,
         recent: Vec::new(),
         recent_nodes: HashMap::new(),
@@ -709,7 +711,15 @@ unsafe extern "system" fn row_hover(
                     y: i32::from((lparam.0 >> 16) as i16),
                 };
                 let hit = pointer_hit(tree, pt);
-                if id(hit.hItem) != 0 && (hit.flags & (TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT)).0 != 0
+                // A continuation replaces its own tree item. Handle the whole row
+                // here, before TreeView starts native selection on a disappearing item.
+                let continuation = STATE.with_borrow(|s| {
+                    s.as_ref().is_some_and(|s| {
+                        tree == s.controls.workspace && s.pages.contains_key(&id(hit.hItem))
+                    })
+                });
+                if id(hit.hItem) != 0
+                    && (continuation || (hit.flags & (TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT)).0 != 0)
                 {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(tree));
                     handle(tree, TVM_SELECTITEM, TVGN_CARET as usize, hit.hItem.0);
@@ -847,6 +857,7 @@ pub fn start_workspace(path: PathBuf) {
         state.pending_directories = 0;
         state.root = None;
         state.active_workspace = None;
+        state.pages.clear();
         state.workspace_nodes.clear();
         clear(state.controls.workspace);
         insert(state.controls.workspace, TVI_ROOT, "正在读取工作区…", false);
@@ -914,9 +925,19 @@ pub fn finish_node(item: usize, epoch: u64, listing: Result<Listing, crate::docu
 
 impl Sidebar {
     fn add_children(&mut self, parent: HTREEITEM, listing: Listing) {
+        self.append_page(parent, listing.entries.into_iter());
+    }
+
+    // Keep the worker's sorted snapshot. Re-enumerating a mutable directory
+    // by offset would skip or duplicate files across pages.
+    fn append_page(
+        &mut self,
+        parent: HTREEITEM,
+        mut entries: std::vec::IntoIter<crate::navigation::Entry>,
+    ) {
         let tree = self.controls.workspace;
-        let has_children = !listing.entries.is_empty() || listing.limited;
-        for entry in listing.entries {
+        let has_children = entries.len() > 0;
+        for entry in entries.by_ref().take(crate::navigation::WORKSPACE_PAGE) {
             let current = self.active.as_ref() == Some(&entry.path) && !entry.directory;
             let icon = if entry.directory {
                 nav_icons::FOLDER
@@ -941,8 +962,11 @@ impl Sidebar {
                 );
             }
         }
-        if listing.limited {
-            insert(tree, parent, "目录条目较多，仅显示首批", false);
+        if entries.len() > 0 {
+            let more = insert(tree, parent, "加载更多", false);
+            if id(more) != 0 {
+                self.pages.insert(id(more), (parent, entries));
+            }
         }
         children_hint(tree, parent, has_children);
         if has_children {
@@ -954,6 +978,10 @@ impl Sidebar {
         let tree = self.controls.recent;
         let first = id(next(tree, TVGN_FIRSTVISIBLE, HTREEITEM::default()));
         let top = self.recent_nodes.get(&first).cloned();
+        let caret = id(next(tree, TVGN_CARET, HTREEITEM::default()));
+        let selected = self.recent_nodes.get(&caret).cloned();
+        let mut restore_top = None;
+        let mut restore_selection = None;
         clear(tree);
         self.recent_nodes.clear();
         self.active_recent = None;
@@ -987,9 +1015,19 @@ impl Sidebar {
                 bold(tree, item, true);
             }
             self.recent_nodes.insert(id(item), path.clone());
-            if top.as_ref() == Some(path) {
-                handle(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, item.0);
+            if top.as_ref().is_some_and(|p| same_recent(p, path)) {
+                restore_top = Some(item);
             }
+            if selected.as_ref().is_some_and(|p| same_recent(p, path)) {
+                restore_selection = Some(item);
+            }
+        }
+        // TreeView clamps the scroll position to rows already inserted.
+        if let Some(item) = restore_selection.or(self.active_recent) {
+            handle(tree, TVM_SELECTITEM, TVGN_CARET as usize, item.0);
+        }
+        if let Some(item) = restore_top {
+            handle(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, item.0);
         }
     }
 }
@@ -997,7 +1035,10 @@ impl Sidebar {
 pub fn recent_received(paths: Vec<PathBuf>) {
     STATE.with_borrow_mut(|slot| {
         let Some(state) = slot.as_mut() else { return };
+        // Preserve the current visual order, but disk membership wins.
+        // Union would resurrect entries removed from another window.
         let mut result = state.recent.clone();
+        result.retain(|old| paths.iter().any(|p| same_recent(p, old)));
         for path in paths {
             if !result.iter().any(|item| same_recent(item, &path)) {
                 result.push(path);
@@ -1295,6 +1336,7 @@ fn update_follow(line: usize, preview: bool) {
 }
 
 enum Action {
+    More(HTREEITEM),
     Expand(PathBuf, u64, usize, PathBuf),
     Open(PathBuf, Option<PathBuf>),
     Jump(u64, usize),
@@ -1373,6 +1415,9 @@ fn row_action(state: &Sidebar, tree: HWND, item: HTREEITEM, code: u32) -> Option
             Action::Open(path, None)
         });
     }
+    if tree == state.controls.workspace && state.pages.contains_key(&id(item)) {
+        return matches!(code, NM_CLICK | NM_RETURN).then_some(Action::More(item));
+    }
     if tree == state.controls.workspace && code != NM_CLICK {
         let item = state.workspace_nodes.get(&id(item))?;
         if item.directory && code != NM_RCLICK {
@@ -1391,6 +1436,20 @@ fn row_action(state: &Sidebar, tree: HWND, item: HTREEITEM, code: u32) -> Option
 
 fn perform_action(action: Option<Action>) {
     match action {
+        Some(Action::More(item)) => STATE.with_borrow_mut(|slot| {
+            let Some(s) = slot.as_mut() else { return };
+            let Some((parent, page)) = s.pages.remove(&id(item)) else {
+                return;
+            };
+            let tree = s.controls.workspace;
+            let previous = next(tree, TVGN_PREVIOUS, item);
+            handle(tree, TVM_DELETEITEM, 0, item.0);
+            s.append_page(parent, page);
+            let first = next(tree, TVGN_NEXT, previous);
+            if id(first) != 0 {
+                handle(tree, TVM_SELECTITEM, TVGN_CARET as usize, first.0);
+            }
+        }),
         Some(Action::Expand(directory, epoch, item, path)) => {
             app::scan_workspace(directory, epoch, Some((item, path)))
         }
@@ -1407,14 +1466,6 @@ pub fn refresh_workspace(root: PathBuf) {
     if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.root.as_ref() == Some(&root))) {
         start_workspace(root)
     }
-}
-pub fn forget(path: &Path) {
-    STATE.with_borrow_mut(|s| {
-        if let Some(s) = s.as_mut() {
-            s.recent.retain(|p| !same_recent(p, path));
-            s.rebuild_recent();
-        }
-    })
 }
 fn display(p: &Path) -> String {
     let s = p.to_string_lossy();

@@ -104,7 +104,10 @@ pub struct App {
     pending_reader: bool,
     pending_save: Option<SaveRequest>,
     recovered_draft: bool,
-    saving_old_revision: Option<String>,
+    draft_active: bool,
+    draft_jobs: usize,
+    draft_timer: bool,
+    saving_old_revision: Option<Arc<String>>,
     active_open: Option<OpenRequest>,
     queued_open: Option<OpenRequest>,
     latest_open: Option<u64>,
@@ -155,7 +158,7 @@ impl App {
         let worker = Worker::new(window.host, diagnostics.log.clone());
         if let Some(root) = &root {
             worker.load_settings(root.clone());
-            worker.recent(root.clone(), None);
+            worker.recent(root.clone(), None, false);
         }
         Self {
             window,
@@ -215,6 +218,9 @@ impl App {
             pending_reader: false,
             pending_save: None,
             recovered_draft: false,
+            draft_active: false,
+            draft_jobs: 0,
+            draft_timer: false,
             saving_old_revision: None,
             active_open: None,
             queued_open: None,
@@ -238,6 +244,36 @@ impl App {
         }
     }
 
+    fn draft_job(&mut self, job: crate::draft::Job) {
+        if self.worker.drafts.send(job).is_ok() {
+            self.draft_jobs += 1;
+        }
+    }
+    fn clear_draft(&mut self) {
+        if self.draft_timer {
+            unsafe {
+                let _ = KillTimer(Some(self.window.host), crate::draft::TIMER);
+            }
+            self.draft_timer = false;
+        }
+        if self.draft_active {
+            self.draft_active = false;
+            self.draft_job(crate::draft::Job::Clear);
+        }
+    }
+    fn schedule_draft(&mut self) {
+        if self.root.is_some() && !self.closing && !self.draft_timer {
+            // Do not reset on each key: continuous typing also needs checkpoints.
+            self.draft_timer = unsafe {
+                SetTimer(
+                    Some(self.window.host),
+                    crate::draft::TIMER,
+                    crate::draft::INTERVAL,
+                    None,
+                )
+            } != 0;
+        }
+    }
     // Serialize confirmations and the close-time update. A late worker must
     // never overwrite a newer file override or the final window dimensions.
     pub(crate) fn persist_settings(&mut self) {
@@ -585,6 +621,9 @@ pub fn set_mode(mode: Mode) {
 }
 
 pub fn set_sidebar_mode(mode: SidebarMode) {
+    if mode == SidebarMode::Recent {
+        sync_recent();
+    }
     let host = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         app.settings.sidebar = mode;
@@ -731,6 +770,16 @@ pub fn reload() {
     }
 }
 
+pub fn sync_recent() {
+    APP.with_borrow(|slot| {
+        if let Some(app) = slot.as_ref().filter(|a| !a.closing)
+            && let Some(root) = &app.root
+        {
+            app.worker.recent(root.clone(), None, false);
+        }
+    });
+}
+
 pub fn check_external() {
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
@@ -750,6 +799,13 @@ pub fn check_external() {
     });
 }
 
+fn history_current(write: bool) -> bool {
+    APP.with_borrow(|s| {
+        s.as_ref()
+            .is_some_and(|a| a.recent_writes <= usize::from(write))
+    })
+}
+
 fn record_recent(path: PathBuf) {
     sidebar::active_document(Some(&path));
     sidebar::record_open(&path);
@@ -758,7 +814,7 @@ fn record_recent(path: PathBuf) {
             && let Some(root) = app.root.clone()
         {
             app.recent_writes += 1;
-            app.worker.recent(root, Some(path));
+            app.worker.recent(root, Some(path), false);
         }
     });
 }
@@ -939,7 +995,7 @@ pub(crate) fn dirty() -> bool {
         return true;
     }
     match previous {
-        Some(saved) => editor::snapshot(editor) != saved,
+        Some(saved) => editor::length(editor) != saved.len() || editor::snapshot(editor) != *saved,
         None => editor::is_dirty(editor),
     }
 }
@@ -953,6 +1009,7 @@ fn apply_text(
     let opened = saved.as_ref().map(|file| file.path.clone());
     let Some(editor) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.clear_draft();
         app.setting_text = true;
         app.suppress_scroll = true;
         app.revision += 1;
@@ -1026,13 +1083,20 @@ pub fn edited() {
             return None;
         }
         app.revision += 1;
+        app.schedule_draft();
         Some(app.window.host)
     });
     if let Some(host) = changed {
         unsafe {
             SetTimer(Some(host), PARSE_TIMER, 85, None);
         }
-        refresh_title();
+        // A save may have completed behind the caret. While typing use a
+        // conservative marker; exact comparison runs on idle or before closing.
+        if APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.saving_old_revision.is_some())) {
+            title_with_dirty(true);
+        } else {
+            refresh_title();
+        }
         find_bar::document_changed();
     }
 }
@@ -1074,6 +1138,35 @@ pub fn receive_work() {
             return;
         };
         match reply {
+            Response::DraftSaved(result) => {
+                APP.with_borrow_mut(|s| {
+                    if let Some(a) = s.as_mut() {
+                        a.draft_jobs = a.draft_jobs.saturating_sub(1);
+                        a.diagnostics.log.event(
+                            "draft_write_done",
+                            json!({"ok":result.is_ok(),"pending":a.draft_jobs}),
+                        );
+                    }
+                });
+                if result.is_err() {
+                    status("无法更新恢复草稿，请手动保存文档。");
+                }
+                close_when_idle();
+            }
+            Response::DraftFound(result) => match result {
+                Ok(Some((lease, text))) if blank_for_recovery() => {
+                    restore_draft(&text);
+                    APP.with_borrow_mut(|s| {
+                        if let Some(a) = s.as_mut() {
+                            a.draft_active = true;
+                            a.draft_job(crate::draft::Job::Adopt(lease));
+                        }
+                    });
+                    status("已恢复异常退出前的草稿，请另存为。原文件保持不变。");
+                }
+                Err(_) => status("无法读取恢复目录，请检查权限。"),
+                _ => {}
+            },
             Response::Found(generation, revision, action, outcome) => {
                 find_bar::complete(generation, revision, action, outcome)
             }
@@ -1485,10 +1578,12 @@ pub fn receive_work() {
                 }
                 close_when_idle();
             }
-            Response::RecentRemoved(path, result) => {
+            Response::RecentRemoved(result) => {
                 match result {
-                    Ok(_) => {
-                        sidebar::forget(&path);
+                    Ok(paths) => {
+                        if history_current(true) {
+                            sidebar::recent_received(paths);
+                        }
                         status("已移除记录，磁盘文件保留。");
                     }
                     Err(e) => report("移除记录失败", 0, &e),
@@ -1506,7 +1601,7 @@ pub fn receive_work() {
             }
             Response::Recent(write, result) => {
                 match result {
-                    Ok(paths) => sidebar::recent_received(paths),
+                    Ok(paths) => if history_current(write){sidebar::recent_received(paths)},
                     Err(error) => APP.with_borrow(|slot| if let Some(app) = slot.as_ref() {
                         app.diagnostics.log.event("recent_failed", json!({"phase": error.phase, "os_error": error.error.raw_os_error()}));
                     }),
@@ -1614,7 +1709,12 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
         app.file_epoch += 1;
         app.external_reported = None;
         app.recovered_draft = false;
-        app.saving_old_revision = (!current).then_some(pending.snapshot);
+        if current {
+            app.clear_draft();
+        } else {
+            app.schedule_draft();
+        }
+        app.saving_old_revision = (!current).then(|| Arc::new(pending.snapshot));
         app.diagnostics.log.event(
             "save_completed",
             json!({"operation": operation, "current": current}),
@@ -1649,6 +1749,7 @@ fn close() {
         let app = slot.as_mut()?;
         let host = app.window.host;
         app.closing = true;
+        app.clear_draft();
         if app.root.is_some() {
             let placement = crate::normal_dimensions(host);
             if let Some((width, height)) = placement {
@@ -1659,6 +1760,7 @@ fn close() {
         }
         let pending = app.settings_pending.is_some()
             || app.appearance_pending.is_some()
+            || app.draft_jobs > 0
             || app.recent_writes > 0
             || app.pdf_export.is_some()
             || app.direct_save.is_some()
@@ -1684,6 +1786,7 @@ fn close_when_idle() {
             app.closing
                 && app.settings_pending.is_none()
                 && app.appearance_pending.is_none()
+                && app.draft_jobs == 0
                 && app.recent_writes == 0
                 && app.pdf_export.is_none()
                 && app.direct_save.is_none()
@@ -2841,8 +2944,16 @@ pub fn invalidate_preview() {
     }
 }
 
+pub fn settle_title() {
+    if APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.saving_old_revision.is_some())) {
+        refresh_title();
+    }
+}
+
 pub fn refresh_title() {
-    let dirty = dirty();
+    title_with_dirty(dirty());
+}
+fn title_with_dirty(dirty: bool) {
     let Some((host, title)) = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
         let name = app
@@ -2914,12 +3025,7 @@ pub fn forget_recent(path: PathBuf) {
             && let Some(root) = a.root.clone()
         {
             a.recent_writes += 1;
-            a.worker.perform(move |_| {
-                Response::RecentRemoved(
-                    path.clone(),
-                    crate::navigation::recent(&root, Some(path), true),
-                )
-            });
+            a.worker.recent(root, Some(path), true);
         }
     });
 }
@@ -3111,8 +3217,86 @@ pub fn restore_draft(text: &str) {
     APP.with_borrow_mut(|s| {
         if let Some(a) = s.as_mut() {
             a.recovered_draft = true;
+            a.schedule_draft();
         }
     });
     refresh_title();
     status("已恢复未保存内容，请另存为。原文件保持不变。");
+}
+
+// Recovery is allowed only in an untouched blank window. Recheck after
+// asynchronous discovery so an open or a keystroke always takes priority.
+fn blank_for_recovery() -> bool {
+    APP.with_borrow(|s| {
+        s.as_ref().is_some_and(|a| {
+            a.revision == 0
+                && a.saved.is_none()
+                && a.latest_open.is_none()
+                && a.pending_save.is_none()
+                && !a.closing
+        })
+    })
+}
+pub fn recover_orphan() {
+    if !blank_for_recovery() {
+        return;
+    }
+    APP.with_borrow(|s| {
+        if let Some(a) = s.as_ref()
+            && let Some(root) = a.root.clone()
+        {
+            a.worker
+                .perform(move |_| Response::DraftFound(crate::draft::claim(&root)));
+        }
+    });
+}
+
+pub fn backup_tick(host: HWND) {
+    let target = APP.with_borrow_mut(|s| {
+        let a = s.as_mut()?;
+        if !a.draft_timer || a.draft_jobs > 0 || a.closing || editor::composing(a.window.editor) {
+            return None;
+        }
+        unsafe {
+            let _ = KillTimer(Some(host), crate::draft::TIMER);
+        }
+        a.draft_timer = false;
+        Some((a.window.editor, a.root.clone()?))
+    });
+    let Some((editor, root)) = target else { return };
+    if editor::length(editor) as u64 > crate::draft::LIMIT {
+        status("文档超过 128 MiB，恢复副本未更新，请手动保存。");
+        return;
+    }
+    let changed = dirty();
+    let text = changed.then(|| editor::snapshot(editor));
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            if let Some(text) = text {
+                a.draft_active = true;
+                a.draft_job(crate::draft::Job::Write(root, text));
+            } else {
+                a.clear_draft();
+            }
+        }
+    });
+}
+
+pub fn end_update_session() {
+    let pending = APP.with_borrow_mut(|s| {
+        let Some(a) = s.as_mut() else { return false };
+        a.closing = true;
+        a.clear_draft();
+        if a.draft_jobs > 0 {
+            unsafe {
+                SetTimer(Some(a.window.host), CLOSE_TIMER, 2000, None);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !pending {
+        finish_close();
+    }
 }

@@ -26,6 +26,8 @@ use crate::{
 };
 
 pub enum Response {
+    DraftSaved(std::io::Result<()>),
+    DraftFound(std::io::Result<Option<(crate::draft::Lease, String)>>),
     BackgroundSample(u64, Result<images::Pixels, Failure>),
     ImageImported(
         u64,
@@ -60,7 +62,7 @@ pub enum Response {
     WorkspaceNode(usize, u64, Result<crate::navigation::Listing, Failure>),
     Recent(bool, Result<Vec<PathBuf>, Failure>),
     WorkspaceChanged(PathBuf, Result<(), Failure>),
-    RecentRemoved(PathBuf, Result<Vec<PathBuf>, Failure>),
+    RecentRemoved(Result<Vec<PathBuf>, Failure>),
     ExternalCheck(u64, Option<u64>),
     NewWindow(Result<(), Failure>),
 }
@@ -96,6 +98,8 @@ impl Completion {
 /// independent replaceable queue so a slow drive cannot hold up live edits.
 pub struct Worker {
     pub receiver: Receiver<Response>,
+    pub drafts: Sender<crate::draft::Job>,
+    history: Sender<(PathBuf, Option<PathBuf>, bool)>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     completion: Completion,
     log: Log,
@@ -108,6 +112,36 @@ impl Worker {
             window: window.0 as usize,
             sender,
         };
+        // The disk lock protects different processes, not submission order
+        // within a window. Use FIFO for loads, opens and removals alike.
+        let (history, requests) = mpsc::channel::<(PathBuf, Option<PathBuf>, bool)>();
+        let recent_reply = completion.clone();
+        thread::spawn(move || {
+            for (root, path, remove) in requests {
+                let write = path.is_some();
+                let result = crate::navigation::recent(&root, path, remove);
+                if !recent_reply.send(if remove {
+                    Response::RecentRemoved(result)
+                } else {
+                    Response::Recent(write, result)
+                }) {
+                    break;
+                }
+            }
+        });
+        // Serialize replacement and deletion; an older in-flight write
+        // must never resurrect a discarded draft.
+        let (drafts, jobs) = mpsc::channel();
+        let draft_reply = completion.clone();
+        thread::spawn(move || {
+            let mut lease = None;
+            for job in jobs {
+                let result = crate::draft::process(&mut lease, job);
+                if !draft_reply.send(Response::DraftSaved(result)) {
+                    break;
+                }
+            }
+        });
         let parser = completion.clone();
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let background = Arc::clone(&queue);
@@ -137,6 +171,8 @@ impl Worker {
         });
         Self {
             receiver,
+            history,
+            drafts,
             queue,
             completion,
             log,
@@ -201,13 +237,8 @@ impl Worker {
         });
     }
 
-    pub fn recent(&self, root: PathBuf, opened: Option<PathBuf>) {
-        self.perform(move |_| {
-            Response::Recent(
-                opened.is_some(),
-                crate::navigation::recent(&root, opened, false),
-            )
-        });
+    pub fn recent(&self, root: PathBuf, path: Option<PathBuf>, remove: bool) {
+        let _ = self.history.send((root, path, remove));
     }
 
     pub fn check_external(&self, epoch: u64, file: FileVersion) {

@@ -209,8 +209,11 @@ pub fn set_text(editor: HWND, text: &str) {
     mark_saved(editor);
 }
 
+pub fn length(editor: HWND) -> usize {
+    call(editor, SCI_GETTEXTLENGTH, 0, 0).max(0) as usize
+}
 pub fn snapshot(editor: HWND) -> String {
-    let length = call(editor, SCI_GETTEXTLENGTH, 0, 0).max(0) as usize;
+    let length = length(editor);
     let mut buffer = vec![0_u8; length + 1];
     call(
         editor,

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from round2 import event, message
 from round9_appearance import text
@@ -99,7 +100,9 @@ def run(exe, out):
     for index in (3, 4):
         (folder / (str(index)*32 + ".json")).write_text(
             json.dumps({"DocumentPath":str(doc), "CaretOffset":index}), encoding="utf8")
-    child = subprocess.Popen([exe, "--log", out / "multi.jsonl", "--restore-update-session"],
+    # Ordinary launch a day after installation must fan out all saved windows.
+    os.utime(request, (time.time() - 86400,) * 2)
+    child = subprocess.Popen([exe, "--log", out / "multi.jsonl"],
                              env=dict(os.environ, LOCALAPPDATA=str(out)))
     sibling = None
     try:

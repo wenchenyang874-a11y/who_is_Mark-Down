@@ -1,4 +1,4 @@
-//! WPF and Inno share a short-lived capture/restore token. No command-line
+//! WPF and Inno share a token for time-limited capture and deferred restore. No command-line
 //! argument is interpreted as a snapshot path.
 use super::*;
 use serde_json::Value;
@@ -24,6 +24,9 @@ pub fn installed() -> bool {
 pub fn active() -> bool {
     LOCAL.with_borrow(Option::is_some)
 }
+pub fn pending() -> bool {
+    PENDING.with_borrow(Option::is_some)
+}
 pub fn captured() -> bool {
     SAVED.with_borrow(Option::is_some)
 }
@@ -40,7 +43,11 @@ fn request(local: &Path, phase: &str) -> Option<String> {
     let path = legacy.join("update-restart.request");
     settings::safe_entry(&path).ok()?;
     let m = path.metadata().ok()?;
-    if m.len() > 256 || m.modified().ok()?.elapsed().ok()? > Duration::from_secs(7200) {
+    // Expire only permission to capture. A user may defer the next
+    // launch overnight. Restore is limited to unconsumed local snapshots.
+    if m.len() > 256
+        || (phase == "capture" && m.modified().ok()?.elapsed().ok()? > Duration::from_secs(7200))
+    {
         return None;
     }
     let token = fs::read_to_string(path).ok()?;
@@ -91,7 +98,6 @@ pub fn capture() -> Option<bool> {
 }
 pub fn start(
     local: &Path,
-    restore: bool,
     resume: Option<String>,
     document: &mut Option<PathBuf>,
     workspace: &mut Option<PathBuf>,
@@ -153,14 +159,16 @@ pub fn start(
         return;
     }
     if resume.is_none()
-        && restore
         && let Ok(exe) = std::env::current_exe()
     {
         for (id, _) in list.into_iter().take(31) {
-            let _ = std::process::Command::new(&exe)
+            if let Err(error) = std::process::Command::new(&exe)
                 .arg("--resume-id")
                 .arg(id)
-                .spawn();
+                .spawn()
+            {
+                eprintln!("WIMD session launch failed: {:?}", error.kind());
+            }
         }
     }
     let Ok(bytes) = fs::read(&path) else { return };
@@ -224,6 +232,9 @@ pub fn finish(host: HWND) {
             return;
         }
     }
+    if v["DocumentText"].is_string() {
+        app::backup_tick(host);
+    }
     let pos = v["CaretOffset"].as_u64().unwrap_or(0).min(i32::MAX as u64) as isize;
     let byte = editor::call(ed, 2716, 0, pos).max(0) as usize;
     editor::call(ed, 2025, byte, 0);
@@ -267,6 +278,15 @@ mod tests {
             fs::write(&file, token).unwrap();
             assert_eq!(request(tmp.path(), "restore"), None);
         }
+        fs::write(&file, "capture:20261221-42").unwrap();
+        assert!(request(tmp.path(), "capture").is_some());
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(86400))
+            .unwrap();
+        assert!(request(tmp.path(), "capture").is_none());
         fs::write(&file, "restore:20261221-42\r\n").unwrap();
         assert_eq!(
             request(tmp.path(), "restore").as_deref(),
