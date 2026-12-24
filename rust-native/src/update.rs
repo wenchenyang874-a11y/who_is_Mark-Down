@@ -1,23 +1,18 @@
 //! Manual or explicitly enabled startup checks. The published digest comes from the official
 //! release metadata; no filename or destination is accepted from a redirect.
-use crate::{app, remote_image, wide};
+use crate::remote_image;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    ffi::OsStr,
-    io::Write,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::io::Write;
 use url::Url;
-use windows::{
-    Win32::UI::WindowsAndMessaging::*,
-    core::{PCWSTR, w},
-};
+#[path = "update_dialog.rs"]
+mod dialog;
+pub use dialog::{check, route};
 
 const API: &str =
     "https://api.github.com/repos/wenchenyang874-a11y/who_is_Mark-Down/releases/latest";
 const REPO: &str = "https://github.com/wenchenyang874-a11y/who_is_Mark-Down/releases/download";
-static BUSY: AtomicBool = AtomicBool::new(false);
+
 pub fn trusted(u: &Url) -> bool {
     u.scheme() == "https"
         && u.username().is_empty()
@@ -33,7 +28,9 @@ pub fn trusted(u: &Url) -> bool {
             )
         )
 }
+#[derive(Clone)]
 struct Asset {
+    tag: String,
     url: Url,
     name: String,
     size: usize,
@@ -73,6 +70,7 @@ fn parse(v: &Value) -> Option<Option<Asset>> {
         return None;
     }
     Some(Some(Asset {
+        tag: tag.to_owned(),
         url: Url::parse(a["browser_download_url"].as_str()?).ok()?,
         name,
         size,
@@ -82,58 +80,15 @@ fn parse(v: &Value) -> Option<Option<Asset>> {
 fn valid(a: &Asset, bytes: &[u8]) -> bool {
     a.size == bytes.len() && format!("{:x}", Sha256::digest(bytes)) == a.hash
 }
-fn prompt(text: &str, style: MESSAGEBOX_STYLE) -> bool {
-    let msg = wide(OsStr::new(text));
-    unsafe { MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("WIMD 更新"), style) == IDYES }
-}
-fn lookup() -> Result<Option<Asset>, &'static str> {
-    let bytes = remote_image::release(&Url::parse(API).unwrap(), 1024 * 1024)
+fn lookup(progress: &dyn Fn(usize) -> bool) -> Result<Option<Asset>, &'static str> {
+    let bytes = remote_image::release(&Url::parse(API).unwrap(), 1024 * 1024, progress)
         .map_err(|_| "无法连接 GitHub，请稍后重试。")?;
     serde_json::from_slice(&bytes)
         .ok()
         .and_then(|v| parse(&v))
         .ok_or("发布信息无效或缺少可信校验值。")
 }
-fn handle_check(
-    automatic: bool,
-    result: Result<Option<Asset>, &'static str>,
-    offer: impl FnOnce(Asset) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
-    // Silence only background discovery. After consent, failures are interactive.
-    let Some(asset) = (match result {
-        Err(_) if automatic => return Ok(()),
-        result => result?,
-    }) else {
-        if !automatic {
-            prompt("当前没有更高版本的正式发布。", MB_OK | MB_ICONINFORMATION);
-        }
-        return Ok(());
-    };
-    offer(asset)
-}
-
-fn offer_update(asset: Asset) -> Result<(), &'static str> {
-    if !prompt(
-        &format!(
-            "发现 {}（{:.1} MiB）。现在下载吗？",
-            asset.name,
-            asset.size as f64 / 1048576.
-        ),
-        MB_YESNO | MB_DEFBUTTON2,
-    ) {
-        return Ok(());
-    }
-    let data =
-        remote_image::release(&asset.url, asset.size).map_err(|_| "下载失败或地址不受信任。")?;
-    if !valid(&asset, &data) {
-        return Err("安装包大小或 SHA-256 不匹配，已停止更新。");
-    }
-    if !prompt(
-        "安装包校验通过。是否启动安装器？安装器可能要求关闭 WIMD。",
-        MB_YESNO | MB_DEFBUTTON2,
-    ) {
-        return Ok(());
-    }
+fn install(asset: Asset, data: Vec<u8>) -> Result<(), &'static str> {
     let dir = tempfile::Builder::new()
         .prefix("WIMD-update-")
         .tempdir()
@@ -168,51 +123,10 @@ fn offer_update(asset: Asset) -> Result<(), &'static str> {
     let _ = dir.keep();
     Ok(())
 }
-pub fn check(automatic: bool) {
-    if BUSY.swap(true, Ordering::AcqRel) {
-        if !automatic {
-            app::status("正在检查更新。");
-        }
-        return;
-    }
-    if !automatic {
-        app::status("已发起更新检查，结果将在单独的窗口显示。");
-    }
-    std::thread::spawn(move || {
-        if let Err(e) = handle_check(automatic, lookup(), offer_update) {
-            prompt(e, MB_ICONERROR | MB_OK);
-        }
-        BUSY.store(false, Ordering::Release);
-    });
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    #[test]
-    fn only_automatic_discovery_errors_are_silent() {
-        assert_eq!(
-            handle_check(true, Err("offline"), |_| unreachable!()),
-            Ok(())
-        );
-        assert_eq!(
-            handle_check(false, Err("offline"), |_| unreachable!()),
-            Err("offline")
-        );
-        for automatic in [false, true] {
-            let asset = Asset {
-                name: "fixture.exe".into(),
-                size: 3,
-                hash: String::new(),
-                url: Url::parse(API).unwrap(),
-            };
-            assert_eq!(
-                handle_check(automatic, Ok(Some(asset)), |_| Err("download failed")),
-                Err("download failed")
-            );
-        }
-    }
-
     #[test]
     fn reject_untrusted_or_mismatched_updates() {
         for u in [

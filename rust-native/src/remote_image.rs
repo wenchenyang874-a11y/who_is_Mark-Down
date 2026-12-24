@@ -39,14 +39,22 @@ fn win32(error: Error) -> io::Error {
 }
 
 pub fn get(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
-    fetch(url, limit, None)
+    fetch(url, limit, None, &|_| true)
 }
 
-pub fn release(url: &Url, limit: usize) -> io::Result<Vec<u8>> {
-    fetch(url, limit, Some(5))
+pub fn release(url: &Url, limit: usize, progress: &dyn Fn(usize) -> bool) -> io::Result<Vec<u8>> {
+    fetch(url, limit, Some(5), progress)
 }
 
-fn fetch(url: &Url, limit: usize, hops: Option<usize>) -> io::Result<Vec<u8>> {
+fn fetch(
+    url: &Url,
+    limit: usize,
+    hops: Option<usize>,
+    progress: &dyn Fn(usize) -> bool,
+) -> io::Result<Vec<u8>> {
+    if !progress(0) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if hops.is_some() && !crate::update::trusted(url) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -128,7 +136,7 @@ fn fetch(url: &Url, limit: usize, hops: Option<usize>) -> io::Result<Vec<u8>> {
                 let target =
                     String::from_utf16(&location[..bytes as usize / 2]).map_err(|_| invalid())?;
                 let next = url.join(&target).map_err(|_| invalid())?;
-                return fetch(&next, limit, Some(left - 1));
+                return fetch(&next, limit, Some(left - 1), progress);
             }
             if status != 200 {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -159,6 +167,9 @@ fn fetch(url: &Url, limit: usize, hops: Option<usize>) -> io::Result<Vec<u8>> {
             }
             if bytes.len() + count as usize > limit {
                 return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            if !progress(bytes.len() + count as usize) {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             bytes.extend_from_slice(&buffer[..count as usize]);
         }

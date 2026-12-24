@@ -85,6 +85,7 @@ use windows::{
 
 const WORK_READY: u32 = WM_APP + 1;
 const STARTED: u32 = WM_APP + 2;
+const STARTUP_UPDATE: u32 = WM_APP + 4;
 const HEARTBEAT: u32 = WM_APP + 3;
 const PARSE_TIMER: usize = 1;
 const CLOSE_TIMER: usize = 2;
@@ -502,6 +503,7 @@ unsafe fn run(
             match GetMessageW(&mut message, None, 0, 0).0 {
                 -1 => return Err(Error::from_thread()),
                 0 => break,
+                _ if update::route(&message) => (),
                 _ if shortcut(host, &message) => (),
                 _ => {
                     let _ = TranslateMessage(&message);
@@ -818,7 +820,11 @@ fn command(id: usize) {
         820..=823 => app::configure_open_mode(id),
         824 => keys::show(),
         825 | 826 => footer::help(id),
-        827 => update::check(false),
+        827 => {
+            if let Some(host) = app::App::host() {
+                update::check(host, false);
+            }
+        }
         828 => app::toggle_startup_updates(),
         RELOAD => app::reload(),
         sidebar::WORKSPACE_TAB => app::set_sidebar_mode(SidebarMode::Workspace),
@@ -1775,6 +1781,7 @@ unsafe extern "system" fn main_proc(
             WM_COMMAND if matches!(wparam.0 & 0xffff, find_bar::QUERY | find_bar::VALUE) => {
                 find_bar::focus_changed()
             }
+            STARTUP_UPDATE => update::check(window, true),
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_NOTIFY if lparam.0 != 0 => {
                 let notification = lparam.0 as *mut NMHDR;

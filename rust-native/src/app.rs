@@ -1478,7 +1478,16 @@ pub fn receive_work() {
                             && value.startup_updates
                             && !crate::restart::pending()
                         {
-                            crate::update::check(true);
+                            // Creating an owned dialog can reenter the host. Wait for APP's
+                            // mutable borrow to end before creating the hidden check window.
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                    Some(app.window.host),
+                                    crate::STARTUP_UPDATE,
+                                    Default::default(),
+                                    Default::default(),
+                                );
+                            }
                         }
                         if fallback {
                             app.diagnostics.log.event("settings_fallback", json!({}));
