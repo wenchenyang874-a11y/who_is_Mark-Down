@@ -2,6 +2,16 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.2.0] - 2026-12-24
+
+- 支持拖入文件或文件夹，按 Ctrl+P 模糊查找并快速打开文件。
+- 查找新增全字匹配，编辑区可限定在选区内查找、替换。降低大量匹配时的内存占用。
+- 支持快捷复制、删除、上下移动行，在源码表格右键菜单中增删行列、调整对齐。
+- 新增全文字数、字符数和预计阅读时间。图片查看器可双击切换原始大小和适应窗口。
+- 支持将当前编辑内容导出为独立 HTML，包含样式及可嵌入的本地图片。
+- 加强草稿恢复保护，改进保存失败后的重试和更新失败提示。
+- 修复查找框拖动结束和多级目录展开、折叠时的闪烁。目录内容即时切换，仅箭头旋转。
+
 ## [2.1.0] - 2026-12-22
 
 - 查找栏支持用方向键调出本窗口的查找与替换历史，正则替换支持数字及命名捕获组。
@@ -526,6 +536,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.2.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v1.9.5...v2.0.0

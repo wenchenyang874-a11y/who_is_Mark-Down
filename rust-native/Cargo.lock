@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "wimd-native-probe"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "pulldown-cmark",
