@@ -11,6 +11,7 @@ resolver = "3"
 [dependencies]
 sha2 = "=0.10.9"
 base64 = "=0.22.1"
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 regex = "=1.13.2"
 resvg = { version = "=0.49.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 # Same version resvg already pins; used directly for shell decoration coverage.

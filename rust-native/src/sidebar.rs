@@ -27,6 +27,8 @@ use windows::{
     core::{PWSTR, w},
 };
 
+#[path = "sidebar_motion.rs"]
+mod motion;
 #[path = "sidebar_icons.rs"]
 mod nav_icons;
 #[path = "sidebar_tip.rs"]
@@ -65,6 +67,7 @@ pub fn width(area: &Geometry, value: i32) -> i32 {
 
 thread_local! {
     static STATE: RefCell<Option<Sidebar>> = const { RefCell::new(None) };
+    static DISCLOSURE: Cell<Option<HWND>>=const{Cell::new(None)};
     static HOT_ROW: Cell<Option<(HWND, HTREEITEM, Instant)>> = const { Cell::new(None) };
     /// What the sidebar last showed. Raising a window in the z-order
     /// invalidates it, so the stack is only rebuilt when this key changes;
@@ -148,7 +151,12 @@ pub fn initialize(controls: Controls) {
         );
         handle(tree, CCM_SETVERSION, 5, 0);
         unsafe {
-            let _ = SetWindowSubclass(tree, Some(row_hover), 1, 0);
+            let _ = SetWindowSubclass(
+                tree,
+                Some(row_hover),
+                1,
+                usize::from(tree != controls.recent),
+            );
         }
     }
     unsafe {
@@ -386,7 +394,10 @@ pub unsafe fn custom_draw(pointer: *mut NMHDR) -> u32 {
             // TVM_SETITEM can synchronously request custom paint while rebuilding
             // a hidden recent tree. Its clipped DC cannot blend the icon or
             // active marker. ShowWindow will paint the current model in full.
-            if !unsafe { IsWindowVisible(tree).as_bool() } {
+            // TreeView can draw its caret directly to a window DC while
+            // restoring redraw. That exposes the background before the label.
+            // The buffered paint below the disclosure transaction owns all rows.
+            if DISCLOSURE.get() == Some(tree) || !unsafe { IsWindowVisible(tree).as_bool() } {
                 return CDRF_SKIPDEFAULT;
             }
             let row = HTREEITEM(item.nmcd.dwItemSpec as isize);
@@ -443,7 +454,7 @@ fn paint_row(
     let bounds = RECT {
         left: area.scale(2),
         top: rect.top + area.scale(2),
-        right: area.width - area.scale(3),
+        right: row_width(tree, &area) - area.scale(3),
         bottom: rect.bottom - area.scale(2),
     };
     let background = palette.navigation().mix(
@@ -528,11 +539,7 @@ fn paint_row(
                 top: y - half,
                 bottom: y + half,
             };
-            let icon = if item.state.0 & TVIS_EXPANDED.0 != 0 {
-                chrome_paint::Icon::ChevronDown
-            } else {
-                chrome_paint::Icon::ChevronRight
-            };
+            let icon = motion::icon(tree, row, item.state.0 & TVIS_EXPANDED.0 != 0);
             chrome_paint::icon(dc, &slot, icon, if current { ink } else { palette.muted });
         }
         rect.right = bounds.right - area.scale(7);
@@ -589,20 +596,54 @@ fn repaint_row(tree: HWND, row: HTREEITEM) {
     }
 }
 
+// Native TreeView adds and removes its non-client scrollbar immediately.
+// Keep row text and selection geometry independent of that style change.
+fn row_width(tree: HWND, area: &Geometry) -> i32 {
+    unsafe {
+        let mut r = RECT::default();
+        if matches!(GetDlgCtrlID(tree) as usize, OUTLINE_TREE | WORKSPACE_TREE)
+            && GetWindowRect(tree, &mut r).is_ok()
+        {
+            let gutter =
+                windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXVSCROLL, area.dpi as u32);
+            return area.width.min(r.right - r.left - gutter);
+        }
+    }
+    area.width
+}
+fn sync_tree_rail(tree: HWND) {
+    if unsafe { IsWindowVisible(tree) }.as_bool()
+        && let Ok(host) = unsafe { GetParent(tree) }
+    {
+        crate::scrollbar::sync_sidebar(host, Some(tree), false);
+    }
+}
+
 unsafe extern "system" fn row_hover(
     tree: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     _: usize,
-    _: usize,
+    expandable: usize,
 ) -> LRESULT {
     unsafe {
-        // TreeView can erase its client before the first NM_CUSTOMDRAW even
-        // with TVS_EX_DOUBLEBUFFER. During resize, compose the background and
-        // all visible rows in a single buffer before copying to the window.
+        if expandable != 0 {
+            match msg {
+                WM_TIMER if wparam.0 == motion::TIMER => {
+                    motion::tick(tree);
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL | WM_VSCROLL | WM_NCDESTROY | TVM_DELETEITEM | WM_SETREDRAW
+                | WM_SHOWWINDOW | WM_THEMECHANGED => motion::stop(tree),
+                _ => {}
+            }
+        }
+        // Expanding a branch can add/remove the native scrollbar. TreeView
+        // then erases even unchanged rows before NM_CUSTOMDRAW, despite
+        // TVS_EX_DOUBLEBUFFER. Keep the erase and all row paints off screen.
         if matches!(msg, WM_ERASEBKGND | WM_PAINT)
-            && crate::sidebar_dragging()
+            && (expandable != 0 || crate::sidebar_dragging())
             && !appearance::current().high_contrast()
         {
             if msg == WM_ERASEBKGND {
@@ -612,15 +653,24 @@ unsafe extern "system" fn row_hover(
             if GetClientRect(tree, &mut client).is_ok() {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(tree, &mut ps);
-                chrome_paint::buffered(dc, &client, appearance::current().navigation(), |buffer| {
-                    DefSubclassProc(
-                        tree,
-                        WM_PRINTCLIENT,
-                        WPARAM(buffer.0 as usize),
-                        LPARAM(PRF_CLIENT as isize),
+                if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
+                    chrome_paint::buffered(
+                        dc,
+                        &client,
+                        appearance::current().navigation(),
+                        |buffer| {
+                            DefSubclassProc(
+                                tree,
+                                WM_PRINTCLIENT,
+                                WPARAM(buffer.0 as usize),
+                                LPARAM(PRF_CLIENT as isize),
+                            );
+                        },
                     );
-                });
+                }
                 let _ = EndPaint(tree, &ps);
+                // The buffered path bypasses the normal WM_PAINT tail.
+                sync_tree_rail(tree);
                 return LRESULT(0);
             }
         }
@@ -711,6 +761,43 @@ unsafe extern "system" fn row_hover(
                     y: i32::from((lparam.0 >> 16) as i16),
                 };
                 let hit = pointer_hit(tree, pt);
+                if (hit.flags & TVHT_ONITEMBUTTON).0 != 0 && id(hit.hItem) != 0 {
+                    // Native expansion scrolls a long branch to the top. Preserve
+                    // the disclosure target under the pointer for a second click.
+                    let first = next(tree, TVGN_FIRSTVISIBLE, HTREEITEM::default());
+                    // Do not enter TreeView's native click loop for the outline.
+                    // It draws a transient focus border and can issue NM_CLICK at
+                    // GetMessagePos after the target moved. Use the hit-tested row.
+                    if GetDlgCtrlID(tree) == OUTLINE_TREE as i32 {
+                        let expanding = !is_expanded(tree, hit.hItem);
+                        // TreeView can scroll pixels directly when expanding a deep
+                        // branch. Defer painting until its viewport is restored.
+                        let old = DISCLOSURE.replace(Some(tree));
+                        DefSubclassProc(tree, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+                        handle(tree, TVM_EXPAND, TVE_TOGGLE.0 as usize, hit.hItem.0);
+                        if expanding
+                            && id(first) != 0
+                            && next(tree, TVGN_FIRSTVISIBLE, HTREEITEM::default()) != first
+                        {
+                            handle(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, first.0);
+                        }
+                        DefSubclassProc(tree, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+                        DISCLOSURE.set(old);
+                        motion::begin(tree, hit.hItem, expanding);
+                        sync_tree_rail(tree);
+                        crate::repaint::control(tree);
+                        return LRESULT(0);
+                    }
+                    let result = DefSubclassProc(tree, msg, wparam, lparam);
+                    if id(first) != 0
+                        && is_expanded(tree, hit.hItem)
+                        && next(tree, TVGN_FIRSTVISIBLE, HTREEITEM::default()) != first
+                    {
+                        handle(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, first.0);
+                        crate::repaint::control(tree);
+                    }
+                    return result;
+                }
                 // A continuation replaces its own tree item. Handle the whole row
                 // here, before TreeView starts native selection on a disappearing item.
                 let continuation = STATE.with_borrow(|s| {
@@ -781,11 +868,8 @@ unsafe extern "system" fn row_hover(
                 }
             });
         }
-        if msg == WM_PAINT
-            && IsWindowVisible(tree).as_bool()
-            && let Ok(host) = GetParent(tree)
-        {
-            crate::scrollbar::sync_sidebar(host, Some(tree), false);
+        if msg == WM_PAINT {
+            sync_tree_rail(tree);
         }
         result
     }
@@ -925,6 +1009,9 @@ pub fn finish_node(item: usize, epoch: u64, listing: Result<Listing, crate::docu
 
 impl Sidebar {
     fn add_children(&mut self, parent: HTREEITEM, listing: Listing) {
+        if !listing.entries.is_empty() {
+            motion::begin(self.controls.workspace, parent, true);
+        }
         self.append_page(parent, listing.entries.into_iter());
     }
 
@@ -1345,6 +1432,21 @@ enum Action {
 
 pub unsafe fn notification(raw: *mut NMHDR) {
     let header = unsafe { raw.read() };
+    // Ignore programmatic rebuilds, including initial expansion of the outline.
+    if header.code == TVN_ITEMEXPANDINGW
+        && DISCLOSURE.get() != Some(header.hwndFrom)
+        && matches!(header.idFrom, OUTLINE_TREE | WORKSPACE_TREE)
+        && STATE.with(|s| s.try_borrow().is_ok())
+    {
+        let info = unsafe { &*raw.cast::<NMTREEVIEWW>() };
+        if matches!(info.action, TVE_EXPAND | TVE_COLLAPSE) {
+            motion::begin(
+                header.hwndFrom,
+                info.itemNew.hItem,
+                info.action == TVE_EXPAND,
+            );
+        }
+    }
     if header.code == TVN_SELCHANGEDW
         && matches!(header.idFrom, WORKSPACE_TREE | RECENT_TREE | OUTLINE_TREE)
     {

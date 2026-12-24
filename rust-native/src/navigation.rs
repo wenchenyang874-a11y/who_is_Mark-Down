@@ -91,7 +91,7 @@ pub fn inside(root: &Path, target: &Path) -> Result<PathBuf, Failure> {
     Ok(candidate)
 }
 
-fn is_markdown(path: &Path) -> bool {
+pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| {

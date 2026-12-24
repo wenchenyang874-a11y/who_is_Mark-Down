@@ -42,7 +42,7 @@ pub fn cursor() {
 
 // Count CJK characters individually and other alphanumeric runs as words.
 // Character count includes punctuation and spaces, excluding line endings.
-fn counts(text: &str) -> (usize, usize) {
+pub(crate) fn counts(text: &str) -> (usize, usize) {
     let (mut words, mut chars, mut word) = (0, 0, false);
     for ch in text.chars() {
         chars += usize::from(!matches!(ch, '\r' | '\n'));

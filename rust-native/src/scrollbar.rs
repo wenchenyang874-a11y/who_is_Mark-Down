@@ -213,7 +213,8 @@ pub fn sync_sidebar(host: HWND, tree: Option<HWND>, raise: bool) {
                 && GetWindowRect(tree, &mut rect).is_ok()
                 && GetClientRect(tree, &mut client).is_ok()
                 && ClientToScreen(tree, &mut origin).as_bool()
-                && rect.right > origin.x + client.right
+                && (rect.right > origin.x + client.right
+                    || GetDlgCtrlID(tree) as usize == sidebar::OUTLINE_TREE)
         });
         let Some(tree) = visible else {
             SIDEBAR_RANGE.set(None);
@@ -226,8 +227,17 @@ pub fn sync_sidebar(host: HWND, tree: Option<HWND>, raise: bool) {
             SetWindowLongPtrW(rail, GWLP_USERDATA, tree.0 as isize);
         }
         let height = rect.bottom - origin.y;
-        let width = rect.right - origin.x - client.right;
-        origin.x += client.right;
+        // Keep the outline gutter covered even without overflow. Otherwise
+        // TreeView briefly exposes a system scrollbar before our next paint.
+        let width = if GetDlgCtrlID(tree) as usize == sidebar::OUTLINE_TREE {
+            windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(
+                SM_CXVSCROLL,
+                windows::Win32::UI::HiDpi::GetDpiForWindow(tree),
+            )
+        } else {
+            rect.right - origin.x - client.right
+        };
+        origin.x = rect.right - width;
         let mut current = RECT::default();
         let _ = GetWindowRect(rail, &mut current);
         let moved = raise

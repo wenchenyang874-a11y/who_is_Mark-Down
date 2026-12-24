@@ -608,6 +608,7 @@ fn create(owner: HWND, placement: PictureWindow) -> Result<(HWND, HWND)> {
             ..Default::default()
         };
         let canvas_class = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpszClassName: CANVAS_CLASS,
             lpfnWndProc: Some(canvas_proc),
             hCursor: LoadCursorW(None, IDC_SIZEALL)?,
@@ -1181,6 +1182,17 @@ unsafe extern "system" fn canvas_proc(
                 }
             }),
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
+            WM_LBUTTONDBLCLK => {
+                let point = ((lparam.0 as i16) as f32, ((lparam.0 >> 16) as i16) as f32);
+                change_view(|view, image, area| {
+                    if view.fit {
+                        view.zoom(image, area, point, 1.0)
+                    } else {
+                        view.reset(image, area)
+                    }
+                });
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN => {
                 let at = point(lparam);
                 let drag = VIEWER.with_borrow_mut(|state| {
@@ -1212,7 +1224,11 @@ unsafe extern "system" fn canvas_proc(
                     SetCapture(window);
                 }
             }
-            WM_MOUSEMOVE if GetCapture() == window => drag_canvas(point(lparam), false),
+            // Capture can also deliver hover moves without the left button.
+            // Only actual drag samples may alter the viewport before button-up.
+            WM_MOUSEMOVE if wparam.0 & 1 != 0 && GetCapture() == window => {
+                drag_canvas(point(lparam), false)
+            }
             WM_LBUTTONUP if GetCapture() == window => {
                 drag_canvas(point(lparam), true);
                 let _ = ReleaseCapture();

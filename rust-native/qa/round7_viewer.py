@@ -132,6 +132,12 @@ def exercise(exe, output):
         repaint(canvas)
         preview_picture(window, canvas, output / "image-fit.png")
 
+        fit_label = status_text()
+        message(canvas, 0x203, 1, pack(100, 100))
+        wait_until(lambda: "100%" in status_text(), child)
+        message(canvas, 0x203, 1, pack(100, 100))
+        wait_until(lambda: status_text() == fit_label, child)
+
         # At 100%, adjacent outputs alternate exactly as the source pixels do.
         assert USER32.PostMessageW(canvas, 0x0100, ord("1"), 0)
         wait_until(lambda: "100%" in status_text(), child)
@@ -185,6 +191,8 @@ def exercise(exe, output):
         center_x, center_y = (left + right) // 2, (top + bottom) // 2
         message(canvas, 0x0201, 1, pack(center_x, center_y))
         message(canvas, 0x0200, 1, pack(center_x + round(58 * scale), center_y + round(27 * scale)))
+        repaint(canvas)
+        message(canvas, 0x0200, 0, pack(center_x + round(125 * scale), center_y))
         repaint(canvas)
         dragged = preview_picture(window, canvas, output / "image-navigator-dragged.png")
         assert navigator_box(dragged)[0] > left + round(36 * scale)

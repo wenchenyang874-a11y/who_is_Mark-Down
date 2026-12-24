@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub enum Response {
+    Productivity(crate::productivity::Reply),
     Counted(u64, Option<(usize, usize)>),
     DraftSaved(Option<u64>, std::io::Result<()>),
     DraftFound(std::io::Result<Option<(crate::draft::Lease, String)>>),

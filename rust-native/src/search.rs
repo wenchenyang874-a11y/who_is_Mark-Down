@@ -33,6 +33,8 @@ impl Action {
 // use the streaming locator and keep the exact total instead.
 const HIT_LIMIT: usize = 65536;
 pub struct Request {
+    pub whole: bool,
+    pub scope: Option<Range<usize>>,
     pub document: std::sync::Arc<String>,
     pub preview: Option<std::sync::Arc<wimd_markdown::Layout>>,
     pub selection: Selection,
@@ -267,6 +269,11 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
     } else {
         regex::escape(&request.query)
     };
+    let pattern = if request.whole {
+        format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}")
+    } else {
+        pattern
+    };
     if request.replacement.contains(['\r', '\n']) {
         let eol = match request
             .document
@@ -356,9 +363,11 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
     .then(|| template(&matcher, &request.replacement))
     .transpose()?;
     let mut expanded = String::new();
-    let mut plain = matcher.find_iter(&request.document);
+    let scope = request.scope.clone().unwrap_or(0..request.document.len());
+    let subject = request.document.get(scope.clone()).ok_or("scope")?;
+    let mut plain = matcher.find_iter(subject);
     let mut grouped = (parts.is_some() && request.action == Action::ReplaceAll)
-        .then(|| matcher.captures_iter(&request.document));
+        .then(|| matcher.captures_iter(subject));
     loop {
         let captures = grouped.as_mut().and_then(Iterator::next);
         let matched = match &captures {
@@ -376,7 +385,7 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
             continue;
         }
         count += 1;
-        let range = matched.range();
+        let range = matched.start() + scope.start..matched.end() + scope.start;
         if count <= HIT_LIMIT && !matches!(request.action, Action::Replace | Action::ReplaceAll) {
             line += request.document[offset..range.start]
                 .bytes()
@@ -443,7 +452,7 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
             expand(
                 parts,
                 matcher
-                    .captures_at(&request.document, range.start)
+                    .captures_at(subject, range.start - scope.start)
                     .ok_or("capture")?,
                 &mut expanded,
             )?;
@@ -539,6 +548,8 @@ mod tests {
 
     fn request(document: &str, query: &str, action: Action) -> Request {
         Request {
+            whole: false,
+            scope: None,
             document: document.to_owned().into(),
             preview: None,
             query: query.into(),
@@ -548,6 +559,20 @@ mod tests {
             match_case: false,
             regex: false,
         }
+    }
+
+    #[test]
+    fn word_boundary_and_scoped_replacement_keep_original_offsets() {
+        let text = "中 cat catalog cat cat";
+        let mut req = request(text, "cat", Action::ReplaceAll);
+        req.scope = Some(4..19);
+        req.whole = true;
+        req.replacement = "猫".into();
+        let result = run(req, &AtomicBool::new(false)).unwrap();
+        let mut out = text.to_owned();
+        let edit = result.edit.unwrap();
+        out.replace_range(edit.range, &edit.text);
+        assert_eq!(out, "中 猫 catalog 猫 cat");
     }
 
     #[test]

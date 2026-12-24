@@ -41,6 +41,8 @@ pub const QUERY: usize = 180;
 pub const VALUE: usize = 181;
 pub const PREVIOUS: usize = 182;
 pub const NEXT: usize = 183;
+pub const WORD: usize = 209;
+pub const RANGE: usize = 210;
 pub const REGEX: usize = 208;
 pub const CASE: usize = 184;
 // IDs 185..187 belong to the scroll rails. GetDlgItem would otherwise
@@ -84,6 +86,9 @@ pub struct State {
     layer: Option<HWND>,
     limits: RECT,
     regex: bool,
+    whole: bool,
+    scope_range: Option<std::ops::Range<usize>>,
+    scope_stale: bool,
     pub matches: Matches,
     pub reveal: bool,
     pub miss: bool,
@@ -107,6 +112,8 @@ pub struct Controls {
     next: HWND,
     match_case: HWND,
     regex: HWND,
+    word: HWND,
+    range: HWND,
     close: HWND,
     replace: HWND,
     replace_all: HWND,
@@ -206,6 +213,20 @@ impl Controls {
                     w!("BUTTON"),
                     w!("下一个"),
                     NEXT,
+                    crate::appearance::BUTTON,
+                    WINDOW_EX_STYLE(0),
+                )?,
+                word: child(
+                    w!("BUTTON"),
+                    w!("全字"),
+                    WORD,
+                    crate::appearance::BUTTON,
+                    WINDOW_EX_STYLE(0),
+                )?,
+                range: child(
+                    w!("BUTTON"),
+                    w!("选区"),
+                    RANGE,
                     crate::appearance::BUTTON,
                     WINDOW_EX_STYLE(0),
                 )?,
@@ -312,6 +333,8 @@ impl Controls {
                 (self.next, w!("下一个匹配项")),
                 (self.close, w!("关闭 (Esc)")),
                 (self.toggle, w!("展开或收起替换")),
+                (self.word, w!("全字匹配")),
+                (self.range, w!("仅在当前选区内查找和替换")),
                 (self.regex, w!("使用正则表达式")),
                 (self.match_case, w!("区分大小写")),
                 (self.query, w!("查找 (↑↓ 历史，Ctrl+Enter 换行)")),
@@ -370,6 +393,8 @@ impl Controls {
             self.next,
             self.match_case,
             self.regex,
+            self.word,
+            self.range,
         ];
         if mode == Mode::Replace {
             order.extend([self.value, self.replace, self.replace_all]);
@@ -378,7 +403,7 @@ impl Controls {
         order
     }
 
-    fn windows(self) -> [HWND; 14] {
+    fn windows(self) -> [HWND; 16] {
         [
             self.panel,
             self.query,
@@ -388,6 +413,8 @@ impl Controls {
             self.close,
             self.match_case,
             self.regex,
+            self.word,
+            self.range,
             self.count,
             self.replace,
             self.replace_all,
@@ -415,21 +442,19 @@ impl Controls {
             let dip = |n| area.scale(n);
             let pad = dip(8);
             let gap = dip(4);
-            let width = (pane.right - pane.left - 2 * pad).min(dip(408)).max(1);
+            let width = (pane.right - pane.left - 2 * pad).min(dip(482)).max(1);
             let left = position
                 .map_or(pane.right - pad - width, |(x, _)| dip(x))
                 .clamp(pad, (area.width - width - pad).max(pad));
             let x = left + dip(19);
             let r = left + width - pad;
 
-            let compact = width < dip(387);
-            let narrow = width < dip(310);
-            let separate = split || compact || mode == Mode::Replace;
+            let narrow = width < dip(370);
             let field = dip(30);
             let btn = dip(27);
             let step = field + gap;
             let replace = mode == Mode::Replace;
-            let rows = 1 + i32::from(separate) + i32::from(narrow && split) + i32::from(replace);
+            let rows = 2 + i32::from(narrow && split) + i32::from(replace);
             let base = 2 * pad + rows * step - gap;
             let line = dip(21).max(1);
             let available = ((pane.bottom - pane.top - base - 2 * pad) / line).max(0);
@@ -473,7 +498,7 @@ impl Controls {
             put(self.close, r - btn, y, btn, field);
             let mut right = r - btn - gap;
             if split {
-                let segment = if narrow { dip(48) } else { dip(54) };
+                let segment = if width < dip(425) { dip(46) } else { dip(54) };
                 put(self.source, x, y, segment, field);
                 put(self.rendered, x + segment + gap, y, segment, field);
                 if narrow {
@@ -485,18 +510,21 @@ impl Controls {
             put(self.next, right - btn, y, btn, field);
             put(self.previous, right - 2 * btn, y, btn, field);
             let end = right - 2 * btn - gap;
-            let count = if separate {
-                (end - x - if split && !narrow { dip(114) } else { 0 }).min(dip(86))
+            let opt = x + if split && !narrow {
+                if width < dip(425) { dip(100) } else { dip(116) }
             } else {
-                dip(76)
+                0
             };
+            put(self.word, opt, y, dip(44), field);
+            let mut option_end = opt + dip(44);
+            if !preview {
+                put(self.range, option_end, y, dip(44), field);
+                option_end += dip(44);
+            }
+            let count = (end - option_end).clamp(1, dip(128));
             put(self.count, end - count, y, count, field);
-            let query_right = if separate {
-                y += step;
-                r
-            } else {
-                end - count - gap
-            };
+            y += step;
+            let query_right = r;
             let input = if preview { x } else { x + btn };
             if !preview {
                 put(self.toggle, x, y, btn, field);
@@ -529,6 +557,15 @@ impl Controls {
                     edit_h + v * line,
                 );
             }
+            let (whole, range) = APP.with_borrow(|s| {
+                let Some(a) = s.as_ref() else {
+                    return (false, false);
+                };
+                let f = &a.find;
+                (f.whole, f.scope_range.is_some())
+            });
+            crate::appearance::set_tab(self.word, whole);
+            crate::appearance::set_tab(self.range, range);
             crate::appearance::set_tab(self.source, !preview);
             crate::appearance::set_tab(self.rendered, preview);
             crate::appearance::set_tab(self.toggle, mode == Mode::Replace);
@@ -752,6 +789,11 @@ unsafe extern "system" fn panel_proc(
                     }
                     if let Some(layer) = layer {
                         layout(host);
+                        // Moving parked controls only queues WM_PAINT. Keep the opaque
+                        // proxy until the host has painted and submitted the restored UI.
+                        crate::repaint::flush_children(host);
+                        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
                         let _ = DestroyWindow(layer);
                     }
                 }
@@ -928,6 +970,8 @@ pub fn close() {
     }
     let window = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.find.scope_range = None;
+        app.find.scope_stale = false;
         app.find.mode = None;
         app.find.anchor_line = None;
         app.find.matches = Matches::default();
@@ -1224,6 +1268,12 @@ pub fn is_open(host: HWND) -> bool {
 }
 
 pub fn document_changed() {
+    // Never silently broaden a stale selection to a document-wide replace.
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            a.find.scope_stale = a.find.scope_range.is_some();
+        }
+    });
     schedule(Action::Count, true, true);
 }
 
@@ -1351,17 +1401,30 @@ fn dispatch() {
     let Some((editor, controls, revision, generation, action, cancel, preview, hit)) = task else {
         return;
     };
+    let (whole, scope, stale) = APP.with_borrow(|s| {
+        let f = &s.as_ref().unwrap().find;
+        (f.whole, f.scope_range.clone(), f.scope_stale && !f.preview)
+    });
     let query = text(controls.query);
-    if query.is_empty() {
+    if query.is_empty() || stale {
         APP.with_borrow_mut(|slot| {
             if let Some(app) = slot.as_mut() {
                 app.find.active = None;
             }
         });
-        set_text(controls.count, "输入查找词");
+        set_text(
+            controls.count,
+            if stale {
+                "请重选选区"
+            } else {
+                "输入查找词"
+            },
+        );
         return;
     }
     let request = Request {
+        whole,
+        scope,
         query,
         replacement: if matches!(action, Action::Replace | Action::ReplaceAll) {
             text(controls.value)
@@ -1437,7 +1500,17 @@ pub fn complete(
             }) => {
                 set_text(controls.count, &format!("{total} 处"));
                 if editor::single_selection(editor) && !editor::composing(editor) {
+                    let adjusted = APP.with_borrow(|s| {
+                        let r = s.as_ref()?.find.scope_range.clone()?;
+                        Some(r.start..r.end - edit.range.len() + edit.text.len())
+                    });
                     editor::apply_edit(editor, &edit, action == Action::ReplaceAll);
+                    APP.with_borrow_mut(|s| {
+                        if let Some(a) = s.as_mut() {
+                            a.find.scope_range = adjusted;
+                            a.find.scope_stale = false;
+                        }
+                    });
                     app::status(&format!("已替换 {replaced} 处。"));
                 } else {
                     app::status("请先结束输入法组词或退出矩形、多重选区，再执行替换。");
@@ -1507,6 +1580,25 @@ pub fn complete(
 }
 
 pub fn button(id: usize) {
+    if id == RANGE {
+        let Some((ed, active)) = APP.with_borrow(|s| {
+            let a = s.as_ref()?;
+            Some((a.window.editor, a.find.scope_range.is_some()))
+        }) else {
+            return;
+        };
+        let range = editor::selection(ed).range();
+        if !active && (range.is_empty() || !editor::single_selection(ed)) {
+            app::status("请先在编辑区选中一段文字。");
+            return;
+        }
+        APP.with_borrow_mut(|s| {
+            if let Some(a) = s.as_mut() {
+                a.find.scope_range = (!active).then_some(range);
+                a.find.scope_stale = false;
+            }
+        });
+    }
     let Some((w, c, case, regex, changed)) = APP.with_borrow_mut(|slot| {
         let a = slot.as_mut()?;
         let f = &mut a.find;
@@ -1514,6 +1606,8 @@ pub fn button(id: usize) {
         let mode = f.mode?;
         let before = f.preview;
         match id {
+            WORD => f.whole = !f.whole,
+            RANGE => {}
             REGEX => f.regex = !f.regex,
             CASE => f.case_sensitive = !f.case_sensitive,
             TOGGLE if !before => {
@@ -1538,7 +1632,7 @@ pub fn button(id: usize) {
     unsafe {
         let _ = SetFocus(Some(c.query));
     }
-    if changed || matches!(id, CASE | REGEX) {
+    if changed || matches!(id, CASE | REGEX | WORD | RANGE) {
         request(Action::Count, false);
     }
 }
@@ -1757,7 +1851,7 @@ mod tests {
                     None
                 )
                 .0,
-                10
+                12
             );
             let area = Geometry::of(host).unwrap();
             for (width, mode) in [(560, Mode::Find), (310, Mode::Replace), (560, Mode::Find)] {

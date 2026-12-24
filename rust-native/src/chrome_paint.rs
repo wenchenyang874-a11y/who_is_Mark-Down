@@ -655,6 +655,7 @@ pub enum Icon {
     ChevronDown,
     ChevronUp,
     ChevronRight,
+    ChevronTurn(u8),
     Minimize,
     Restore,
     CaptionClose,
@@ -685,6 +686,7 @@ impl Icon {
             Self::ChevronDown => 8,
             Self::ChevronUp => 9,
             Self::ChevronRight => 10,
+            Self::ChevronTurn(step) => 32 + step.min(18),
             Self::Minimize => 18,
             Self::Restore => 19,
             Self::CaptionClose => 20,
@@ -759,7 +761,7 @@ impl Icon {
             Self::Dismiss => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M5 5L15 15M5 15L15 5" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round"/></svg>"#
             }
-            Self::ChevronRight => {
+            Self::ChevronRight | Self::ChevronTurn(_) => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M8 5L13 10L8 15" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
             }
             Self::ChevronUp => {
@@ -853,11 +855,11 @@ fn render_icon(icon: Icon, size: i32) -> Option<Vec<u8>> {
     let tree = resvg::usvg::Tree::from_str(icon.source(), &resvg::usvg::Options::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(size as u32, size as u32)?;
     let scale = size as f32 / 20.0;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
+    let mut transform = tiny_skia::Transform::from_scale(scale, scale);
+    if let Icon::ChevronTurn(step) = icon {
+        transform = transform.pre_rotate_at(f32::from(step.min(18)) * 5., 10., 10.);
+    }
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
     // The asset is a single opaque color; its alpha channel is the coverage we
     // re-tint with the current palette.
     Some(pixmap.data().iter().skip(3).step_by(4).copied().collect())

@@ -99,7 +99,7 @@ pub struct App {
     options_touched: bool,
     picture_window_touched: bool,
     root: Option<PathBuf>,
-    saved: Option<FileVersion>,
+    pub(crate) saved: Option<FileVersion>,
     pending_fragment: Option<String>,
     pending_reader: bool,
     pending_save: Option<SaveRequest>,
@@ -117,6 +117,7 @@ pub struct App {
     setting_text: bool,
     closing: bool,
     exporting: bool,
+    pub(crate) html_exporting: bool,
     pdf_export: Option<(u64, Arc<AtomicBool>)>,
     file_epoch: u64,
     external_pending: bool,
@@ -233,6 +234,7 @@ impl App {
             setting_text: false,
             closing: false,
             exporting: false,
+            html_exporting: false,
             pdf_export: None,
             file_epoch: 0,
             external_pending: false,
@@ -1235,6 +1237,17 @@ pub fn receive_work() {
             return;
         };
         match reply {
+            Response::Productivity(reply) => {
+                if matches!(reply, crate::productivity::Reply::Export(_)) {
+                    APP.with_borrow_mut(|s| {
+                        if let Some(a) = s.as_mut() {
+                            a.html_exporting = false;
+                        }
+                    });
+                    close_when_idle();
+                }
+                crate::productivity::finish(reply);
+            }
             Response::Counted(generation, result) => crate::footer::counted(generation, result),
             Response::DraftSaved(epoch, result) => {
                 APP.with_borrow_mut(|s| {
@@ -1909,6 +1922,7 @@ fn close() {
             || app.draft_jobs > 0
             || app.recent_writes > 0
             || app.pdf_export.is_some()
+            || app.html_exporting
             || app.direct_save.is_some()
             || app.workspace_busy
             || viewer::saving();
@@ -1935,6 +1949,7 @@ fn close_when_idle() {
                 && app.draft_jobs == 0
                 && app.recent_writes == 0
                 && app.pdf_export.is_none()
+                && !app.html_exporting
                 && app.direct_save.is_none()
                 && !app.workspace_busy
                 && !viewer::saving()
@@ -3324,6 +3339,7 @@ pub fn session_snapshot() -> Option<serde_json::Value> {
         if a.direct_save.is_some()
             || a.latest_open.is_some()
             || a.pdf_export.is_some()
+            || a.html_exporting
             || a.pending_save.is_some()
         {
             return None;

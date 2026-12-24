@@ -114,7 +114,7 @@ def main(exe, out):
 
         USER32.EnumWindows(collect, 0)
         check_rows()
-        assert 10 in tips
+        assert 12 in tips
         assert text(control(206)) == "替换" and text(control(207)) == "全部替换"
         set_text(query, "line\r\nlastToken")
         check("1/1")

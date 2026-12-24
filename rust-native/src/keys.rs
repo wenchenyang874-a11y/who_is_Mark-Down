@@ -10,6 +10,11 @@ const BOTH: u16 = CTRL | SHIFT;
 const ACTIONS: &[(usize, &str, u16)] = &[
     (NEW, "新建", CTRL | 78),
     (NEW_WINDOW, "新窗口", BOTH | 78),
+    (QUICK, "快速打开", CTRL | 80),
+    (DUP, "复制当前行", CTRL | 68),
+    (DELETE_LINE, "删除当前行", BOTH | 68),
+    (STATS, "文档统计", 0),
+    (HTML, "导出 HTML", 0),
     (OPEN, "打开", CTRL | 79),
     (SAVE, "保存", CTRL | 83),
     (SAVE_AS, "另存为", BOTH | 83),
@@ -91,6 +96,15 @@ fn conflict(b: &Bindings, id: usize, k: u16) -> Option<&'static str> {
 pub fn decode(v: &serde_json::Value) -> Bindings {
     let mut b: Bindings = serde_json::from_value(v.clone()).unwrap_or_default();
     b.retain(|i, k| ACTIONS.iter().any(|a| a.0 == *i) && valid(*k));
+    // New defaults must yield to bindings saved by older versions.
+    for &(id, _, default) in ACTIONS
+        .iter()
+        .filter(|a| matches!(a.0, QUICK | DUP | DELETE_LINE))
+    {
+        if !b.contains_key(&id) && conflict(&b, id, default).is_some() {
+            b.insert(id, 0);
+        }
+    }
     if has_conflict(&b) {
         b.clear();
     }
@@ -127,7 +141,9 @@ pub fn resolve(vk: usize, ctrl: bool, shift: bool, editor: bool) -> Option<usize
         let b = &s.as_ref()?.settings.bindings;
         ACTIONS
             .iter()
-            .find(|&&(i, _, d)| (editor || !(300..320).contains(&i)) && key(i, d, b) == k)
+            .find(|&&(i, _, d)| {
+                (editor || !matches!(i, 300..320 | DUP | DELETE_LINE)) && key(i, d, b) == k
+            })
             .map(|a| a.0)
     })
 }
@@ -433,6 +449,8 @@ mod tests {
         assert_eq!(decode(&json!({"101":368})).get(&NEW), Some(&368));
         assert!(decode(&json!({"101":339})).is_empty());
         assert!(decode(&json!({"101":342})).is_empty());
+        let migrated = decode(&json!({"101":336}));
+        assert_eq!(migrated.get(&QUICK), Some(&0));
         assert_eq!(label(BOLD, &Bindings::new()).unwrap(), "Ctrl+B");
     }
 }

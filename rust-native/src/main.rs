@@ -2,6 +2,11 @@
 #![deny(clippy::disallowed_methods)]
 
 mod app;
+mod html_export;
+mod productivity;
+mod quick_open;
+mod table_edit;
+use productivity::*;
 mod appearance;
 mod appearance_fields;
 mod appearance_window;
@@ -437,6 +442,8 @@ unsafe fn run(
             appearance::set_button_role(item, appearance::ButtonRole::Quiet);
         }
         editor::configure(editor);
+        windows::Win32::UI::Shell::DragAcceptFiles(host, true);
+        table_edit::attach(editor)?;
         diagnostics.log.event("editor_configured", json!({}));
         diagnostics.observe(host);
         let window = Window {
@@ -572,10 +579,12 @@ fn make_menu() -> Result<HMENU> {
                     (NEW, w!("新建")),
                     (NEW_WINDOW, w!("新窗口")),
                     (OPEN, w!("打开…")),
+                    (QUICK, w!("快速打开…")),
                     (WORKSPACE, w!("打开工作区文件夹…")),
                     (RELOAD, w!("重新加载")),
                     (SAVE, w!("保存")),
                     (SAVE_AS, w!("另存为…")),
+                    (HTML, w!("导出为 HTML…")),
                     (EXPORT_PDF, w!("导出为 PDF…")),
                     (CANCEL_PDF, w!("取消 PDF 导出")),
                 ],
@@ -587,6 +596,11 @@ fn make_menu() -> Result<HMENU> {
                     (REPLACE_TEXT, w!("替换…")),
                     (find_bar::NEXT, w!("查找下一个")),
                     (find_bar::PREVIOUS, w!("查找上一个")),
+                    (DUP, w!("复制当前行")),
+                    (DELETE_LINE, w!("删除当前行")),
+                    (UP_LINE, w!("上移选中行\tAlt+↑")),
+                    (DOWN_LINE, w!("下移选中行\tAlt+↓")),
+                    (STATS, w!("文档统计…")),
                     (BOLD, w!("粗体")),
                     (ITALIC, w!("斜体")),
                     (STRIKE, w!("删除线")),
@@ -684,6 +698,20 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
     if message.hwnd != host && !unsafe { IsChild(host, message.hwnd).as_bool() } {
         return false;
     }
+    if message.message == WM_SYSKEYDOWN
+        && matches!(message.wParam.0, 0x26 | 0x28)
+        && message.lParam.0 & (1 << 29) != 0
+        && unsafe { GetKeyState(0x11) } >= 0
+        && APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.window.editor == message.hwnd))
+        && !editor::composing(message.hwnd)
+    {
+        productivity::line(if message.wParam.0 == 0x26 {
+            UP_LINE
+        } else {
+            DOWN_LINE
+        });
+        return true;
+    }
     if message.message == WM_SYSKEYDOWN && message.lParam.0 & (1 << 29) != 0 {
         let menu = match message.wParam.0 {
             0x46 => Some(0),
@@ -778,6 +806,10 @@ fn command(id: usize) {
     match id {
         format_bar::FIRST..=format_bar::TOGGLE => format_bar::command(id),
         COMMAND_MENU => open_menu(None),
+        QUICK => quick_open::show(),
+        HTML => html_export::start(),
+        STATS => productivity::statistics(),
+        DUP | DELETE_LINE | UP_LINE | DOWN_LINE => productivity::line(id),
         NEW => app::request(Intent::New),
         OPEN => app::command_open(),
         WORKSPACE => app::command_workspace(),
@@ -800,6 +832,8 @@ fn command(id: usize) {
         REPLACE_TEXT => find_bar::open(find_bar::Mode::Replace),
         find_bar::CLOSE => find_bar::close(),
         find_bar::CASE
+        | find_bar::WORD
+        | find_bar::RANGE
         | find_bar::REGEX
         | find_bar::SOURCE
         | find_bar::RENDERED
@@ -1715,6 +1749,10 @@ unsafe extern "system" fn main_proc(
                 chrome_paint::invalidate();
                 layout(window);
                 viewer::owner_position_changed(window);
+            }
+            WM_DROPFILES => {
+                productivity::drop_files(wparam);
+                return LRESULT(0);
             }
             WM_COMMAND if (wparam.0 >> 16) & 0xffff == editor::SCEN_CHANGE && lparam.0 != 0 => {
                 match wparam.0 & 0xffff {

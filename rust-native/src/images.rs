@@ -290,6 +290,24 @@ impl<'a> Loader<'a> {
         })
     }
 
+    // HTML must be self-contained. Never fetch a URL or embed original SVG markup.
+    pub fn offline_png(&self, destination: &str) -> Option<Vec<u8>> {
+        if destination.starts_with(['/', '\\'])
+            || (Url::parse(destination).is_ok() && !destination.starts_with("data:"))
+        {
+            return None;
+        }
+        let original = read_image(self.root, destination).ok()?;
+        let (image, _) = self
+            .decode(
+                &Graphic::Image(destination.into()),
+                &original,
+                Decode::Export,
+            )
+            .ok()?;
+        encode_png(image.pixels)
+    }
+
     pub fn resolve_for_export(&self, graphic: &Graphic) -> Result<ResolvedGraphic, Failure> {
         self.decode(graphic, &self.read(graphic)?, Decode::Export)
             .map(|(image, _)| image)
