@@ -18,7 +18,8 @@ pub struct Lease {
 }
 
 pub enum Job {
-    Write(PathBuf, String),
+    Write(PathBuf, std::sync::Arc<String>, u64),
+    Retire(PathBuf, File),
     Adopt(Lease),
     Clear,
 }
@@ -73,7 +74,8 @@ impl Lease {
 
 pub fn process(slot: &mut Option<Lease>, job: Job) -> io::Result<()> {
     match job {
-        Job::Write(root, text) => {
+        Job::Retire(path, _lock) => fs::remove_file(path),
+        Job::Write(root, text, _) => {
             if slot.is_none() {
                 *slot = Some(Lease::new(&root)?);
             }
@@ -84,10 +86,10 @@ pub fn process(slot: &mut Option<Lease>, job: Job) -> io::Result<()> {
             Ok(())
         }
         Job::Clear => {
-            if let Some(old) = slot.as_ref() {
+            // A failed unlink must never let the next document overwrite this lease.
+            if let Some(old) = slot.take() {
                 old.clear()?;
             }
-            *slot = None;
             Ok(())
         }
     }
@@ -137,12 +139,36 @@ pub fn claim(root: &Path) -> io::Result<Option<(Lease, String)>> {
 mod tests {
     use super::*;
     #[test]
+    fn failed_cleanup_detaches_the_previous_document() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let mut slot = None;
+        let write = |s: &str| Job::Write(root.clone(), s.to_owned().into(), 1);
+        process(&mut slot, write("first")).unwrap();
+        let path = slot.as_ref().unwrap().path.clone();
+        let lock = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(process(&mut slot, Job::Clear).is_err());
+        drop(lock);
+        process(&mut slot, write("second")).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "first");
+    }
+
+    #[test]
     fn only_orphaned_copies_are_claimed_and_they_survive_another_crash() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("state");
         let mut slot = None;
         for text in ["first", "你好\r\n🙂"] {
-            process(&mut slot, Job::Write(root.clone(), text.to_owned())).unwrap();
+            process(
+                &mut slot,
+                Job::Write(root.clone(), text.to_owned().into(), 0),
+            )
+            .unwrap();
             assert!(claim(&root).unwrap().is_none());
         }
         drop(slot);

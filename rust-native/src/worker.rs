@@ -27,7 +27,7 @@ use crate::{
 
 pub enum Response {
     Counted(u64, Option<(usize, usize)>),
-    DraftSaved(std::io::Result<()>),
+    DraftSaved(Option<u64>, std::io::Result<()>),
     DraftFound(std::io::Result<Option<(crate::draft::Lease, String)>>),
     BackgroundSample(u64, Result<images::Pixels, Failure>),
     ImageImported(
@@ -70,7 +70,7 @@ pub enum Response {
 
 #[derive(Default)]
 struct Queue {
-    pending: Option<(u64, String)>,
+    pending: Option<(u64, Arc<String>)>,
     closing: bool,
 }
 
@@ -137,8 +137,12 @@ impl Worker {
         thread::spawn(move || {
             let mut lease = None;
             for job in jobs {
+                let epoch = match &job {
+                    crate::draft::Job::Write(_, _, epoch) => Some(*epoch),
+                    _ => None,
+                };
                 let result = crate::draft::process(&mut lease, job);
-                if !draft_reply.send(Response::DraftSaved(result)) {
+                if !draft_reply.send(Response::DraftSaved(epoch, result)) {
                     break;
                 }
             }
@@ -180,7 +184,7 @@ impl Worker {
         }
     }
 
-    pub fn submit(&self, revision: u64, text: String) {
+    pub fn submit(&self, revision: u64, text: Arc<String>) {
         let (lock, wake) = &*self.queue;
         lock.lock().unwrap().pending = Some((revision, text));
         wake.notify_one();

@@ -34,6 +34,12 @@ def run(exe, out):
     snapshot.write_text(json.dumps({"DocumentPath": str(doc), "DocumentText": draft,
                                     "CaretOffset": 4, "ViewMode": "EditorAndPreview"}), encoding="utf8")
     for step in range(2):
+        drafts = new / "Drafts"
+        if step:
+            # Force the first checkpoint to fail without touching the source snapshot.
+            if drafts.is_dir():
+                drafts.rmdir()
+            drafts.write_bytes(b"blocked")
         log = out / f"launch{step}.jsonl"
         child = subprocess.Popen([exe, "--log", log, "--restore-update-session"],
                                  env=dict(os.environ, LOCALAPPDATA=str(out)))
@@ -46,7 +52,13 @@ def run(exe, out):
             assert bytes(message(editor, 2007, i) & 255 for i in range(len(draft.encode()))) == draft.encode()
             assert "*" in text(host), text(host)
             assert message(editor, 2008) == len("中文😀".encode()), message(editor, 2008)
-            assert not snapshot.exists()
+            if step:
+                wait_until(lambda: event(log, "draft_write_done",
+                                        lambda r: not r["details"]["ok"]), child)
+                assert json.loads(snapshot.read_bytes())["DocumentText"] == draft
+                drafts.unlink()
+            wait_until(lambda: not snapshot.exists(), child)
+            assert any(p.read_bytes() == draft.encode() for p in drafts.glob("*.txt"))
             assert (new / "settings.v1.bak").read_bytes() == legacy
             assert json.loads((new/"appearance.json").read_bytes())["theme"] == "rose"
             assert json.loads((new/"window.json").read_bytes())["bindings"]["103"] == 113

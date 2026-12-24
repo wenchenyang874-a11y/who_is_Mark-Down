@@ -86,19 +86,33 @@ fn prompt(text: &str, style: MESSAGEBOX_STYLE) -> bool {
     let msg = wide(OsStr::new(text));
     unsafe { MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("WIMD 更新"), style) == IDYES }
 }
-fn run(automatic: bool) -> Result<(), &'static str> {
+fn lookup() -> Result<Option<Asset>, &'static str> {
     let bytes = remote_image::release(&Url::parse(API).unwrap(), 1024 * 1024)
         .map_err(|_| "无法连接 GitHub，请稍后重试。")?;
-    let Some(asset) = serde_json::from_slice(&bytes)
+    serde_json::from_slice(&bytes)
         .ok()
         .and_then(|v| parse(&v))
-        .ok_or("发布信息无效或缺少可信校验值。")?
-    else {
+        .ok_or("发布信息无效或缺少可信校验值。")
+}
+fn handle_check(
+    automatic: bool,
+    result: Result<Option<Asset>, &'static str>,
+    offer: impl FnOnce(Asset) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    // Silence only background discovery. After consent, failures are interactive.
+    let Some(asset) = (match result {
+        Err(_) if automatic => return Ok(()),
+        result => result?,
+    }) else {
         if !automatic {
             prompt("当前没有更高版本的正式发布。", MB_OK | MB_ICONINFORMATION);
         }
         return Ok(());
     };
+    offer(asset)
+}
+
+fn offer_update(asset: Asset) -> Result<(), &'static str> {
     if !prompt(
         &format!(
             "发现 {}（{:.1} MiB）。现在下载吗？",
@@ -165,9 +179,7 @@ pub fn check(automatic: bool) {
         app::status("已发起更新检查，结果将在单独的窗口显示。");
     }
     std::thread::spawn(move || {
-        if let Err(e) = run(automatic)
-            && !automatic
-        {
+        if let Err(e) = handle_check(automatic, lookup(), offer_update) {
             prompt(e, MB_ICONERROR | MB_OK);
         }
         BUSY.store(false, Ordering::Release);
@@ -177,6 +189,30 @@ pub fn check(automatic: bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn only_automatic_discovery_errors_are_silent() {
+        assert_eq!(
+            handle_check(true, Err("offline"), |_| unreachable!()),
+            Ok(())
+        );
+        assert_eq!(
+            handle_check(false, Err("offline"), |_| unreachable!()),
+            Err("offline")
+        );
+        for automatic in [false, true] {
+            let asset = Asset {
+                name: "fixture.exe".into(),
+                size: 3,
+                hash: String::new(),
+                url: Url::parse(API).unwrap(),
+            };
+            assert_eq!(
+                handle_check(automatic, Ok(Some(asset)), |_| Err("download failed")),
+                Err("download failed")
+            );
+        }
+    }
+
     #[test]
     fn reject_untrusted_or_mismatched_updates() {
         for u in [

@@ -218,23 +218,46 @@ pub(crate) fn replace(
     mark("close");
     drop(output);
     let committed = written.and_then(|()| {
-        mark("recheck");
-        if !destination_matches(target, expected).map_err(|error| Failure::at("recheck", error))? {
-            return Err(conflict());
-        }
         let mut flags = MOVEFILE_WRITE_THROUGH;
         if expected.is_some() {
             flags |= MOVEFILE_REPLACE_EXISTING;
         }
         let from = wide(temporary.as_os_str());
         let to = wide(target.as_os_str());
-        mark("replace");
-        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }.map_err(|error| {
-            Failure::at(
-                "replace",
-                io::Error::from_raw_os_error(error.code().0 & 0xffff),
-            )
-        })
+        // Short-lived readers may deny delete sharing. Never retry a stale
+        // replacement after another writer has changed the destination.
+        for delay in [0, 20, 60, 120] {
+            if delay != 0 {
+                mark("replace_retry");
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            mark("recheck");
+            if !destination_matches(target, expected)
+                .map_err(|error| Failure::at("recheck", error))?
+            {
+                return Err(conflict());
+            }
+            mark("replace");
+            match unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) } {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let code = error.code().0 & 0xffff;
+                    if delay == 120
+                        || expected.is_none()
+                        || !matches!(code, 5 | 32 | 33)
+                        || target.metadata().is_ok_and(|m| m.permissions().readonly())
+                    {
+                        return Err(Failure::at("replace", io::Error::from_raw_os_error(code)));
+                    }
+                    mark(if code == 5 {
+                        "replace_access_denied"
+                    } else {
+                        "replace_locked"
+                    });
+                }
+            }
+        }
+        unreachable!()
     });
     committed.map_err(|mut failure| {
         mark("cleanup");
@@ -292,6 +315,61 @@ mod tests {
             fs::read(&path).unwrap(),
             [BOM, "# 标题\r\n正文\r\n更新\r\n".as_bytes()].concat()
         );
+    }
+
+    #[test]
+    fn read_only_destination_is_not_retried() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("protected.md");
+        fs::write(&path, "original").unwrap();
+        let permissions = path.metadata().unwrap().permissions();
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let retry = std::cell::Cell::new(false);
+        let result = replace(&path, b"edit", Some(b"original"), |phase| {
+            if phase == "replace_retry" {
+                retry.set(true);
+            }
+        });
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(result.is_err() && !retry.get());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn retry_rechecks_external_edits_after_a_transient_lock() {
+        use std::cell::RefCell;
+        let fixture = Fixture::new();
+        let path = fixture.0.join("retry.md");
+        for changed in [false, true] {
+            fs::write(&path, "old").unwrap();
+            let lock = RefCell::new(Some(
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&path)
+                    .unwrap(),
+            ));
+            let result = replace(&path, b"new", Some(b"old"), |phase| {
+                if phase == "replace_retry" {
+                    drop(lock.take());
+                    if changed {
+                        fs::write(&path, "other").unwrap();
+                    }
+                }
+            });
+            assert!(lock.borrow().is_none());
+            if changed {
+                assert!(result.unwrap_err().conflict());
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                if changed { "other" } else { "new" }
+            );
+        }
     }
 
     #[test]

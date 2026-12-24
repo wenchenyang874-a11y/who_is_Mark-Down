@@ -104,6 +104,8 @@ pub struct App {
     pending_reader: bool,
     pending_save: Option<SaveRequest>,
     recovered_draft: bool,
+    restart_source: Option<(PathBuf, std::fs::File)>,
+    source_cache: Option<Arc<String>>,
     draft_active: bool,
     draft_jobs: usize,
     draft_timer: bool,
@@ -218,6 +220,8 @@ impl App {
             pending_reader: false,
             pending_save: None,
             recovered_draft: false,
+            restart_source: None,
+            source_cache: None,
             draft_active: false,
             draft_jobs: 0,
             draft_timer: false,
@@ -249,7 +253,13 @@ impl App {
             self.draft_jobs += 1;
         }
     }
+    fn retire_restart(&mut self) {
+        if let Some((path, lock)) = self.restart_source.take() {
+            self.draft_job(crate::draft::Job::Retire(path, lock));
+        }
+    }
     fn clear_draft(&mut self) {
+        self.retire_restart();
         if self.draft_timer {
             unsafe {
                 let _ = KillTimer(Some(self.window.host), crate::draft::TIMER);
@@ -1062,6 +1072,7 @@ fn apply_text(
         app.clear_draft();
         app.setting_text = true;
         app.suppress_scroll = true;
+        app.source_cache = None;
         app.revision += 1;
         app.saved = saved;
         app.caret_line = None;
@@ -1142,6 +1153,7 @@ pub fn edited() {
         if app.setting_text {
             return None;
         }
+        app.source_cache = None;
         app.revision += 1;
         app.schedule_draft();
         Some(app.window.host)
@@ -1161,6 +1173,31 @@ pub fn edited() {
     }
 }
 
+// Scintilla calls may deliver notifications. Never hold APP across the read.
+pub fn source_snapshot(editor: HWND) -> Arc<String> {
+    let (revision, cached) = APP.with_borrow(|s| {
+        let a = s.as_ref().unwrap();
+        (a.revision, a.source_cache.clone())
+    });
+    if let Some(text) = cached {
+        return text;
+    }
+    let text = Arc::new(editor::snapshot(editor));
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut()
+            && a.revision == revision
+            && !a.setting_text
+        {
+            a.source_cache = Some(text.clone());
+            a.diagnostics.log.event(
+                "source_snapshot",
+                json!({"revision":revision,"bytes":text.len()}),
+            );
+        }
+    });
+    text
+}
+
 pub fn submit_preview() {
     let requested = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
@@ -1176,7 +1213,7 @@ pub fn submit_preview() {
         Some((app.window.editor, app.revision))
     });
     if let Some((editor, revision)) = requested {
-        let text = editor::snapshot(editor);
+        let text = source_snapshot(editor);
         APP.with_borrow(|slot| {
             if let Some(app) = slot.as_ref() {
                 app.diagnostics.log.event(
@@ -1199,10 +1236,18 @@ pub fn receive_work() {
         };
         match reply {
             Response::Counted(generation, result) => crate::footer::counted(generation, result),
-            Response::DraftSaved(result) => {
+            Response::DraftSaved(epoch, result) => {
                 APP.with_borrow_mut(|s| {
                     if let Some(a) = s.as_mut() {
                         a.draft_jobs = a.draft_jobs.saturating_sub(1);
+                        // Ignore delayed acknowledgements for a previous document.
+                        if epoch == Some(a.file_epoch) && a.draft_active {
+                            if result.is_ok() {
+                                a.retire_restart();
+                            } else {
+                                a.schedule_draft();
+                            }
+                        }
                         a.diagnostics.log.event(
                             "draft_write_done",
                             json!({"ok":result.is_ok(),"pending":a.draft_jobs}),
@@ -1210,7 +1255,11 @@ pub fn receive_work() {
                     }
                 });
                 if result.is_err() {
-                    status("无法更新恢复草稿，请手动保存文档。");
+                    status(if epoch.is_some() {
+                        "无法更新恢复草稿，请手动保存文档。"
+                    } else {
+                        "恢复副本清理失败，旧副本可能仍然存在。"
+                    });
                 }
                 close_when_idle();
             }
@@ -3350,6 +3399,14 @@ pub fn recover_orphan() {
     });
 }
 
+pub fn protect_restart(path: PathBuf, lock: std::fs::File) {
+    APP.with_borrow_mut(|s| {
+        if let Some(a) = s.as_mut() {
+            a.restart_source = Some((path, lock));
+        }
+    });
+}
+
 pub fn backup_tick(host: HWND) {
     let target = APP.with_borrow_mut(|s| {
         let a = s.as_mut()?;
@@ -3368,12 +3425,12 @@ pub fn backup_tick(host: HWND) {
         return;
     }
     let changed = dirty();
-    let text = changed.then(|| editor::snapshot(editor));
+    let text = changed.then(|| source_snapshot(editor));
     APP.with_borrow_mut(|s| {
         if let Some(a) = s.as_mut() {
             if let Some(text) = text {
                 a.draft_active = true;
-                a.draft_job(crate::draft::Job::Write(root, text));
+                a.draft_job(crate::draft::Job::Write(root, text, a.file_epoch));
             } else {
                 a.clear_draft();
             }

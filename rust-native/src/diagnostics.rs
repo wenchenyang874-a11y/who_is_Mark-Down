@@ -15,14 +15,42 @@ use serde_json::{Value, json};
 use windows::Win32::{
     Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM},
     System::Threading::{
-        GetCurrentThreadId, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, GetThreadTimes, OpenThread,
+        THREAD_QUERY_LIMITED_INFORMATION,
     },
     UI::WindowsAndMessaging::PostMessageW,
 };
 
 use crate::{HEARTBEAT, settings};
 
+// Calibrate once against the process creation FILETIME, then use the
+// monotonic clock so wall-clock changes cannot skew later stage deltas.
+fn process_lead_ms(entry: Instant) -> Option<f64> {
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    let since_epoch = ticks.checked_sub(116_444_736_000_000_000)?;
+    let age = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .checked_sub(Duration::from_nanos(since_epoch.checked_mul(100)?))?;
+    Some(age.saturating_sub(entry.elapsed()).as_secs_f64() * 1000.0)
+}
+
 struct Stream {
+    process_lead_ms: Option<f64>,
     start: Instant,
     sender: SyncSender<Value>,
     dropped: AtomicU64,
@@ -38,9 +66,10 @@ pub struct Log(Option<Arc<Stream>>);
 impl Log {
     pub fn event(&self, stage: &'static str, details: Value) {
         let Some(stream) = &self.0 else { return };
+        let elapsed = stream.start.elapsed().as_secs_f64() * 1000.0;
         let event = json!({
             "stage": stage, "details": details,
-            "elapsed_ms": stream.start.elapsed().as_secs_f64() * 1000.0,
+            "elapsed_ms": elapsed, "process_elapsed_ms":stream.process_lead_ms.map(|d|d+elapsed),
             "utc_epoch_ms": epoch_ms(),
             "sequence": stream.sequence.fetch_add(1, Ordering::Relaxed) + 1,
             "thread_id": unsafe { GetCurrentThreadId() },
@@ -86,6 +115,7 @@ impl Diagnostics {
         let target = target.to_owned();
         let (sender, receiver) = mpsc::sync_channel::<Value>(256);
         let stream = Arc::new(Stream {
+            process_lead_ms: process_lead_ms(entry),
             start: entry,
             sender,
             dropped: AtomicU64::new(0),

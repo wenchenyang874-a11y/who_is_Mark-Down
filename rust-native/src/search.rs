@@ -29,8 +29,11 @@ impl Action {
     }
 }
 
+// A partial cache would break F3 wraparound. Above 1 MiB of hit metadata,
+// use the streaming locator and keep the exact total instead.
+const HIT_LIMIT: usize = 65536;
 pub struct Request {
-    pub document: String,
+    pub document: std::sync::Arc<String>,
     pub preview: Option<std::sync::Arc<wimd_markdown::Layout>>,
     pub selection: Selection,
     pub query: String,
@@ -353,7 +356,19 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
     .then(|| template(&matcher, &request.replacement))
     .transpose()?;
     let mut expanded = String::new();
-    for matched in matcher.find_iter(&request.document) {
+    let mut plain = matcher.find_iter(&request.document);
+    let mut grouped = (parts.is_some() && request.action == Action::ReplaceAll)
+        .then(|| matcher.captures_iter(&request.document));
+    loop {
+        let captures = grouped.as_mut().and_then(Iterator::next);
+        let matched = match &captures {
+            Some(c) => c.get(0).unwrap(),
+            None if grouped.is_some() => break,
+            None => match plain.next() {
+                Some(m) => m,
+                None => break,
+            },
+        };
         if cancelled.load(Ordering::Relaxed) {
             return Err("cancelled");
         }
@@ -362,7 +377,7 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
         }
         count += 1;
         let range = matched.range();
-        if !matches!(request.action, Action::Replace | Action::ReplaceAll) {
+        if count <= HIT_LIMIT && !matches!(request.action, Action::Replace | Action::ReplaceAll) {
             line += request.document[offset..range.start]
                 .bytes()
                 .filter(|b| *b == line_break)
@@ -393,13 +408,7 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
             Action::ReplaceAll => {
                 let value = if let Some(parts) = &parts {
                     // Preserve boundary and anchor context by matching in the full document.
-                    expand(
-                        parts,
-                        matcher
-                            .captures_at(&request.document, range.start)
-                            .ok_or("capture")?,
-                        &mut expanded,
-                    )?;
+                    expand(parts, captures.ok_or("capture")?, &mut expanded)?;
                     &expanded
                 } else {
                     &request.replacement
@@ -408,13 +417,20 @@ pub fn run(mut request: Request, cancelled: &AtomicBool) -> Result<Outcome, &'st
             }
         }
     }
+    if count > HIT_LIMIT {
+        hits = Vec::new();
+    }
     let mut result = Outcome {
-        rows: line as usize
-            + 1
-            + request.document[offset..]
-                .bytes()
-                .filter(|b| *b == line_break)
-                .count(),
+        rows: if hits.is_empty() {
+            0
+        } else {
+            line as usize
+                + 1
+                + request.document[offset..]
+                    .bytes()
+                    .filter(|b| *b == line_break)
+                    .count()
+        },
         hits,
         total: count,
         ..Outcome::default()
@@ -523,7 +539,7 @@ mod tests {
 
     fn request(document: &str, query: &str, action: Action) -> Request {
         Request {
-            document: document.into(),
+            document: document.to_owned().into(),
             preview: None,
             query: query.into(),
             action,
@@ -531,6 +547,40 @@ mod tests {
             replacement: String::new(),
             match_case: false,
             regex: false,
+        }
+    }
+
+    #[test]
+    fn dense_matches_keep_exact_counts_and_wrap_both_ways() {
+        let n = HIT_LIMIT + 1;
+        let text = "a".repeat(n);
+        assert!(matches!(
+            run(request(&text, "a", Action::Count), &AtomicBool::new(true)),
+            Err("cancelled")
+        ));
+        for action in [
+            Action::Count,
+            Action::Next,
+            Action::Previous,
+            Action::ReplaceAll,
+        ] {
+            let mut req = request(&text, "a", action);
+            if action == Action::Next {
+                req.selection = Selection {
+                    anchor: n,
+                    caret: n,
+                };
+            }
+            req.replacement = "b".into();
+            let result = run(req, &AtomicBool::new(false)).unwrap();
+            assert_eq!(result.total, n);
+            assert!(result.hits.is_empty());
+            match action {
+                Action::Next => assert_eq!(result.located.unwrap().ordinal, 1),
+                Action::Previous => assert_eq!(result.located.unwrap().ordinal, n),
+                Action::ReplaceAll => assert_eq!(result.replaced, n),
+                _ => {}
+            }
         }
     }
 
@@ -670,7 +720,7 @@ mod tests {
             anchor: find.document.len(),
             caret: 0,
         };
-        let original = find.document.clone();
+        let original = (*find.document).clone();
         let result = run(find, &AtomicBool::new(false)).unwrap();
         assert_eq!(result.replaced, 3);
         let edit = result.edit.unwrap();

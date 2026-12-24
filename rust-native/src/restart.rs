@@ -220,7 +220,7 @@ pub fn finish(host: HWND) {
         app::restore_ready(path)
     });
     let Some(ed) = ready else { return };
-    let Some((path, v, _lock)) = PENDING.take() else {
+    let Some((path, v, lock)) = PENDING.take() else {
         return;
     };
     if let Some(text) = v["DocumentText"].as_str() {
@@ -231,8 +231,8 @@ pub fn finish(host: HWND) {
         if editor::snapshot(ed) != text {
             return;
         }
-    }
-    if v["DocumentText"].is_string() {
+        // Transfer the lock with the path. Queuing a write is not a durable checkpoint.
+        app::protect_restart(path.clone(), lock);
         app::backup_tick(host);
     }
     let pos = v["CaretOffset"].as_u64().unwrap_or(0).min(i32::MAX as u64) as isize;
@@ -249,7 +249,9 @@ pub fn finish(host: HWND) {
         }
     }
     // Preserve the snapshot until its replacement is actually present.
-    if let Err(e) = fs::remove_file(path) {
+    if !v["DocumentText"].is_string()
+        && let Err(e) = fs::remove_file(path)
+    {
         app::log_event("snapshot_cleanup_failed", json!({"error":e.raw_os_error()}));
     }
 }

@@ -1376,9 +1376,9 @@ fn dispatch() {
             },
         ),
         document: if preview.is_some() {
-            String::new()
+            Arc::default()
         } else {
-            editor::snapshot(editor)
+            app::source_snapshot(editor)
         },
         preview,
         regex: unsafe { SendMessageW(controls.regex, BM_GETCHECK, None, None).0 != 0 },
