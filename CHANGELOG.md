@@ -2,6 +2,12 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.2.1] - 2026-12-24
+
+- 检查更新、下载和安装确认现在都在同一个窗口中完成，窗口配色跟随应用主题。
+- 点击下载后立即显示连接状态、已下载大小和进度百分比。下载期间可以继续编辑，也可以取消下载。
+- 下载失败时可以在原窗口重新检查。安装包校验通过后，仍需确认才会启动安装程序。
+
 ## [2.2.0] - 2026-12-24
 
 - 支持拖入文件或文件夹，按 Ctrl+P 模糊查找并快速打开文件。
@@ -536,6 +542,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.2.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.0...v2.0.1
