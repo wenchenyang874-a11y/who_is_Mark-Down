@@ -274,15 +274,37 @@ unsafe fn run(
             LR_LOADFROMFILE | LR_DEFAULTSIZE,
         )
         .map_or_else(|_| HICON::default(), |icon| HICON(icon.0));
-        let classes: [(PCWSTR, WNDPROC, PCWSTR); 5] = [
-            (w!("WimdNativeProbe"), Some(main_proc), IDC_ARROW),
-            (w!("WimdNativeProbePreview"), Some(preview_proc), IDC_ARROW),
-            (w!("WimdNativeSplitter"), Some(splitter_proc), IDC_SIZEWE),
-            (w!("WimdScrollRail"), Some(scrollbar::proc), IDC_ARROW),
-            (w!("WimdSidebarSplitter"), Some(splitter_proc), IDC_SIZEWE),
+        let normal = WNDCLASS_STYLES::default();
+        let classes: [(PCWSTR, WNDPROC, PCWSTR, WNDCLASS_STYLES); 5] = [
+            (w!("WimdNativeProbe"), Some(main_proc), IDC_ARROW, normal),
+            (
+                w!("WimdNativeProbePreview"),
+                Some(preview_proc),
+                IDC_ARROW,
+                normal,
+            ),
+            (
+                w!("WimdNativeSplitter"),
+                Some(splitter_proc),
+                IDC_SIZEWE,
+                CS_DBLCLKS,
+            ),
+            (
+                w!("WimdScrollRail"),
+                Some(scrollbar::proc),
+                IDC_ARROW,
+                normal,
+            ),
+            (
+                w!("WimdSidebarSplitter"),
+                Some(splitter_proc),
+                IDC_SIZEWE,
+                CS_DBLCLKS,
+            ),
         ];
-        for (class, proc, cursor) in classes {
+        for (class, proc, cursor, style) in classes {
             if RegisterClassW(&WNDCLASSW {
+                style,
                 lpfnWndProc: proc,
                 hInstance: module.into(),
                 hCursor: LoadCursorW(None, cursor)?,
@@ -2119,6 +2141,22 @@ unsafe extern "system" fn splitter_proc(
     unsafe {
         let is_sidebar = GetDlgCtrlID(window) == SIDEBAR_SPLITTER as i32;
         match message {
+            WM_LBUTTONDBLCLK => {
+                // The second down replaces a drag. Discard pending movement
+                // and keep capture until button-up: the reset can move the
+                // splitter away from the pointer and expose the document.
+                finish_split_drag(window, false);
+                SetCapture(window);
+                let _ = SetFocus(Some(window));
+                if let Some(host) = App::host() {
+                    if is_sidebar {
+                        app::resize_sidebar(host, settings::SIDEBAR_DEFAULT);
+                    } else {
+                        change_ratio(host, settings::SPLIT_RATIO_DEFAULT);
+                    }
+                }
+                repaint::control(window);
+            }
             WM_LBUTTONDOWN => {
                 SetCapture(window);
                 SPLIT_DRAG.set(Some(SplitDrag {

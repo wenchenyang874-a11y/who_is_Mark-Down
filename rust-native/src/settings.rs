@@ -144,6 +144,7 @@ impl PictureWindow {
     }
 }
 
+pub const SPLIT_RATIO_DEFAULT: u32 = 500;
 pub const SIDEBAR_MIN: i32 = 204;
 pub const SIDEBAR_MAX: i32 = 440;
 pub const SIDEBAR_DEFAULT: i32 = 232;
@@ -154,7 +155,7 @@ impl Default for Settings {
             mode: Mode::Split,
             open_mode: None,
             bindings: Default::default(),
-            ratio: 500,
+            ratio: SPLIT_RATIO_DEFAULT,
             width: 1100,
             height: 730,
             sidebar: SidebarMode::Recent,
@@ -263,7 +264,7 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
             Some("preview") => Mode::Preview,
             _ => Mode::Split,
         },
-        ratio: number("ratio", 500).clamp(180, 820) as u32,
+        ratio: number("ratio", i64::from(SPLIT_RATIO_DEFAULT)).clamp(180, 820) as u32,
         width: number("width", 1100).clamp(500, 3200) as i32,
         height: number("height", 730).clamp(360, 2200) as i32,
         sidebar: match value["sidebar"].as_str() {
