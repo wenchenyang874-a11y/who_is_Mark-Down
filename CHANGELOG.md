@@ -2,6 +2,12 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.2.2] - 2026-12-28
+
+- 修复拖动预览滚动条或滚动编辑区时，预览图片突然出现或消失的问题。图片滚出视口时，仍在屏幕内的部分会继续显示。
+- 修复文档刚打开时快速滚动，预览偶尔跳回开头的问题。
+- 调整含图片文档的滚动条和查找标记位置，让两者与预览内容对应。
+
 ## [2.2.1] - 2026-12-24
 
 - 检查更新、下载和安装确认现在都在同一个窗口中完成，窗口配色跟随应用主题。
@@ -542,6 +548,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.2.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.0.1...v2.1.0
