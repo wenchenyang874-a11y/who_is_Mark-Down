@@ -67,8 +67,10 @@ def exercise(exe, out):
         image = preview_picture(host, preview, out / "formula-transparent.png")
         scale = USER32.GetDpiForWindow(preview) / 96
         mid = image.width // 2
-        patch = image.crop((mid - round(40 * scale), round(34 * scale),
-                            mid + round(40 * scale), round(65 * scale)))
+        # Cover the whole fraction below the page inset. Sampling only the
+        # top of the italic numerator gives a biased horizontal midpoint.
+        patch = image.crop((mid - round(40 * scale), round(50 * scale),
+                            mid + round(40 * scale), round(125 * scale)))
         colors = {color: count for count, color in patch.getcolors(patch.width * patch.height)}
         background = image.getpixel((1, 1))
         assert colors.get(background, 0) / (patch.width * patch.height) > 0.8

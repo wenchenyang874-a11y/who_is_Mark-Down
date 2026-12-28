@@ -41,6 +41,9 @@ thread_local! {
     pub static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+#[path = "picture_scroll.rs"]
+mod picture_scroll;
+pub use picture_scroll::SCROLL_TIMER;
 pub const PREVIEW_SCROLL_STEPS: usize = 64;
 const PREVIEW_DEFAULT_ROW_EXTENT: f32 = 34.0;
 pub const CODE_HOVER_TIMER: usize = 1;
@@ -56,6 +59,7 @@ pub struct App {
     pub preview_start: usize,
     pub preview_offset: f32,
     preview_extents: HashMap<usize, f32>,
+    picture_scroll: picture_scroll::Scroll,
     pub preview_size_key: (u32, i32),
     pub preview_height: f32,
     pub preview_fits: bool,
@@ -173,6 +177,7 @@ impl App {
             preview_start: 0,
             preview_offset: 0.0,
             preview_extents: HashMap::new(),
+            picture_scroll: Default::default(),
             preview_size_key: (0, 0),
             preview_height: 1.0,
             preview_fits: false,
@@ -355,6 +360,8 @@ impl App {
         self.visible_rows = self
             .layout
             .visible_rows_with_details(&self.folded, &self.details);
+        self.picture_scroll
+            .rebuild(&self.visible_rows, &self.layout);
         let anchor = self.visible_anchor(self.preview_start);
         if anchor != self.preview_start {
             self.preview_offset = 0.0;
@@ -399,7 +406,11 @@ impl App {
     }
 
     pub fn preview_scroll_state(&self) -> (usize, usize, usize) {
-        let page = self.drawn_blocks.max(1) * PREVIEW_SCROLL_STEPS;
+        let page = if self.picture_scroll.has_pictures() {
+            self.preview_grip_page()
+        } else {
+            self.drawn_blocks.max(1) * PREVIEW_SCROLL_STEPS
+        };
         let Some(last) = self.visible_rows.len().checked_sub(1) else {
             return (0, 0, page);
         };
@@ -408,12 +419,13 @@ impl App {
         }
         let rank = self.preview_rank();
         let fraction = |offset: f32, rank: usize| {
-            (PREVIEW_SCROLL_STEPS as f32 * offset / self.preview_extent(rank))
+            let units = self.picture_scroll.span(rank);
+            (units as f32 * offset / self.preview_extent(rank))
                 .round()
-                .clamp(0.0, (PREVIEW_SCROLL_STEPS - 1) as f32) as usize
+                .clamp(0.0, (units - 1) as f32) as usize
         };
-        let start = rank * PREVIEW_SCROLL_STEPS + fraction(self.preview_offset, rank);
-        let maximum = last * PREVIEW_SCROLL_STEPS + fraction(self.last_preview_offset(), last);
+        let start = self.picture_scroll.base(rank) + fraction(self.preview_offset, rank);
+        let maximum = self.picture_scroll.base(last) + fraction(self.last_preview_offset(), last);
         (start.min(maximum), maximum, page)
     }
 
@@ -422,16 +434,16 @@ impl App {
         // block count as the grip size makes the grip pulse as those blocks
         // enter and leave the viewport. Estimate the page in the same logical
         // row units as the rail, using viewport height and the nominal row
-        // extent. Page navigation still uses the blocks actually drawn.
+        // extent. For weighted picture rows, page steps also use this estimate.
         // A single tall block (for example, a long code block) occupies only
         // one logical row. Its measured extent gives the true viewport share.
-        let extent = if self.visible_rows.len() == 1 {
-            self.preview_extent(0)
+        let (extent, units) = if self.visible_rows.len() == 1 {
+            (self.preview_extent(0), self.picture_scroll.span(0))
         } else {
-            PREVIEW_DEFAULT_ROW_EXTENT
+            (PREVIEW_DEFAULT_ROW_EXTENT, PREVIEW_SCROLL_STEPS)
         };
         let rows = self.preview_height / extent;
-        (rows * PREVIEW_SCROLL_STEPS as f32).round().max(1.0) as usize
+        (rows * units as f32).round().max(1.0) as usize
     }
 
     pub fn record_preview_geometry(&mut self, frame: &Frame) -> bool {
@@ -450,6 +462,7 @@ impl App {
     pub fn update_preview_size(&mut self, width: u32, dpi: i32, height: f32) {
         self.preview_height = height;
         if self.preview_size_key != (width, dpi) {
+            self.picture_scroll.motion = None;
             self.preview_size_key = (width, dpi);
             self.preview_extents.clear();
             self.preview_fits = false;
@@ -1096,6 +1109,7 @@ fn apply_text(
         app.preview_extents.clear();
         app.preview_fits = false;
         app.visible_rows.clear();
+        app.picture_scroll = Default::default();
         app.folded.clear();
         app.details.clear();
         app.code_offsets.clear();
@@ -1118,20 +1132,21 @@ fn apply_text(
         editor::restore_view(editor, text, view);
     }
     let editor_line = editor::first_source_line(editor);
+    let caret_line = editor::call(
+        editor,
+        editor::SCI_LINEFROMPOSITION,
+        editor::selection(editor).caret,
+        0,
+    ) as usize;
     APP.with_borrow_mut(|slot| {
         if let Some(app) = slot.as_mut() {
             app.setting_text = false;
             app.suppress_scroll = false;
             app.editor_line = editor_line;
-            // Do not jump back to an off-screen caret when the first parse arrives.
-            if restore_view.is_some() {
-                app.caret_line = Some(editor::call(
-                    editor,
-                    editor::SCI_LINEFROMPOSITION,
-                    editor::selection(editor).caret,
-                    0,
-                ) as usize);
-            }
+            // The first SCN_UPDATEUI can arrive after a preview scroll. Seed
+            // both fresh and restored documents so a stationary caret never
+            // pulls a newly scrolled viewport back to the beginning.
+            app.caret_line = Some(caret_line);
             app.diagnostics
                 .log
                 .event("editor_document_applied", json!({}));
@@ -2307,6 +2322,7 @@ pub fn editor_scrolled() {
             if app.preview_start == app.visible_rows[rank] && app.preview_offset == offset {
                 return Some(false);
             }
+            app.picture_scroll.motion = None;
             app.preview_start = app.visible_rows[rank];
             app.preview_offset = offset;
             app.preview_frame = Frame::default();
@@ -2326,6 +2342,7 @@ pub fn editor_scrolled() {
         if row == app.preview_start {
             return Some(false);
         }
+        app.follow_picture(row, 0.0);
         app.preview_start = row;
         app.preview_offset = 0.0;
         app.preview_frame = Frame::default();
@@ -2372,6 +2389,7 @@ fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<
         app.suppress_scroll = true;
         let previously_folded = app.folded.len();
         app.layout.reveal(line, &mut app.folded);
+        app.picture_scroll.motion=None;
         app.preview_start = row.unwrap_or_else(||app.layout.row_at_line(line));
         app.preview_offset = 0.0;
         app.layout.reveal_details(app.preview_start, &mut app.details);
@@ -2413,7 +2431,7 @@ fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<
 }
 
 pub fn wheel(delta: i16) {
-    move_preview(|app, origin, maximum| {
+    move_preview(false, |app, origin, maximum| {
         let mut rank = origin;
         let mut offset = app.preview_offset - f32::from(delta) * 0.8;
         while offset < 0.0 && rank > 0 {
@@ -2429,15 +2447,15 @@ pub fn wheel(delta: i16) {
 }
 
 pub fn scroll_preview_units(units: usize) {
-    move_preview(|app, _, maximum| {
-        let rank = (units / PREVIEW_SCROLL_STEPS).min(maximum);
-        let offset = (units % PREVIEW_SCROLL_STEPS) as f32 * app.preview_extent(rank)
-            / PREVIEW_SCROLL_STEPS as f32;
+    move_preview(true, |app, _, maximum| {
+        let rank = app.picture_scroll.rank(units, maximum);
+        let offset = (units - app.picture_scroll.base(rank)) as f32 * app.preview_extent(rank)
+            / app.picture_scroll.span(rank) as f32;
         (rank, offset)
     });
 }
 
-fn move_preview(position: impl FnOnce(&App, usize, usize) -> (usize, f32)) {
+fn move_preview(rail: bool, position: impl FnOnce(&App, usize, usize) -> (usize, f32)) {
     let moved = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         if app.parsed_revision != Some(app.revision) {
@@ -2458,6 +2476,11 @@ fn move_preview(position: impl FnOnce(&App, usize, usize) -> (usize, f32)) {
         let changed_row = row != app.preview_start;
         if !changed_row && offset == app.preview_offset {
             return None;
+        }
+        if rail {
+            app.follow_picture(row, offset);
+        } else {
+            app.picture_scroll.motion = None;
         }
         app.preview_start = row;
         app.preview_offset = offset;

@@ -1778,9 +1778,23 @@ pub fn marks(dc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, preview: bool) 
     let height = rect.bottom.max(1) as usize;
     let mut i = 0;
     while let Some(hit) = m.hits.get(i) {
-        let y = hit.row as usize * height / m.rows.max(1);
-        let limit = ((y + 1) * m.rows.max(1)).div_ceil(height);
-        let next = i + m.hits[i..].partition_point(|h| (h.row as usize) < limit);
+        // Preview markers use the same weighted rows as the draggable thumb.
+        let (y, next) = if preview {
+            APP.with_borrow(|slot| {
+                let app = slot.as_ref().unwrap();
+                let y = app.preview_mark(hit.row as usize, height);
+                let end = i + m.hits[i..]
+                    .partition_point(|h| app.preview_mark(h.row as usize, height) <= y);
+                (y, end)
+            })
+        } else {
+            let y = hit.row as usize * height / m.rows.max(1);
+            let limit = ((y + 1) * m.rows.max(1)).div_ceil(height);
+            (
+                y,
+                i + m.hits[i..].partition_point(|h| (h.row as usize) < limit),
+            )
+        };
         let active = (i..next).contains(&m.current);
         crate::appearance::fill(
             dc,

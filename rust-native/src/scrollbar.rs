@@ -419,7 +419,9 @@ pub unsafe extern "system" fn proc(
             WM_PAINT => paint(window),
             WM_MOUSEMOVE => {
                 update_pointer_hover(window, false);
-                if GetCapture() == window {
+                // Capture can outlive the physical press. A late pointer move
+                // without MK_LBUTTON must not send the view to a stale position.
+                if GetCapture() == window && wparam.0 & 1 != 0 {
                     let post = DRAG.with(|cell| {
                         let Some(mut drag) = cell.get().filter(|drag| drag.window == window) else {
                             return false;

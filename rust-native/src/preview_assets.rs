@@ -53,8 +53,22 @@ impl Assets {
         self.band = Some((first, end));
         self.priority.clear();
         self.visible.clear();
-        let visible = rows[first..end].iter().copied();
-        let above = rows[first.saturating_sub(22)..first].iter().rev().copied();
+        // The top inset can still show the preceding picture. Treat it as
+        // visible for eviction and repaint when its asynchronous load finishes.
+        let begin = if first > 0
+            && matches!(
+                &layout.blocks()[rows[first - 1]].content,
+                wimd_markdown::BlockContent::Graphic {
+                    graphic: Graphic::Image(_) | Graphic::Mermaid(_),
+                    ..
+                }
+            ) {
+            first - 1
+        } else {
+            first
+        };
+        let visible = rows[begin..end].iter().copied();
+        let above = rows[first.saturating_sub(22)..begin].iter().rev().copied();
         let below = rows[end..rows.len().min(end + 36)].iter().copied();
         let mut seen = HashSet::new();
         for row in visible {
@@ -167,6 +181,18 @@ fn cost(pixels: &Option<Pixels>) -> usize {
 mod tests {
     use super::*;
     use wimd_markdown::Document;
+
+    #[test]
+    fn picture_tail_repaints_after_the_anchor_moves() {
+        let layout = Layout::from_document(&Document::parse("![a](a.png)\n\nnext paragraph"));
+        let rows = layout.visible_rows(&HashSet::new());
+        let mut assets = Assets::default();
+        assets.plan(&layout, &rows, 0, 2);
+        let (picture, visible) = assets.request(1).pop().unwrap();
+        assert!(visible);
+        assets.plan(&layout, &rows, 1, 1);
+        assert!(assets.finish(1, picture, None, true));
+    }
 
     #[test]
     fn new_viewport_reprioritizes_without_evicting_loaded_items() {

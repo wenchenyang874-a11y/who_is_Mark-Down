@@ -2273,9 +2273,10 @@ unsafe extern "system" fn preview_proc(
                             }
                         }
                         app.update_preview_size(size.width, area.dpi, area.height as f32 * 96.0 / area.dpi as f32);
+                        let (start_row, offset) = app.paint_origin();
                         let scene = preview::Scene {
                             background: app.background_image.as_ref().filter(|_|!app.appearance.background.global).map(|image| (app.background_revision, image, app.appearance.background.opacity)),
-                            layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: app.preview_start, offset: app.preview_offset,
+                            layout: &app.layout, revision: app.parsed_revision, visible_rows: &app.visible_rows, start: start_row, offset,
                             folded: &app.folded, details: &app.details, images: &app.assets.ready, image_revision: app.image_revision,
                             code_offsets: &app.code_offsets,
                             code_hover: &app.code_hover, code_copied: &app.code_copied,
@@ -2379,6 +2380,11 @@ unsafe extern "system" fn preview_proc(
                 });
             }
             WM_MOUSELEAVE => app::preview_code_hover(None),
+            WM_TIMER if wparam.0 == app::SCROLL_TIMER => {
+                // One shot: only a presented intermediate frame schedules another.
+                let _ = KillTimer(Some(window), app::SCROLL_TIMER);
+                repaint::control(window);
+            }
             WM_TIMER if matches!(wparam.0, app::CODE_HOVER_TIMER | app::CODE_COPY_TIMER) => {
                 app::preview_code_timer(window, wparam.0);
             }

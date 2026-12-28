@@ -958,11 +958,26 @@ impl Preview {
         };
         let start = scene.visible_rows.partition_point(|row| *row < scene.start);
         let typography = &self.typography;
-        for (index, &row) in scene.visible_rows[start..].iter().enumerate() {
+        // The logical first row starts below a top inset. The previous
+        // graphic can still extend into that inset after its anchor changes.
+        let begin = if start > 0
+            && scene.offset < CONTENT_TOP
+            && matches!(
+                scene.layout.blocks()[scene.visible_rows[start - 1]].content,
+                BlockContent::Graphic {
+                    graphic: Graphic::Image(_) | Graphic::Mermaid(_),
+                    ..
+                }
+            ) {
+            start - 1
+        } else {
+            start
+        };
+        for (rank, &row) in scene.visible_rows.iter().enumerate().skip(begin) {
             let block = &scene.layout.blocks()[row];
             let next = scene
                 .visible_rows
-                .get(start + index + 1)
+                .get(rank + 1)
                 .map(|&next| &scene.layout.blocks()[next]);
             let gap = match (&block.content, next) {
                 (BlockContent::TableRow { .. }, Some(next))
@@ -998,6 +1013,16 @@ impl Preview {
                 let formula = matches!(graphic, Graphic::Math { .. });
                 let margin = if formula { 14.0 } else { 0.0 };
                 let (slot_width, slot_height) = self.graphic_slot(graphic, pixels, width, false);
+                let extent = slot_height + 2.0 * margin + gap;
+                if rank < start {
+                    // Reverse scrolling must use the same slot even when this
+                    // tail is the first part of the graphic ever measured.
+                    frame.row_extents.push((row, extent));
+                }
+                let y = if rank < start { y - extent } else { y };
+                if y + slot_height + margin <= 0.0 && rank < start {
+                    continue;
+                }
                 let left = if formula {
                     x + (width - slot_width) / 2.0
                 } else {
@@ -1045,6 +1070,9 @@ impl Preview {
                         surface.target.PopAxisAlignedClip();
                     }
                     frame.assets_pending += usize::from(pending);
+                }
+                if rank < start {
+                    continue;
                 }
                 flow.advance_with_gap(slot_height + 2.0 * margin, gap);
                 frame.row_extents.push((row, flow.cursor() - y));
