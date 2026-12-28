@@ -2,6 +2,12 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.2.4] - 2026-12-28
+
+- 双击编辑区和预览区之间的分隔条，恢复左右等宽。双击侧栏右侧的分隔条，恢复默认宽度 232 DIP。两项可独立恢复，退出时记住调整结果。
+- 展开或收起侧栏后，预览回到原有宽度时可复用文字排版和表格列宽，减少重复计算。
+- 侧栏和分栏动效复用纯色图层的像素数据，减少重复上传。窗口最小化时释放备用排版缓存和动效用的纯色资源。
+
 ## [2.2.3] - 2026-12-28
 
 - 切换编辑、分栏和预览模式时，选中标记随视图移动。展开或收起侧栏时，格式栏同步移动。
@@ -556,6 +562,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.2.4]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.3...v2.2.4
 [2.2.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.2...v2.2.3
 [2.2.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.0...v2.2.1

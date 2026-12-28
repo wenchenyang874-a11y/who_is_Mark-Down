@@ -37,7 +37,7 @@ def exercise(compiler, setup, legacy, out):
 [Setup]
 AppName=WIMD payload QA
 AppId=WimdPayloadIsolatedQA
-AppVersion=2.2.3
+AppVersion=2.2.4
 OutputDir={out}
 OutputBaseFilename=isolated
 DefaultDirName={dest}
