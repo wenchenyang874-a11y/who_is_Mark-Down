@@ -11,6 +11,7 @@ mod appearance;
 mod appearance_fields;
 mod appearance_window;
 mod background;
+mod button_motion;
 mod caption;
 mod chrome;
 mod chrome_paint;
@@ -46,6 +47,7 @@ mod search;
 mod settings;
 mod sidebar;
 mod theme_frame;
+use theme_frame::motion;
 mod update;
 mod viewer;
 mod wallpaper;
@@ -503,11 +505,12 @@ unsafe fn run(
             match GetMessageW(&mut message, None, 0, 0).0 {
                 -1 => return Err(Error::from_thread()),
                 0 => break,
-                _ if update::route(&message) => (),
-                _ if shortcut(host, &message) => (),
                 _ => {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
+                    motion::input(message.message);
+                    if !update::route(&message) && !shortcut(host, &message) {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
                 }
             }
             if first_frame && message.hwnd == host {
@@ -520,6 +523,7 @@ unsafe fn run(
                     let _ = KillTimer(Some(host), FIRST_FRAME_TIMER);
                     if IsWindow(Some(host)).as_bool() {
                         present_first_frame(host, !ready)?;
+                        motion::warm();
                         // Readiness must describe an interactive window, not
                         // just a running queue behind a hidden host.
                         PostMessageW(Some(host), STARTED, WPARAM(0), LPARAM(0))?;
@@ -900,7 +904,7 @@ fn command(id: usize) {
                         app.narrow_preview = id == NARROW_PREVIEW;
                     }
                 });
-                layout(host);
+                layout_window(host, LayoutCause::Mode);
                 app::focus_current();
                 app::submit_preview();
             }
@@ -1011,7 +1015,14 @@ impl Geometry {
 }
 
 fn layout(host: HWND) {
-    layout_window(host, false);
+    layout_window(host, LayoutCause::Regular);
+}
+
+enum LayoutCause {
+    Regular,
+    SplitDrag,
+    Mode,
+    Sidebar,
 }
 
 // Leave one DIP between each frame and the splitter HWND. A child
@@ -1023,7 +1034,8 @@ thread_local! {
     static FRAMES: std::cell::Cell<[RECT; 4]> = std::cell::Cell::new([RECT::default(); 4]);
 }
 
-fn layout_window(host: HWND, split_only: bool) {
+fn layout_window(host: HWND, cause: LayoutCause) {
+    let split_only = matches!(cause, LayoutCause::SplitDrag);
     let Some(area) = Geometry::of(host) else {
         return;
     };
@@ -1123,11 +1135,6 @@ fn layout_window(host: HWND, split_only: bool) {
         } else {
             dock
         };
-        if !split_only {
-            window
-                .formats
-                .arrange(&area, format_left, band_top, formats_visible);
-        }
         let header_start = if overlay_drawn { side_width } else { dock };
         // Center both static labels on their pane title row, including during split drags.
         let title_top = toolbar + area.scale(9);
@@ -1180,6 +1187,14 @@ fn layout_window(host: HWND, split_only: bool) {
                 RECT::default()
             },
         ];
+        if matches!(cause, LayoutCause::Mode) && !overlay_drawn {
+            motion::mode(window, frames);
+        }
+        if !split_only {
+            window
+                .formats
+                .arrange(&area, format_left, band_top, formats_visible);
+        }
         let old_frames = FRAMES.replace(frames);
         // On a resize the host may only invalidate the newly exposed strip.
         // Erase old borders too, without disturbing any child surfaces.
@@ -1341,9 +1356,10 @@ fn layout_window(host: HWND, split_only: bool) {
             finish_pane_layout(window);
             return;
         }
-        // During a sidebar drag the editor and preview also move. Commit
-        // them together without copying pixels from their former positions.
-        if sidebar_dragging() {
+        // Moving the panes one at a time forces synchronous editor/preview
+        // paints while the toolbar still contains bits from its old layout.
+        // Commit the new rectangles together and coalesce their invalidations.
+        if sidebar_dragging() || matches!(cause, LayoutCause::Mode | LayoutCause::Sidebar) {
             let places = panes
                 .map(|(control, x, y, w, h, visible)| (control, pane_rect(x, y, w, h), visible));
             placement::batch(&places);
@@ -1710,10 +1726,13 @@ unsafe extern "system" fn main_proc(
                 );
             }
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+                motion::stop();
                 app::system_appearance_changed();
+                motion::warm();
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_SIZE => {
+                motion::stop();
                 layout(window);
                 app::publish_outline();
                 viewer::owner_position_changed(window);
@@ -1772,6 +1791,8 @@ unsafe extern "system" fn main_proc(
                             .is_some_and(|app| app.window.editor.0 as isize == lparam.0)
                     }) =>
                     {
+                        motion::stop();
+                        motion::clear_save(window);
                         editor::update_gutter(HWND(lparam.0 as *mut _), false);
                         app::edited()
                     }
@@ -1805,6 +1826,8 @@ unsafe extern "system" fn main_proc(
                 app::check_external()
             }
             WM_ACTIVATE => sidebar::dismiss_tip(),
+            WM_TIMER if wparam.0 == motion::TIMER => motion::expire(window),
+            WM_TIMER if wparam.0 == motion::SAVE_TIMER => motion::expire_save(window),
             WM_TIMER if wparam.0 == footer::COUNT_TIMER => {
                 let _ = KillTimer(Some(window), footer::COUNT_TIMER);
                 footer::measure();
@@ -1839,7 +1862,10 @@ unsafe extern "system" fn main_proc(
                 }
                 return LRESULT(0);
             }
-            WM_CLOSE => app::request(Intent::Close),
+            WM_CLOSE => {
+                motion::stop();
+                app::request(Intent::Close)
+            }
             WORK_READY => {
                 app::receive_work();
                 restart::finish(window);
@@ -1861,6 +1887,7 @@ unsafe extern "system" fn main_proc(
                 }
             }),
             WM_DESTROY => {
+                motion::shutdown(window);
                 wallpaper::clear();
                 sidebar::clear_icons();
                 // Child handles can be recycled by the next window, so no
@@ -2219,7 +2246,7 @@ fn change_ratio(host: HWND, ratio: u32) -> bool {
     });
     if changed {
         app::mark_layout_changed();
-        layout_window(host, true);
+        layout_window(host, LayoutCause::SplitDrag);
     }
     changed
 }
@@ -2351,6 +2378,7 @@ unsafe extern "system" fn preview_proc(
                     }
                 }
                 let _ = EndPaint(window, &paint);
+                motion::after_preview();
                 if viewport_changed {
                     app::queue_images();
                 }

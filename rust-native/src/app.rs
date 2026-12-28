@@ -641,7 +641,7 @@ pub fn set_mode(mode: Mode) {
         Some(app.window.host)
     });
     if let Some(host) = host {
-        layout(host);
+        crate::layout_window(host, crate::LayoutCause::Mode);
         submit_preview();
         queue_images();
     }
@@ -696,10 +696,15 @@ pub fn toggle_sidebar() {
             "sidebar_visibility",
             json!({"overlay": overlay, "visible": visible}),
         );
-        Some(app.window.host)
+        Some((
+            app.window,
+            visible,
+            sidebar::width(&area, app.settings.sidebar_width),
+        ))
     });
-    if let Some(host) = host {
-        layout(host);
+    if let Some((window, visible, width)) = host {
+        crate::motion::sidebar(window, visible, width);
+        crate::layout_window(window.host, crate::LayoutCause::Sidebar);
         publish_outline();
         submit_preview();
     }
@@ -991,6 +996,7 @@ pub fn save(as_new: bool, after: Option<Intent>) {
     }) else {
         return;
     };
+    crate::motion::clear_save(host);
     let choose = as_new || saved.is_none();
     let target = if choose {
         match dialog::file(host, true, dialog::FileKind::Markdown) {
@@ -1868,7 +1874,7 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
         }
     };
     let recent = version.path.clone();
-    let Some((editor, current)) = APP.with_borrow_mut(|slot| {
+    let Some((window, current)) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let current = pending.revision == app.revision;
         if app.saved.as_ref().and_then(|old| old.path.parent()) != version.path.parent() {
@@ -1901,13 +1907,16 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
             "save_completed",
             json!({"operation": operation, "current": current}),
         );
-        Some((app.window.editor, current))
+        Some((app.window, current))
     }) else {
         return;
     };
     record_recent(recent);
     if current {
-        editor::mark_saved(editor);
+        editor::mark_saved(window.editor);
+        if pending.after.is_none() {
+            crate::motion::saved(window);
+        }
     }
     status(if current {
         "已保存。"
@@ -2400,9 +2409,9 @@ fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<
         );
         let overlay = app.sidebar_overlay;
         app.sidebar_overlay = false;
-        Some((app.window, overlay))
+        Some((app.window, overlay, app.preview_start))
     });
-    let Some((window, overlay)) = target else {
+    let Some((window, overlay, row)) = target else {
         status("当前文档的目录正在更新，请稍候。");
         return;
     };
@@ -2422,9 +2431,14 @@ fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<
             app.suppress_scroll = false;
         }
     });
+    let chapter = stage == "outline_navigate";
+    let old = chapter.then(sidebar::chapter_marker).flatten();
     sidebar::follow(line);
     if overlay {
         focus_current();
+    }
+    if chapter {
+        crate::motion::navigate(window, revision, line, row, old);
     }
     invalidate_preview();
     queue_images();
@@ -2581,7 +2595,7 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
             let cached = a.originals.get(&hit.graphic);
             a.worker.load_picture(op, hit.graphic, root, cached);
         }),
-        1 => open_picture(hit.graphic),
+        1 => open_picture(hit),
         3 => copy_picture(hit.graphic),
         2 => {
             if let Some(link) = hit.link {
@@ -2659,7 +2673,8 @@ fn complete_picture_copy(operation: u64, result: Result<(Vec<u8>, bool), Failure
     });
 }
 
-fn open_picture(graphic: Graphic) {
+fn open_picture(hit: crate::preview::PictureHit) {
+    let graphic = hit.graphic.clone();
     let request = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         if app.closing {
@@ -2675,6 +2690,7 @@ fn open_picture(graphic: Graphic) {
         Some((
             app.window.host,
             app.settings.picture_window,
+            app.revision,
             viewer::Request {
                 operation,
                 graphic,
@@ -2683,8 +2699,8 @@ fn open_picture(graphic: Graphic) {
             },
         ))
     });
-    if let Some((owner, placement, request)) = request
-        && let Err(error) = viewer::show(owner, request, placement)
+    if let Some((owner, placement, revision, request)) = request
+        && let Err(error) = viewer::show(owner, request, placement, (revision, hit))
     {
         log_event("picture_window_failed", json!({"hresult": error.code().0}));
         status("无法打开图片查看器。");
@@ -2743,16 +2759,20 @@ pub fn log_event(event: &'static str, data: serde_json::Value) {
 
 fn apply_preview_action(action: Option<Interaction>) {
     match action {
-        Some(Interaction::Task { marker, checked }) => {
-            let Some(editor) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor))
-            else {
+        Some(Interaction::Task {
+            marker,
+            checked,
+            bounds,
+        }) => {
+            let Some(w) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) else {
                 return;
             };
-            let snapshot = editor::snapshot(editor);
+            let snapshot = source_snapshot(w.editor);
             if let Some((offset, value)) =
                 wimd_markdown::task_replacement(&snapshot, marker, checked)
+                && editor::replace_marker(w.editor, offset, value)
             {
-                editor::replace_marker(editor, offset, value);
+                crate::motion::task(w, offset, bounds, !checked);
             }
         }
         Some(Interaction::Fold(anchor)) => {
@@ -2771,7 +2791,7 @@ fn apply_preview_action(action: Option<Interaction>) {
             queue_images();
         }
         Some(Interaction::Link(destination)) => follow_preview_link(&destination),
-        Some(Interaction::Picture(graphic)) => open_picture(graphic),
+        Some(Interaction::Picture(hit)) => open_picture(hit),
         Some(Interaction::Details(row)) => {
             APP.with_borrow_mut(|slot| {
                 let Some(app) = slot.as_mut() else { return };

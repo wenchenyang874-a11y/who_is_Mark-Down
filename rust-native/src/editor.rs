@@ -408,17 +408,21 @@ pub fn scroll_to_source(editor: HWND, line: usize) {
     call(editor, SCI_SETFIRSTVISIBLELINE, display, 0);
 }
 
-pub fn replace_marker(editor: HWND, offset: usize, value: u8) {
+pub fn replace_marker(editor: HWND, offset: usize, value: u8) -> bool {
+    if call(editor, SCI_GETREADONLY, 0, 0) != 0 {
+        return false;
+    }
     // Using the target range leaves the user selection and caret in place.
     call(editor, SCI_BEGINUNDOACTION, 0, 0);
     call(editor, SCI_SETTARGETRANGE, offset, (offset + 1) as isize);
-    call(
+    let replaced = call(
         editor,
         SCI_REPLACETARGET,
         1,
         std::ptr::from_ref(&value) as isize,
     );
     call(editor, SCI_ENDUNDOACTION, 0, 0);
+    replaced == 1
 }
 
 pub(crate) fn call(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {

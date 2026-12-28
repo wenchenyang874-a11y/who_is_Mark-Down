@@ -1,5 +1,8 @@
 use std::{ffi::c_void, ptr::NonNull, time::Instant};
 
+#[path = "motion.rs"]
+pub(crate) mod motion;
+
 use windows::{
     Win32::{
         Foundation::{E_FAIL, E_INVALIDARG, HMODULE, HWND, POINT, RECT},
@@ -42,11 +45,23 @@ struct ClientFrame {
 
 impl ClientFrame {
     fn capture(window: HWND) -> Result<Self> {
+        Self::read(window, None)
+    }
+
+    fn read(window: HWND, region: Option<RECT>) -> Result<Self> {
         unsafe {
             let mut bounds = RECT::default();
             GetClientRect(window, &mut bounds)?;
-            let width = bounds.right.max(0) as u32;
-            let height = bounds.bottom.max(0) as u32;
+            let area = region.unwrap_or(bounds);
+            if area.left < 0
+                || area.top < 0
+                || area.right > bounds.right
+                || area.bottom > bounds.bottom
+            {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            let width = (area.right - area.left).max(0) as u32;
+            let height = (area.bottom - area.top).max(0) as u32;
             let Some(pixels) = width
                 .checked_mul(height)
                 .filter(|&n| n > 0 && n <= MAX_FRAME_PIXELS)
@@ -87,6 +102,29 @@ impl ClientFrame {
             if previous.is_invalid() {
                 return Err(Error::from_thread());
             }
+            if region.is_some() {
+                // Read only our own redirected client, never the desktop. A
+                // layout transition must not request a second child paint.
+                let src = GetDCEx(Some(window), None, DCX_CACHE);
+                if src.is_invalid() {
+                    return Err(Error::from_thread());
+                }
+                let result = BitBlt(
+                    dc,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    Some(src),
+                    area.left,
+                    area.top,
+                    SRCCOPY,
+                );
+                ReleaseDC(Some(window), src);
+                result?;
+                GdiFlush().ok()?;
+                return Ok(frame);
+            }
             let length = pixels as usize * 4;
             for pixel in
                 std::slice::from_raw_parts_mut(frame.data.as_ptr(), length).chunks_exact_mut(4)
@@ -110,32 +148,38 @@ impl ClientFrame {
     }
 
     fn upload(&self, gpu: &ID3D11Device, surface: &IDCompositionSurface) -> Result<()> {
-        unsafe {
-            let context = gpu.GetImmediateContext()?;
-            let mut offset = POINT::default();
-            let output: IDXGISurface = surface.BeginDraw(None, &mut offset)?;
-            let update = output.cast::<ID3D11Texture2D>().map(|texture| {
-                let bounds = D3D11_BOX {
-                    left: offset.x as u32,
-                    top: offset.y as u32,
-                    front: 0,
-                    right: offset.x as u32 + self.width,
-                    bottom: offset.y as u32 + self.height,
-                    back: 1,
-                };
-                context.UpdateSubresource(
-                    &texture,
-                    0,
-                    Some(&bounds),
-                    self.data.as_ptr().cast(),
-                    self.width * 4,
-                    0,
-                );
-            });
-            drop(output);
-            let end = surface.EndDraw();
-            update.and(end)
-        }
+        unsafe { upload_pixels(gpu, surface, self.width, self.height, self.data.as_ptr()) }
+    }
+}
+
+/// # Safety
+/// `data` must point to width * height contiguous 32-bit pixels for this
+/// call. The surface must have that extent and belong to the same D3D device.
+unsafe fn upload_pixels(
+    gpu: &ID3D11Device,
+    surface: &IDCompositionSurface,
+    width: u32,
+    height: u32,
+    data: *const u8,
+) -> Result<()> {
+    unsafe {
+        let context = gpu.GetImmediateContext()?;
+        let mut offset = POINT::default();
+        let output: IDXGISurface = surface.BeginDraw(None, &mut offset)?;
+        let update = output.cast::<ID3D11Texture2D>().map(|texture| {
+            let bounds = D3D11_BOX {
+                left: offset.x as u32,
+                top: offset.y as u32,
+                front: 0,
+                right: offset.x as u32 + width,
+                bottom: offset.y as u32 + height,
+                back: 1,
+            };
+            context.UpdateSubresource(&texture, 0, Some(&bounds), data.cast(), width * 4, 0);
+        });
+        drop(output);
+        let end = surface.EndDraw();
+        update.and(end)
     }
 }
 
@@ -154,11 +198,13 @@ impl Drop for ClientFrame {
 struct RetainedWindow {
     hwnd: HWND,
     target: IDCompositionTarget,
+    visual: IDCompositionVisual,
 }
 
 /// Holds the last committed client frame while the native children prepare the
 /// next theme. The visual belongs to the existing HWND and has no input window.
 pub(crate) struct ThemeFrame {
+    gpu: ID3D11Device,
     device: IDCompositionDevice,
     windows: Vec<RetainedWindow>,
 }
@@ -174,7 +220,10 @@ impl ThemeFrame {
             return None;
         }
         let started = Instant::now();
-        let result = create_gpu().and_then(|gpu| Self::retain(windows, &gpu));
+        motion::stop();
+        let result = motion::gpu()
+            .map_or_else(create_gpu, Ok)
+            .and_then(|gpu| Self::retain(windows, &gpu));
         let error = result.as_ref().err().map(|error| error.code().0);
         crate::app::log_event(
             "theme_frame_retained",
@@ -193,6 +242,7 @@ impl ThemeFrame {
             let dxgi: IDXGIDevice = gpu.cast()?;
             let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let mut frame = Self {
+                gpu: gpu.clone(),
                 device,
                 windows: Vec::new(),
             };
@@ -209,7 +259,11 @@ impl ThemeFrame {
                 visual.SetContent(&surface)?;
                 let target = frame.device.CreateTargetForHwnd(hwnd, true)?;
                 target.SetRoot(&visual)?;
-                frame.windows.push(RetainedWindow { hwnd, target });
+                frame.windows.push(RetainedWindow {
+                    hwnd,
+                    target,
+                    visual,
+                });
             }
             frame.device.Commit()?;
             frame.device.WaitForCommitCompletion()?;
@@ -228,6 +282,9 @@ impl ThemeFrame {
         // DWM owns the non-client frame. Request its color as close to the
         // client reveal as possible, after the native children finish painting.
         update_captions();
+        if redraw.is_ok() && operation.is_some() {
+            motion::reveal(&mut self);
+        }
         let result = redraw.and(self.release());
         crate::app::log_event(
             "theme_frame_presented",

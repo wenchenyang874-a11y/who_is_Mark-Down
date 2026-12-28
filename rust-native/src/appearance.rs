@@ -773,12 +773,28 @@ unsafe extern "system" fn button_mouse(
                 // Native release can synchronously draw the button before a
                 // fresh move arrives. Reconcile the pointer before forwarding
                 // so an in-place release goes straight from pressed to hover.
+                let was = crate::repaint::hot(window);
                 crate::repaint::hover(window, hovered(window), message != WM_MOUSEMOVE);
+                let hot = crate::repaint::hot(window);
+                if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+                    && GetDlgCtrlID(window) as usize != crate::find_bar::TOGGLE
+                {
+                    // Let press/release colors win over a pending mouse enter.
+                    crate::button_motion::cancel(window);
+                } else if hot != was {
+                    crate::button_motion::hover(window, hot);
+                }
             }
+            WM_TIMER if wparam.0 == crate::button_motion::TIMER => {
+                crate::button_motion::tick(window);
+                return LRESULT(0);
+            }
+            WM_SHOWWINDOW if wparam.0 == 0 => crate::button_motion::cancel(window),
             BM_GETCHECK if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
                 return LRESULT(isize::from(GetWindowLongPtrW(window, GWLP_USERDATA) == 2));
             }
             WM_NCDESTROY => {
+                crate::button_motion::cancel(window);
                 crate::repaint::forget(window);
                 let _ = RemoveWindowSubclass(window, Some(button_mouse), 1);
             }
@@ -800,6 +816,9 @@ pub fn set_tab(window: HWND, active: bool) {
     unsafe {
         let previous = SetWindowLongPtrW(window, GWLP_USERDATA, if active { 2 } else { 1 });
         if (previous == 2) != active {
+            if previous != 0 && GetDlgCtrlID(window) as usize == crate::find_bar::TOGGLE {
+                crate::button_motion::turn(window, active);
+            }
             crate::repaint::control(window);
         }
     }
@@ -980,6 +999,14 @@ fn button_colors(
 }
 
 pub fn paint_button(parameter: LPARAM) -> LRESULT {
+    paint_command(parameter, false)
+}
+
+pub fn paint_viewer_button(parameter: LPARAM) -> LRESULT {
+    paint_command(parameter, true)
+}
+
+fn paint_command(parameter: LPARAM, viewer: bool) -> LRESULT {
     if parameter.0 == 0 {
         return LRESULT(0);
     }
@@ -995,7 +1022,11 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
     let bounds = item.rcItem;
     let dpi = unsafe { GetDpiForWindow(item.hwndItem) }.max(96) as i32;
     // Keep the accessible name on the HWND even in the collapsed layout.
+    // Command IDs are local to each parent. The viewer's Save PNG button
+    // shares ID 306 with Bold, but must retain its own label.
     let find_icon = match id {
+        _ if viewer => None,
+        crate::SAVE if crate::motion::is_saved(item.hwndItem) => Some(chrome_paint::Icon::Check),
         crate::sidebar::SIDEBAR_TOGGLE
             if bounds.right - bounds.left > crate::sidebar::CLOSE_WIDTH * dpi / 96 =>
         {
@@ -1011,16 +1042,14 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
         crate::find_bar::PREVIOUS => Some(chrome_paint::Icon::ChevronUp),
         crate::find_bar::NEXT => Some(chrome_paint::Icon::ChevronDown),
         crate::find_bar::CLOSE => Some(chrome_paint::Icon::Dismiss),
-        crate::find_bar::TOGGLE => Some(
-            if unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) } == 2 {
-                chrome_paint::Icon::ChevronDown
-            } else {
-                chrome_paint::Icon::ChevronRight
-            },
-        ),
+        crate::find_bar::TOGGLE => Some(crate::button_motion::chevron(
+            item.hwndItem,
+            unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) } == 2,
+        )),
         _ => None,
     };
-    let icon_only = id == crate::sidebar::SIDEBAR_TOGGLE || find_icon.is_some();
+    let icon_only =
+        id == crate::sidebar::SIDEBAR_TOGGLE || (find_icon.is_some() && id != crate::SAVE);
     let sidebar_control = matches!(
         id,
         crate::WORKSPACE
@@ -1036,7 +1065,16 @@ pub fn paint_button(parameter: LPARAM) -> LRESULT {
         palette.chrome
     };
     let hover = !disabled && hovered(item.hwndItem);
-    let (fill_color, color) = button_colors(palette, base, id, style, pressed, hover, disabled);
+    let (mut fill_color, color) = button_colors(palette, base, id, style, pressed, hover, disabled);
+    if !pressed
+        && !disabled
+        && !palette.high_contrast()
+        && id != crate::find_bar::TOGGLE
+        && let Some(t) = crate::button_motion::strength(item.hwndItem, hover)
+    {
+        let fill = |hot| button_colors(palette, base, id, style, false, hot, false).0;
+        fill_color = fill(false).mix(fill(true), t);
+    }
     let primary = style == ButtonRole::Primary as isize && !disabled;
     let selected = style == 2;
     let outline = if focused && primary && !palette.high_contrast() {

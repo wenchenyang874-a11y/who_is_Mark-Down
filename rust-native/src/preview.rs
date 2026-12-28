@@ -109,10 +109,14 @@ pub struct Scene<'a> {
 
 #[derive(Clone)]
 pub enum Interaction {
-    Task { marker: Range<usize>, checked: bool },
+    Task {
+        marker: Range<usize>,
+        checked: bool,
+        bounds: D2D_RECT_F,
+    },
     Fold(String),
     Link(String),
-    Picture(Graphic),
+    Picture(PictureHit),
     CopyCode(usize),
     Details(usize),
 }
@@ -219,7 +223,7 @@ struct TextHit {
 
 #[derive(Clone)]
 pub struct PictureHit {
-    bounds: D2D_RECT_F,
+    pub bounds: D2D_RECT_F,
     pub graphic: Graphic,
     pub link: Option<String>,
 }
@@ -251,6 +255,17 @@ fn contains(bounds: &D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 impl Frame {
+    pub fn contains_picture(&self, hit: &PictureHit) -> bool {
+        self.pictures
+            .iter()
+            .any(|p| p.bounds == hit.bounds && p.graphic == hit.graphic)
+    }
+    pub fn heading_bounds(&self, row: usize) -> Option<D2D_RECT_F> {
+        let hit = self.text_hits.iter().find(|h| h.text.key.0 == row)?;
+        let mut r = hit.bounds;
+        r.right = (r.left + hit.text.width).min(r.right);
+        Some(r)
+    }
     pub fn has_search(&self) -> bool {
         !self.matches.hits.is_empty()
     }
@@ -299,7 +314,7 @@ impl Frame {
         if let Some(hit) = self.picture_at(x, y) {
             return Some(match &hit.link {
                 Some(link) => Interaction::Link(link.clone()),
-                None => Interaction::Picture(hit.graphic.clone()),
+                None => Interaction::Picture(hit.clone()),
             });
         }
         self.text_hits.iter().find_map(|hit| {
@@ -405,7 +420,7 @@ impl Frame {
                 })
                 .map(|hit| Hit {
                     bounds: hit.bounds,
-                    target: Interaction::Picture(hit.graphic.clone()),
+                    target: Interaction::Picture(hit.clone()),
                 }),
         );
         for hit in &self.text_hits {
@@ -1221,6 +1236,7 @@ impl Preview {
                     frame.hits.push(Hit {
                         bounds,
                         target: Interaction::Task {
+                            bounds,
                             marker: marker.clone(),
                             checked: *checked,
                         },

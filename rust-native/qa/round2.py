@@ -55,12 +55,12 @@ def terminal(process, home):
             raise RuntimeError(f"Owned probe required termination: {home}")
 
 
-def spawn(exe, directory, fixture=None, label="run"):
+def spawn(exe, directory, fixture=None, label="run", *, startupinfo=None):
     log = directory / f"{label}.jsonl"
     command_line = [str(exe), "--state-dir", str(directory / "state"), "--log", str(log)]
     if fixture:
         command_line.append(str(fixture))
-    child = subprocess.Popen(command_line)
+    child = subprocess.Popen(command_line, startupinfo=startupinfo)
     main = wait_until(lambda: matching_window(child.pid, "WimdNativeProbe"), child)
     try:
         editor = wait_until(lambda: USER32.FindWindowExW(main, None, "Scintilla", None), child)

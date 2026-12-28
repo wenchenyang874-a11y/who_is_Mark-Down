@@ -1359,6 +1359,24 @@ pub fn follow(line: usize) {
     update_follow(line, false);
 }
 
+pub fn chapter_marker() -> Option<RECT> {
+    let (tree, item) = STATE.with_borrow(|slot| {
+        let s = slot.as_ref()?;
+        Some((s.controls.outline, HTREEITEM(s.following? as isize)))
+    })?;
+    let area = Geometry::of(tree)?;
+    let r = item_bounds(tree, item)?;
+    if r.top < 0 || r.bottom > area.height || !unsafe { IsWindowVisible(tree) }.as_bool() {
+        return None;
+    }
+    Some(RECT {
+        left: area.scale(4),
+        right: area.scale(6),
+        top: r.top + area.scale(8),
+        bottom: r.bottom - area.scale(8),
+    })
+}
+
 pub fn follow_preview(line: usize) {
     update_follow(line, true);
 }

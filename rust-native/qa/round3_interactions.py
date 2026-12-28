@@ -1,5 +1,6 @@
 """Exercise native checkbox and heading hit targets on a synthetic document."""
 import argparse
+import ctypes as ct
 from ctypes import wintypes as w
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ USER32.GetDpiForWindow.restype = w.UINT
 def click(preview, x, y):
     dpi = USER32.GetDpiForWindow(preview) / 96
     coordinate = (int(y * dpi) << 16) | int(x * dpi)
+    message(preview, 0x0201, 1, coordinate)
     message(preview, 0x0202, 0, coordinate)
 
 
@@ -34,14 +36,20 @@ def main():
     evidence = {}
     try:
         wait_until(lambda: event(log, "preview_first_draw"), child)
+        # The page starts at 42 DIP and the content is centered on wide
+        # previews. The old (31, 31) hit the paper margin even on v2.2.2.
+        rect = w.RECT()
+        assert USER32.GetClientRect(preview, ct.byref(rect))
+        width = rect.right * 96 / USER32.GetDpiForWindow(preview)
+        left = max(34, min(width * .075, 50), (width - 740) / 2)
         caret = message(editor, 2008)
-        click(preview, 31, 31)
+        click(preview, left + 9, 52)
         wait_until(lambda: message(editor, 2159) != 0, child)
         assert message(editor, 2008) == caret
         message(editor, 2176)
         wait_until(lambda: message(editor, 2159) == 0, child)
         wait_until(lambda: event(log, "preview_first_draw", lambda row: row["details"]["revision"] > 1), child)
-        click(preview, 31, 31)
+        click(preview, left + 9, 52)
         wait_until(lambda: message(editor, 2159) != 0, child)
         command(host, 103)
         wait_until(lambda: event(log, "save_completed"), child)
@@ -51,7 +59,7 @@ def main():
         saved_revision = event(log, "save_requested")["details"]["revision"]
         wait_until(lambda: event(log, "preview_first_draw", lambda row: row["details"]["revision"] >= saved_revision), child)
         assert capture(host, out / "before-fold.png")
-        click(preview, 12, 70)
+        click(preview, left - 11, 111)
         wait_until(lambda: event(log, "preview_heading_fold", lambda row: row["details"]["collapsed"]), child)
         assert capture(host, out / "folded.png")
         assert not message(editor, 2159)

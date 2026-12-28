@@ -81,6 +81,7 @@ struct Viewer {
     placement: PictureWindow,
     operation: u64,
     picture: Option<Arc<Picture>>,
+    origin: Option<(u64, crate::preview::PictureHit)>,
     viewport: Viewport,
     drag: Option<CanvasDrag>,
     surface: Option<Surface>,
@@ -359,7 +360,12 @@ fn canvas_size(window: HWND) -> (f32, f32) {
     (area.right as f32, area.bottom as f32)
 }
 
-pub fn show(owner: HWND, request: Request, placement: PictureWindow) -> Result<()> {
+pub fn show(
+    owner: HWND,
+    request: Request,
+    placement: PictureWindow,
+    origin: (u64, crate::preview::PictureHit),
+) -> Result<()> {
     let (window, canvas, created) = match VIEWER
         .with_borrow(|viewer| viewer.as_ref().map(|viewer| (viewer.window, viewer.canvas)))
     {
@@ -373,6 +379,7 @@ pub fn show(owner: HWND, request: Request, placement: PictureWindow) -> Result<(
     VIEWER.with_borrow_mut(|state| {
         let viewer = state.as_mut().expect("viewer window exists");
         viewer.operation = operation;
+        viewer.origin = Some(origin);
         viewer.picture = None;
         viewer.drag = None;
         viewer.notice = "正在加载图片…";
@@ -387,6 +394,18 @@ pub fn show(owner: HWND, request: Request, placement: PictureWindow) -> Result<(
     dispatch();
     refresh();
     unsafe {
+        // Let the image own the transition. The default DWM window zoom
+        // otherwise adds a second, unrelated scale around the whole viewer.
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+        };
+        let disable = i32::from(crate::motion::enabled());
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable).cast(),
+            4,
+        );
         let _ = ShowWindow(
             window,
             if IsIconic(window).as_bool() {
@@ -446,7 +465,26 @@ pub fn loaded(operation: u64, result: std::result::Result<Arc<Picture>, Failure>
         true
     });
     if active {
+        animate_picture(true);
         refresh();
+    }
+}
+
+fn animate_picture(opening: bool) {
+    let geometry = VIEWER.with_borrow(|state| {
+        let v = state.as_ref()?;
+        let picture = v.picture.as_ref()?;
+        if !v.viewport.fit || (!opening && !v.drawn) {
+            return None;
+        }
+        Some((
+            v.canvas,
+            v.viewport.bounds(dimensions(picture)),
+            v.origin.clone()?,
+        ))
+    });
+    if let Some((canvas, bounds, (revision, hit))) = geometry {
+        crate::motion::picture(canvas, bounds, revision, &hit, opening);
     }
 }
 
@@ -704,6 +742,7 @@ fn create(owner: HWND, placement: PictureWindow) -> Result<(HWND, HWND)> {
                 placement,
                 operation: 0,
                 picture: None,
+                origin: None,
                 viewport: Viewport::default(),
                 drag: None,
                 surface: None,
@@ -992,7 +1031,7 @@ pub fn shortcut(message: &MSG) -> bool {
     unsafe {
         match message.wParam.0 {
             0x1b => {
-                let _ = DestroyWindow(window);
+                SendMessageW(window, WM_CLOSE, None, None);
             }
             0x09 => {
                 let mut tabs = vec![canvas];
@@ -1088,7 +1127,7 @@ unsafe extern "system" fn window_proc(
             {
                 return LRESULT(1);
             }
-            WM_DRAWITEM => return appearance::paint_button(lparam),
+            WM_DRAWITEM => return appearance::paint_viewer_button(lparam),
             WM_ERASEBKGND => {
                 let area = client(window);
                 FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
@@ -1124,7 +1163,12 @@ unsafe extern "system" fn window_proc(
             }
             WM_COMMAND => command(wparam.0 & 0xffff),
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
+            WM_CLOSE => {
+                animate_picture(false);
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_DESTROY => {
+                crate::motion::stop_owner(window);
                 crate::placement::forget_children(window);
                 let viewer = VIEWER.with_borrow_mut(|state| {
                     if state.as_ref().is_some_and(|viewer| viewer.window == window) {
@@ -1174,13 +1218,18 @@ unsafe extern "system" fn canvas_proc(
                 return LRESULT(0);
             }
             WM_PAINT => paint(window),
-            WM_SIZE => change_view(|view, image, area| {
-                if view.fit {
-                    view.reset(image, area);
-                } else {
-                    view.clamp(image, area);
-                }
-            }),
+            WM_TIMER if wparam.0 == crate::motion::TIMER => crate::motion::expire(window),
+            WM_DESTROY => crate::motion::stop_owner(window),
+            WM_SIZE => {
+                crate::motion::stop_owner(window);
+                change_view(|view, image, area| {
+                    if view.fit {
+                        view.reset(image, area);
+                    } else {
+                        view.clamp(image, area);
+                    }
+                });
+            }
             WM_MOUSEWHEEL => wheel((wparam.0 >> 16) as i16, lparam),
             WM_LBUTTONDBLCLK => {
                 let point = ((lparam.0 as i16) as f32, ((lparam.0 >> 16) as i16) as f32);
