@@ -1733,6 +1733,15 @@ unsafe extern "system" fn main_proc(
             }
             WM_SIZE => {
                 motion::stop();
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    APP.with_borrow_mut(|slot| {
+                        if let Some(renderer) = slot.as_mut().and_then(|app| app.renderer.as_mut())
+                        {
+                            renderer.trim_inactive_layouts();
+                        }
+                    });
+                    motion::trim();
+                }
                 layout(window);
                 app::publish_outline();
                 viewer::owner_position_changed(window);

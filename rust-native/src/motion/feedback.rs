@@ -39,10 +39,10 @@ fn source(host: HWND, ed: HWND, pos: usize, marker: bool) -> Option<RECT> {
     })
 }
 
-impl Scene {
+impl Scene<'_> {
     fn highlight(&self, r: RECT, hold: f32, end: f32) -> Result<()> {
         let v = self.block(r, appearance::current().accent)?;
-        fade(&self.device, &v, 0.24, hold, end)
+        fade(&self.graphics.device, &v, 0.24, hold, end)
     }
 }
 
@@ -126,13 +126,13 @@ pub fn after_preview() {
             )?;
             unsafe {
                 marker.SetOffsetY(&curve(
-                    &s.device,
+                    &s.graphics.device,
                     (tree.top + a.top) as f32,
                     (tree.top + b.top) as f32,
                     0.175,
                 )?)?;
             }
-            fade(&s.device, &marker, 1., 0.15, 0.2)?;
+            fade(&s.graphics.device, &marker, 1., 0.15, 0.2)?;
         }
         s.show(0.59)
     })
@@ -175,7 +175,7 @@ fn trail(s: &Scene, p: RECT, t: RECT) -> Result<()> {
     };
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     let v = s.pixels(pixmap.width(), pixmap.height(), pixmap.data())?;
-    let d = &s.device;
+    let d = &s.graphics.device;
     unsafe {
         let clip = d.CreateRectangleClip()?;
         clip.SetTop2(0.)?;
@@ -196,7 +196,7 @@ pub fn task(w: Window, offset: usize, hit: D2D_RECT_F, checked: bool) {
     };
     let target = source(w.host, w.editor, offset, true);
     play(w.host, "task", |s| unsafe {
-        let d = &s.device;
+        let d = &s.graphics.device;
         s.highlight(p, 0.045, 0.26)?;
         let edge = (p.right - p.left).min(p.bottom - p.top);
         if checked
@@ -297,7 +297,7 @@ pub fn picture(
                 .pixels(p.width, p.height, &p.values)
                 .map(|v| (v, p.width as f32, p.height as f32))
         })?;
-        let d = &scene.device;
+        let d = &scene.graphics.device;
         let scale = d.CreateScaleTransform()?;
         let fit_scale =
             |r: RECT| ((r.right - r.left) as f32 / width).min((r.bottom - r.top) as f32 / height);

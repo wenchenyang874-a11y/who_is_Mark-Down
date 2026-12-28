@@ -33,6 +33,9 @@ use crate::{
     preview_selection::{Position, Selection},
 };
 
+#[cfg(test)]
+#[path = "preview_cache_tests.rs"]
+mod cache_tests;
 #[path = "preview_table.rs"]
 mod table;
 
@@ -577,41 +580,85 @@ impl<'a> TextSpec<'a> {
     }
 }
 
-/// Only measured viewport text enters the cache. Dimensions and revision
-/// invalidate it, and retained text has both a size and an entry budget.
+/// Text and column widths must travel together. The same cell at a different
+/// pane width can have different wraps, inline object bounds and hit positions.
 #[derive(Default)]
-struct TextCache {
+struct WidthLayouts {
+    width: u32,
     tables: table::Columns,
-    context: Option<(Option<u64>, u64, u32, u32, u8)>,
     entries: HashMap<TextKey, (Rc<MeasuredText>, usize)>,
     order: VecDeque<TextKey>,
     bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextContext {
+    revision: Option<u64>,
+    image_revision: u64,
+    dpi_bits: u32,
+    number_style: u8,
+}
+
+#[derive(Default)]
+struct TextCache {
+    context: Option<TextContext>,
+    current: WidthLayouts,
+    previous: WidthLayouts,
+}
+
 impl TextCache {
-    fn prepare(&mut self, context: (Option<u64>, u64, u32, u32, u8)) {
+    const MAX_ENTRIES: usize = 192;
+    const MAX_TEXT_BYTES: usize = 192 * 1024;
+
+    fn prepare(&mut self, width: u32, context: TextContext) {
         if self.context != Some(context) {
             *self = Self {
                 context: Some(context),
+                current: WidthLayouts {
+                    width,
+                    ..Default::default()
+                },
                 ..Self::default()
             };
+        } else if self.current.width != width {
+            // Toggling the sidebar used to rebuild every DirectWrite layout,
+            // even on returning to the exact same width. Keep just the last
+            // width so a continuous resize cannot accumulate old viewports.
+            std::mem::swap(&mut self.current, &mut self.previous);
+            if self.current.width != width {
+                self.current = WidthLayouts {
+                    width,
+                    ..Default::default()
+                };
+            }
+            if !self.previous.tables.fits_inactive_budget() {
+                self.previous = WidthLayouts::default();
+            }
         }
     }
 
     fn insert(&mut self, key: TextKey, value: Rc<MeasuredText>, bytes: usize) {
-        const MAX_ENTRIES: usize = 192;
-        const MAX_TEXT_BYTES: usize = 192 * 1024;
-        if bytes > MAX_TEXT_BYTES {
+        if bytes > Self::MAX_TEXT_BYTES {
             return;
         }
-        while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_TEXT_BYTES {
-            if let Some(old) = self.order.pop_front() {
-                self.bytes -= self.entries.remove(&old).expect("queued cache entry").1;
-            }
+        let active = &mut self.current;
+        // Both widths share the original budget. Under pressure discard the
+        // inactive width first, preserving the full FIFO for the visible pane.
+        if self.previous.width != 0
+            && (active.entries.len() + self.previous.entries.len() >= Self::MAX_ENTRIES
+                || active.bytes + self.previous.bytes + bytes > Self::MAX_TEXT_BYTES)
+        {
+            self.previous = WidthLayouts::default();
         }
-        self.entries.insert(key, (value, bytes));
-        self.order.push_back(key);
-        self.bytes += bytes;
+        while active.entries.len() >= Self::MAX_ENTRIES
+            || active.bytes + bytes > Self::MAX_TEXT_BYTES
+        {
+            let old = active.order.pop_front().expect("oldest layout");
+            active.bytes -= active.entries.remove(&old).expect("queued cache entry").1;
+        }
+        active.entries.insert(key, (value, bytes));
+        active.order.push_back(key);
+        active.bytes += bytes;
     }
 }
 
@@ -823,7 +870,14 @@ impl Preview {
         *self.layouts.get_mut() = TextCache::default();
     }
 
+    pub fn trim_inactive_layouts(&mut self) {
+        self.layouts.get_mut().previous = WidthLayouts::default();
+    }
+
     pub fn drop_images(&mut self) {
+        // Inline layouts retain bitmap references even when the preview is
+        // hidden and no subsequent draw is scheduled to check image_revision.
+        *self.layouts.get_mut() = TextCache::default();
         self.picture_slots.get_mut().clear();
         if let Some(surface) = self.surface.as_mut() {
             surface.bitmaps.get_mut().clear();
@@ -856,13 +910,15 @@ impl Preview {
                     }
                 }
             }
-            self.layouts.get_mut().prepare((
-                scene.revision,
-                scene.image_revision,
+            self.layouts.get_mut().prepare(
                 size.width,
-                dpi.to_bits(),
-                scene.number_style,
-            ));
+                TextContext {
+                    revision: scene.revision,
+                    image_revision: scene.image_revision,
+                    dpi_bits: dpi.to_bits(),
+                    number_style: scene.number_style,
+                },
+            );
             if self.surface.is_none() {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
                     dpiX: dpi,
@@ -1141,7 +1197,6 @@ impl Preview {
                                     text_width,
                                 )
                             },
-                            surface,
                             &mut frame,
                             scene.images,
                         )?;
@@ -1187,7 +1242,6 @@ impl Preview {
                     let layout = self.measure(
                         (row, 0),
                         TextSpec::rich(text, format, text_width),
-                        surface,
                         &mut frame,
                         scene.images,
                     )?;
@@ -1256,7 +1310,6 @@ impl Preview {
                             code: Some(highlights),
                             ..TextSpec::plain(text, format, content_width)
                         },
-                        surface,
                         &mut frame,
                         scene.images,
                     )?;
@@ -1320,7 +1373,6 @@ impl Preview {
                         let label = self.measure(
                             (row, 1),
                             TextSpec::plain(&language, &typography.caption, caption_width),
-                            surface,
                             &mut frame,
                             scene.images,
                         )?;
@@ -1402,7 +1454,6 @@ impl Preview {
                     let measured = self.measure(
                         (row, 0),
                         TextSpec::rich(summary, &typography.bold, text_width),
-                        surface,
                         &mut frame,
                         scene.images,
                     )?;
@@ -1444,7 +1495,7 @@ impl Preview {
                         BlockContent::Text(text) => TextSpec::rich(text, format, text_width),
                         _ => TextSpec::plain("图片", format, text_width),
                     };
-                    let layout = self.measure((row, 0), spec, surface, &mut frame, scene.images)?;
+                    let layout = self.measure((row, 0), spec, &mut frame, scene.images)?;
                     let inset = if quote { 7.0 } else { 0.0 };
                     let height = layout.height.max(18.0) + 2.0 * inset;
                     if quote {
@@ -1542,15 +1593,21 @@ impl Preview {
         &self,
         key: TextKey,
         spec: TextSpec<'_>,
-        surface: &Surface,
         frame: &mut Frame,
         images: &HashMap<Graphic, Option<Pixels>>,
     ) -> Result<Rc<MeasuredText>> {
         let mut cache = self.layouts.borrow_mut();
-        if let Some((text, _)) = cache.entries.get(&key) {
+        if let Some((text, _)) = cache.current.entries.get(&key) {
             frame.layout_hits += 1;
             return Ok(Rc::clone(text));
         }
+        // DirectWrite can measure plain text offscreen. Only effects and
+        // inline bitmaps need the render target that owns this cache.
+        let surface = || {
+            self.surface.as_ref().ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+            })
+        };
         let mut text: Vec<_> = spec.text.encode_utf16().collect();
         let digits = spec.rich.map_or(0, |r| r.ordered_digits);
         // Lay out the marker in a separate gutter so continuation lines align
@@ -1639,7 +1696,7 @@ impl Preview {
             }
             let mut offsets = Utf16Offsets::new(spec.text);
             for run in highlights {
-                let color = surface.code_color(run.rgb)?;
+                let color = surface()?.code_color(run.rgb)?;
                 unsafe {
                     layout.SetDrawingEffect(&color, offsets.range(&run.display))?;
                 }
@@ -1678,7 +1735,7 @@ impl Preview {
                 let range = offsets.range(&link.display);
                 unsafe {
                     layout.SetUnderline(true, range)?;
-                    layout.SetDrawingEffect(&surface.link, range)?;
+                    layout.SetDrawingEffect(&surface()?.link, range)?;
                 }
                 let end = range.startPosition + range.length;
                 links.push((range.startPosition..end, link.destination.clone()));
@@ -1694,7 +1751,7 @@ impl Preview {
                 let pixels = asset.and_then(Option::as_ref);
                 let (width, height) = self.graphic_slot(&item.graphic, pixels, spec.width, true);
                 let bitmap = pixels
-                    .map(|pixels| surface.bitmap(&item.graphic, pixels))
+                    .map(|pixels| surface()?.bitmap(&item.graphic, pixels))
                     .transpose()?;
                 let object: IDWriteInlineObject = InlineBox { width, height }.into();
                 unsafe {

@@ -6,6 +6,14 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Columns(BTreeMap<usize, (usize, Rc<[f32]>)>);
 
+impl Columns {
+    pub(super) fn fits_inactive_budget(&self) -> bool {
+        // A long scroll can visit many tables. Bound both the inactive index
+        // and the number of entries examined on a resize.
+        self.0.len() <= 16 && self.0.values().map(|(_, cols)| cols.len()).sum::<usize>() <= 256
+    }
+}
+
 pub(super) fn padding(width: f32, count: usize) -> f32 {
     (width / count.max(1) as f32 * 0.1 - 4.0).clamp(3.0, 12.0)
 }
@@ -62,7 +70,8 @@ impl Preview {
         count: usize,
     ) -> Result<Rc<[f32]>> {
         let mut cache = self.layouts.borrow_mut();
-        if let Some((_, (end, columns))) = cache.tables.0.range(..=row).next_back()
+        let tables = &mut cache.current.tables.0;
+        if let Some((_, (end, columns))) = tables.range(..=row).next_back()
             && row < *end
             && columns.len() == count
         {
@@ -140,7 +149,7 @@ impl Preview {
             }
         }
         let columns = distribute(&spans, width);
-        cache.tables.0.insert(start, (end, columns.clone()));
+        tables.insert(start, (end, columns.clone()));
         Ok(columns)
     }
 }
@@ -196,6 +205,20 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inactive_index_limits_both_table_count_and_total_columns() {
+        let mut tables = Columns::default();
+        for n in 0..16 {
+            tables.0.insert(n, (n + 1, vec![12.; 16].into()));
+        }
+        assert!(tables.fits_inactive_budget());
+        tables.0.insert(0, (1, vec![12.; 17].into()));
+        assert!(!tables.fits_inactive_budget());
+        tables.0.insert(0, (1, vec![12.; 1].into()));
+        tables.0.insert(16, (17, vec![12.; 1].into()));
+        assert!(!tables.fits_inactive_budget());
+    }
+
     #[test]
     fn compact_labels_leave_room_for_long_columns() {
         let columns = [(41., 41.), (104., 270.), (73., 123.), (73., 310.)]

@@ -42,7 +42,7 @@ pub fn mode(w: Window, next: [RECT; 4]) {
 }
 
 fn reveal_pane(s: &Scene, region: RECT, move_left: bool) -> Result<()> {
-    let d = &s.device;
+    let d = &s.graphics.device;
     let palette = appearance::current();
     let width = (region.right - region.left) as f32;
     let (left, right) = (region.left as f32, region.right as f32);
@@ -54,7 +54,9 @@ fn reveal_pane(s: &Scene, region: RECT, move_left: bool) -> Result<()> {
     let edge = curve(d, start, end, PANEL)?;
     // A captured strip of the old document would duplicate the first
     // characters beside the new pane. Two single pixels suffice here.
-    let veil = s.block(region, palette.chrome.mix(palette.accent, 8))?;
+    // The veil scales along the curve below. Avoid creating and immediately
+    // replacing a second, static transform for it.
+    let veil = s.add(&s.graphics.solid(palette.chrome.mix(palette.accent, 8))?)?;
     let line = s.block(
         RECT {
             right: region.left + 2,
@@ -67,7 +69,10 @@ fn reveal_pane(s: &Scene, region: RECT, move_left: bool) -> Result<()> {
         scale.SetScaleY2((region.bottom - region.top) as f32)?;
         scale.SetScaleX(&curve(d, width, 0., PANEL)?)?;
         veil.SetTransform(&scale)?;
-        if !move_left {
+        veil.SetOffsetY2(region.top as f32)?;
+        if move_left {
+            veil.SetOffsetX2(left)?;
+        } else {
             veil.SetOffsetX(&edge)?;
         }
         line.SetOffsetX(&edge)?;
@@ -92,12 +97,12 @@ fn slide_formats(s: &Scene, area: RECT, sidebar: i32, opening: bool) -> Result<(
         // The disclosure gutter changes width too. Without a backing strip
         // a few characters of the final toolbar peek out before its origin.
         let backing = s.block(RECT { left: 0, ..area }, appearance::current().chrome)?;
-        fade(&s.device, &backing, 1., PANEL - 0.015, PANEL)?;
+        fade(&s.graphics.device, &backing, 1., PANEL - 0.015, PANEL)?;
     }
     let old = s.add(&s.snapshot(area)?)?;
     unsafe {
         old.SetOffsetX(&curve(
-            &s.device,
+            &s.graphics.device,
             area.left as f32,
             (area.left + shift) as f32,
             PANEL,
@@ -105,7 +110,7 @@ fn slide_formats(s: &Scene, area: RECT, sidebar: i32, opening: bool) -> Result<(
         old.SetOffsetY2(area.top as f32)?;
     }
     // Drop at the aligned endpoint. Cross-fading offset labels doubles text.
-    fade(&s.device, &old, 1., PANEL - 0.015, PANEL)
+    fade(&s.graphics.device, &old, 1., PANEL - 0.015, PANEL)
 }
 
 fn transition(
@@ -152,7 +157,7 @@ fn transition(
         return;
     }
     play(host, kind, |s| unsafe {
-        let d = &s.device;
+        let d = &s.graphics.device;
         if opening {
             reveal_pane(s, region, move_left)?;
             if buttons.is_none() {
@@ -209,4 +214,56 @@ fn transition(
         }
         s.show(PANEL)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires DirectComposition, no visible window"]
+    fn solid_surfaces_are_device_local_bounded_and_released_on_trim() -> Result<()> {
+        let gpu = create_gpu()?;
+        let dxgi: IDXGIDevice = gpu.cast()?;
+        let make = || -> Result<Graphics> {
+            Ok(Graphics::new(gpu.clone(), unsafe {
+                DCompositionCreateDevice(&dxgi)?
+            }))
+        };
+        let graphics = make()?;
+        let color = appearance::current().accent;
+        let pixel = graphics.solid(color)?;
+        let bounds = RECT {
+            left: 31,
+            top: 70,
+            right: 323,
+            bottom: 587,
+        };
+        // No HWND target. Exercise both directions and independent visuals
+        // across scene destruction without drawing over the user's desktop.
+        for i in 0..60 {
+            let scene = Scene::new(HWND::default(), &graphics)?;
+            reveal_pane(&scene, bounds, i % 2 == 0)?;
+            let a = scene.block(bounds, color)?;
+            let b = scene.block(bounds, color)?;
+            assert_ne!(a, b);
+            unsafe {
+                graphics.device.Commit()?;
+            }
+            assert_eq!(pixel, graphics.solid(color)?);
+        }
+        assert_ne!(pixel, make()?.solid(color)?);
+        for i in 0..16 {
+            graphics.solid(appearance::Color([i, 7, 42]))?;
+        }
+        assert_eq!(graphics.solids.borrow().len(), 4);
+        let last = graphics.solid(appearance::Color([15, 7, 42]))?;
+        graphics.trim();
+        assert!(graphics.solids.borrow().is_empty());
+        assert_ne!(last, graphics.solid(appearance::Color([15, 7, 42]))?);
+        unsafe {
+            graphics.device.Commit()?;
+        }
+        Ok(())
+    }
 }

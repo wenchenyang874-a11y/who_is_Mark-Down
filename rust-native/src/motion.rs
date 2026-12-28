@@ -4,13 +4,15 @@ use super::*;
 use crate::{Window, app, appearance, editor, repaint};
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     sync::mpsc,
     time::Duration,
 };
 use windows::Win32::{
     Graphics::{
-        Direct2D::Common::D2D_RECT_F, DirectComposition::IDCompositionAnimation,
-        Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED,
+        Direct2D::Common::D2D_RECT_F,
+        DirectComposition::IDCompositionAnimation,
+        Dxgi::{Common::DXGI_ALPHA_MODE_PREMULTIPLIED, IDXGIDevice3},
     },
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
@@ -27,10 +29,69 @@ pub const TIMER: usize = 0x6d31;
 pub const SAVE_TIMER: usize = 0x6d32;
 const MAX_PIXELS: i64 = 4_300_000;
 const PANEL: f32 = 0.235;
-type Graphics = (ID3D11Device, IDCompositionDevice);
+struct Graphics {
+    gpu: ID3D11Device,
+    device: IDCompositionDevice,
+    solids: RefCell<Vec<(appearance::Color, IDCompositionSurface)>>,
+}
+
+impl Graphics {
+    fn new(gpu: ID3D11Device, device: IDCompositionDevice) -> Self {
+        Self {
+            gpu,
+            device,
+            solids: RefCell::default(),
+        }
+    }
+
+    fn upload(&self, width: u32, height: u32, data: &[u8]) -> Result<IDCompositionSurface> {
+        if (u64::from(width) * u64::from(height)).checked_mul(4) != Some(data.len() as u64)
+            || data.is_empty()
+        {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        unsafe {
+            let surface = self.device.CreateSurface(
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )?;
+            upload_pixels(&self.gpu, &surface, width, height, data.as_ptr())?;
+            Ok(surface)
+        }
+    }
+
+    fn solid(&self, color: appearance::Color) -> Result<IDCompositionSurface> {
+        // The veil, edge and backing reuse the same colors on each toggle.
+        // Only the immutable pixel is shared. Every visual, transform, clip
+        // and animation is still local to its scene and creating device.
+        if let Some((_, surface)) = self.solids.borrow().iter().find(|(c, _)| *c == color) {
+            return Ok(surface.clone());
+        }
+        let [red, green, blue] = color.0;
+        let surface = self.upload(1, 1, &[blue, green, red, 255])?;
+        let mut solids = self.solids.borrow_mut();
+        if solids.len() == 4 {
+            solids.remove(0);
+        }
+        solids.push((color, surface.clone()));
+        Ok(surface)
+    }
+
+    fn trim(&self) {
+        self.solids.borrow_mut().clear();
+        // Let the driver release temporary allocations without making the
+        // first interaction after restore create a new device on the UI thread.
+        if let Ok(dxgi) = self.gpu.cast::<IDXGIDevice3>() {
+            unsafe { dxgi.Trim() };
+        }
+    }
+}
+
 thread_local! {
     static GPU: RefCell<Option<mpsc::Receiver<ID3D11Device>>> = const { RefCell::new(None) };
-    static DEV: RefCell<Option<Graphics>> = const { RefCell::new(None) };
+    static DEV: RefCell<Option<Rc<Graphics>>> = const { RefCell::new(None) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
     static SAVED: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
     static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -69,11 +130,11 @@ pub fn warm() {
         GPU.set(Some(rx))
     }
 }
-fn graphics() -> Option<Graphics> {
+fn graphics() -> Option<Rc<Graphics>> {
     if let Some(g) = DEV.with_borrow(Clone::clone) {
         // Device loss invalidates its targets too. Drop them and prepare a
         // replacement off-thread while this interaction uses ordinary paints.
-        if unsafe { g.1.CheckDeviceState().is_ok_and(|ok| ok.as_bool()) } {
+        if unsafe { g.device.CheckDeviceState().is_ok_and(|ok| ok.as_bool()) } {
             return Some(g);
         }
         stop();
@@ -85,12 +146,18 @@ fn graphics() -> Option<Graphics> {
     GPU.set(None);
     let dxgi: IDXGIDevice = gpu.cast().ok()?;
     let device = unsafe { DCompositionCreateDevice(&dxgi).ok()? };
-    let pair: Graphics = (gpu, device);
-    DEV.set(Some(pair.clone()));
-    Some(pair)
+    let graphics = Rc::new(Graphics::new(gpu, device));
+    DEV.set(Some(graphics.clone()));
+    Some(graphics)
 }
 pub(super) fn gpu() -> Option<ID3D11Device> {
-    graphics().map(|p| p.0)
+    graphics().map(|g| g.gpu.clone())
+}
+
+pub fn trim() {
+    if let Some(g) = DEV.with_borrow(Clone::clone) {
+        g.trim();
+    }
 }
 
 struct Active {
@@ -269,18 +336,16 @@ fn keep(
     Ok(())
 }
 
-struct Scene {
-    gpu: ID3D11Device,
-    device: IDCompositionDevice,
+struct Scene<'a> {
+    graphics: &'a Graphics,
     host: HWND,
     root: IDCompositionVisual,
 }
-impl Scene {
+impl<'a> Scene<'a> {
     fn block(&self, r: RECT, color: appearance::Color) -> Result<IDCompositionVisual> {
-        let [red, g, b] = color.0;
-        let v = self.pixels(1, 1, &[b, g, red, 255])?;
+        let v = self.add(&self.graphics.solid(color)?)?;
         unsafe {
-            let scale = self.device.CreateScaleTransform()?;
+            let scale = self.graphics.device.CreateScaleTransform()?;
             scale.SetScaleX2((r.right - r.left) as f32)?;
             scale.SetScaleY2((r.bottom - r.top) as f32)?;
             v.SetTransform(&scale)?;
@@ -289,18 +354,17 @@ impl Scene {
         }
         Ok(v)
     }
-    fn new(host: HWND, (gpu, device): Graphics) -> Result<Self> {
-        let root = unsafe { device.CreateVisual()? };
+    fn new(host: HWND, graphics: &'a Graphics) -> Result<Self> {
+        let root = unsafe { graphics.device.CreateVisual()? };
         Ok(Self {
-            gpu,
-            device,
+            graphics,
             host,
             root,
         })
     }
     fn add(&self, surface: &IDCompositionSurface) -> Result<IDCompositionVisual> {
         unsafe {
-            let v = self.device.CreateVisual()?;
+            let v = self.graphics.device.CreateVisual()?;
             v.SetContent(surface)?;
             // With a null reference FALSE inserts at the front. An inverted
             // stack leaves the canvas above the photo until the final frame.
@@ -310,39 +374,25 @@ impl Scene {
         }
     }
     fn pixels(&self, width: u32, height: u32, data: &[u8]) -> Result<IDCompositionVisual> {
-        if (u64::from(width) * u64::from(height)).checked_mul(4) != Some(data.len() as u64)
-            || data.is_empty()
-        {
-            return Err(Error::from_hresult(E_INVALIDARG));
-        }
-        unsafe {
-            let surface = self.device.CreateSurface(
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )?;
-            upload_pixels(&self.gpu, &surface, width, height, data.as_ptr())?;
-            self.add(&surface)
-        }
+        self.add(&self.graphics.upload(width, height, data)?)
     }
     fn show(&self, seconds: f32) -> Result<()> {
         unsafe {
-            let target = self.device.CreateTargetForHwnd(self.host, true)?;
+            let target = self.graphics.device.CreateTargetForHwnd(self.host, true)?;
             target.SetRoot(&self.root)?;
-            keep(self.host, &self.device, &target, seconds)
+            keep(self.host, &self.graphics.device, &target, seconds)
         }
     }
     fn snapshot(&self, area: RECT) -> Result<IDCompositionSurface> {
         let frame = ClientFrame::read(self.host, Some(area))?;
         unsafe {
-            let surface = self.device.CreateSurface(
+            let surface = self.graphics.device.CreateSurface(
                 frame.width,
                 frame.height,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_ALPHA_MODE_IGNORE,
             )?;
-            frame.upload(&self.gpu, &surface)?;
+            frame.upload(&self.graphics.gpu, &surface)?;
             Ok(surface)
         }
     }
@@ -354,7 +404,10 @@ fn play(host: HWND, name: &str, run: impl FnOnce(&Scene) -> Result<()>) {
     }
     let start = Instant::now();
     let Some(g) = graphics() else { return };
-    let result = Scene::new(host, g).and_then(|s| run(&s));
+    let result = Scene::new(host, &g).and_then(|s| run(&s));
+    if result.is_err() {
+        g.solids.borrow_mut().clear();
+    }
     log_submission(name, start, result);
 }
 
@@ -390,8 +443,7 @@ pub(super) fn reveal(frame: &mut ThemeFrame) {
         host,
         // Cold startup can finish warming another device between retain
         // and reveal. D3D resources must stay on their creating device.
-        gpu: frame.gpu.clone(),
-        device: d.clone(),
+        graphics: &Graphics::new(frame.gpu.clone(), d.clone()),
         root: old.visual.clone(),
     };
     let result = (|| unsafe {
