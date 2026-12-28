@@ -2,6 +2,14 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.2.3] - 2026-12-28
+
+- 切换编辑、分栏和预览模式时，选中标记随视图移动。展开或收起侧栏时，格式栏同步移动。
+- 从目录跳转时，源码和预览中的目标标题会短暂高亮。在预览中勾选任务时，一条短暂的连线指向源码中对应的标记。
+- 打开图片时从预览位置放大，关闭时缩回原位。修复图片查看器中“另存 PNG”按钮误显示为粗体图标的问题。
+- 切换主题时，新配色从操作位置向外展开。保存成功、悬停按钮和展开替换栏时也有即时反馈。
+- 连续快速切换会跳过中间过渡。启用高对比度或关闭 Windows 动画效果时，直接显示操作结果。
+
 ## [2.2.2] - 2026-12-28
 
 - 修复拖动预览滚动条或滚动编辑区时，预览图片突然出现或消失的问题。图片滚出视口时，仍在屏幕内的部分会继续显示。
@@ -548,6 +556,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.2.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.2...v2.2.3
 [2.2.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.1.0...v2.2.0
