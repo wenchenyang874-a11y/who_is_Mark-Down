@@ -2,6 +2,14 @@
 
 WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.org/lang/zh-CN/)，内容按[维护更新日志](https://keepachangelog.com/zh-CN/1.1.0/)的方式整理。
 
+## [2.3.0] - 2026-12-31
+
+- 按住 Alt 单击预览内容，或右键选择「在源文中编辑」，即可回到对应源码。普通文字的高亮从落点延续到该行末尾，自动折行也能完整显示。公式会连同定界符一起高亮。
+- 用 Alt+← 和 Alt+→ 在文件与章节间后退、前进。编辑区尽量把光标所在行放在窗口中间，预览恢复之前的阅读位置。
+- Ctrl+P 支持查找工作区文件，也可以输入 `@章节`、`:行号` 或 `>命令` 快速跳转。只打开一个文件时，后三种方式也能使用。
+- 源文区用不同颜色区分标题、引用、代码、链接和 Markdown 标记。加宽插入光标，用浅底色标出光标所在的显示行。
+- 调整窗口、工具区与正文的明暗层次。拖选自动折行的文字时保留原有语法颜色，避免选区外的文字左右跳动。
+
 ## [2.2.4] - 2026-12-28
 
 - 双击编辑区和预览区之间的分隔条，恢复左右等宽。双击侧栏右侧的分隔条，恢复默认宽度 232 DIP。两项可独立恢复，退出时记住调整结果。
@@ -562,6 +570,7 @@ WIMD 的重要变化记录在此。版本遵循[语义化版本](https://semver.
 - 支持本地图片、最近文件、双向滚动、自定义背景和常用 Markdown 工具按钮。
 - 提供 Windows x64 自包含中文安装包及 `.md` / `.markdown` 打开方式。
 
+[2.3.0]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.4...v2.3.0
 [2.2.4]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.3...v2.2.4
 [2.2.3]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.2...v2.2.3
 [2.2.2]: https://github.com/wenchenyang874-a11y/who_is_Mark-Down/compare/v2.2.1...v2.2.2
