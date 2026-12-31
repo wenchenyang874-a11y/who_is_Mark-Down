@@ -878,7 +878,7 @@ unsafe extern "system" fn row_hover(
 pub fn paint_panel(item: &DRAWITEMSTRUCT) {
     let palette = appearance::current();
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(item.hwndItem) }.max(96) as i32;
-    chrome_paint::buffered(item.hDC, &item.rcItem, palette.chrome, |dc| {
+    chrome_paint::buffered(item.hDC, &item.rcItem, palette.surround(), |dc| {
         let edge = 5 * dpi / 96;
         chrome_paint::frame(
             dc,
@@ -889,7 +889,7 @@ pub fn paint_panel(item: &DRAWITEMSTRUCT) {
             },
             dpi,
             palette.navigation(),
-            palette.border,
+            palette.border.mix(palette.quiet_border(), 50),
         );
     });
 }
@@ -1218,6 +1218,60 @@ fn same_heading(old: &Heading, new: &Heading) -> bool {
     old.anchor == new.anchor && old.depth == new.depth && old.title == new.title
 }
 
+fn heading_label(heading: &Heading) -> &str {
+    if heading.title.trim().is_empty() {
+        "无标题文本"
+    } else {
+        &heading.title
+    }
+}
+
+// Retyping a single title used to tear down the entire TreeView (seconds
+// for thousands of siblings). Never reuse a handle if depth, line identity
+// or any other anchor changed, e.g. renumbered duplicate heading slugs.
+fn single_rename(rows: &[(Heading, HTREEITEM)], headings: &[Heading]) -> Option<usize> {
+    if rows.len() != headings.len() {
+        return None;
+    }
+    let mut renamed = None;
+    for (i, ((old, _), new)) in rows.iter().zip(headings).enumerate() {
+        if old.depth != new.depth || old.source.start_line != new.source.start_line {
+            return None;
+        }
+        if !same_heading(old, new) {
+            if renamed.is_some() || old.title == new.title {
+                return None;
+            }
+            renamed = Some(i);
+        }
+    }
+    renamed
+}
+
+fn rename_heading(tree: HWND, rows: &mut [(Heading, HTREEITEM)], headings: &[Heading]) -> bool {
+    let Some(i) = single_rename(rows, headings) else {
+        return false;
+    };
+    let mut text = wide(heading_label(&headings[i]).as_ref());
+    let item = TVITEMW {
+        hItem: rows[i].1,
+        mask: TVIF_TEXT,
+        pszText: PWSTR(text.as_mut_ptr()),
+        ..Default::default()
+    };
+    if handle(tree, TVM_SETITEMW, 0, std::ptr::from_ref(&item) as isize) == 0 {
+        return false;
+    }
+    // Commit only after the native control accepted the change. All following
+    // UTF-8 byte offsets may shift even though source line numbers are stable.
+    rows[i].0.clone_from(&headings[i]);
+    for ((old, _), new) in rows.iter_mut().zip(headings) {
+        old.source.clone_from(&new.source);
+    }
+    repaint_row(tree, rows[i].1);
+    true
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum OutlineChange {
     SameLines,
@@ -1263,7 +1317,11 @@ pub fn update_outline(revision: u64, headings: &[Heading]) -> bool {
             match refresh_outline_sources(&mut state.outline, headings) {
                 OutlineChange::SameLines => return false,
                 OutlineChange::MovedLines => return true,
-                OutlineChange::Rebuild => {}
+                OutlineChange::Rebuild => {
+                    if rename_heading(state.controls.outline, &mut state.outline, headings) {
+                        return false;
+                    }
+                }
             }
         }
         let tree = state.controls.outline;
@@ -1311,12 +1369,7 @@ pub fn update_outline(revision: u64, headings: &[Heading]) -> bool {
             let has_children = headings
                 .get(index + 1)
                 .is_some_and(|next| next.depth > heading.depth);
-            let label = if heading.title.trim().is_empty() {
-                "无标题文本"
-            } else {
-                heading.title.as_str()
-            };
-            let item = insert(tree, parent, label, has_children);
+            let item = insert(tree, parent, heading_label(heading), has_children);
             parents.push((heading.depth, item));
             let previous = tracked
                 .get(heading.anchor.as_str())
@@ -1958,6 +2011,42 @@ mod tests {
         assert_eq!(
             refresh_outline_sources(&mut [], &[]),
             OutlineChange::SameLines
+        );
+    }
+
+    #[test]
+    fn single_title_reuses_only_an_unchanged_outline_structure() {
+        let rows = [(heading(1), HTREEITEM(5)), (heading(3), HTREEITEM(9))];
+        let new = Heading {
+            title: "改名🙂".into(),
+            anchor: "改名".into(),
+            ..heading(1)
+        };
+        assert_eq!(single_rename(&rows, &[new.clone(), heading(3)]), Some(0));
+        assert_eq!(single_rename(&rows, std::slice::from_ref(&new)), None);
+        for other in [
+            heading(4),
+            Heading {
+                depth: 3,
+                ..heading(3)
+            },
+            Heading {
+                title: "第二处".into(),
+                ..heading(3)
+            },
+            Heading {
+                anchor: "目录-2".into(),
+                ..heading(3)
+            },
+        ] {
+            assert_eq!(single_rename(&rows, &[new.clone(), other]), None);
+        }
+        assert_eq!(
+            heading_label(&Heading {
+                title: "   ".into(),
+                ..new
+            }),
+            "无标题文本"
         );
     }
 

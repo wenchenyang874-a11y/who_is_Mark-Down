@@ -75,6 +75,7 @@ struct Surface {
     palette: Palette,
     ink: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
+    page_margin: ID2D1SolidColorBrush,
     muted: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     marker_ink: ID2D1SolidColorBrush,
@@ -224,6 +225,11 @@ struct TextHit {
     text: Rc<MeasuredText>,
 }
 
+struct SourceRegion {
+    row: usize,
+    bounds: D2D_RECT_F,
+}
+
 #[derive(Clone)]
 pub struct PictureHit {
     pub bounds: D2D_RECT_F,
@@ -245,6 +251,7 @@ pub struct Frame {
     pub content_fits: bool,
     hits: Vec<Hit>,
     text_hits: Vec<TextHit>,
+    source_regions: Vec<SourceRegion>,
     pictures: Vec<PictureHit>,
     code_rails: Vec<CodeRail>,
     matches: crate::find_bar::Matches,
@@ -258,6 +265,49 @@ fn contains(bounds: &D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 impl Frame {
+    // Selection deliberately snaps to nearby text. A source jump must instead
+    // stay inside the hit block, even on an image or between table cells.
+    pub fn source_hit(&self, x: f32, y: f32) -> Option<crate::preview_selection::SourceHit> {
+        use crate::preview_selection::SourceHit;
+        let row = self
+            .source_regions
+            .iter()
+            .find(|a| contains(&a.bounds, x, y))?
+            .row;
+        for hit in self
+            .text_hits
+            .iter()
+            .filter(|h| h.text.key.0 == row && contains(&h.bounds, x, y))
+        {
+            if x < hit.x {
+                break;
+            }
+            let mut trailing = BOOL::default();
+            let mut inside = BOOL::default();
+            let mut metric = DWRITE_HIT_TEST_METRICS::default();
+            // DirectWrite marks inline formulas as objects. Keep their run
+            // position so the exact math token can be recovered.
+            if unsafe {
+                hit.text.layout.HitTestPoint(
+                    x - hit.x,
+                    y - hit.body_y,
+                    &mut trailing,
+                    &mut inside,
+                    &mut metric,
+                )
+            }
+            .is_ok()
+                && inside.as_bool()
+            {
+                return Some(SourceHit::Text(Position {
+                    row,
+                    column: hit.text.key.1,
+                    unit: metric.textPosition,
+                }));
+            }
+        }
+        Some(SourceHit::Block(row))
+    }
     pub fn contains_picture(&self, hit: &PictureHit) -> bool {
         self.pictures
             .iter()
@@ -970,6 +1020,8 @@ impl Preview {
                     soft_panel,
                     link,
                     marker_ink: target.CreateSolidColorBrush(&palette.accent.d2d(1.0), None)?,
+                    page_margin: target
+                        .CreateSolidColorBrush(&page_margin(palette).d2d(1.0), None)?,
                     marker_fill: target.CreateSolidColorBrush(
                         &palette.preview.mix(palette.accent, 12).d2d(1.0),
                         None,
@@ -1105,6 +1157,9 @@ impl Preview {
                     right: left + slot_width,
                     bottom: y + margin + slot_height,
                 };
+                frame
+                    .source_regions
+                    .push(SourceRegion { row, bounds: slot });
                 if let Some(pixels) = pixels {
                     let bounds =
                         fit_graphic(slot, (pixels.natural_width, pixels.natural_height), formula);
@@ -1510,6 +1565,19 @@ impl Preview {
                     flow.advance_with_gap(height + if divider { 10.0 } else { 0.0 }, gap);
                 }
             }
+            frame.source_regions.push(SourceRegion {
+                row,
+                bounds: D2D_RECT_F {
+                    left: if matches!(block.style, BlockStyle::Heading(_)) {
+                        x - 22.0
+                    } else {
+                        x
+                    },
+                    top: y,
+                    right: x + width,
+                    bottom: flow.cursor() - gap,
+                },
+            });
             frame.row_extents.push((row, flow.cursor() - y));
             frame.count += 1;
         }
@@ -1538,6 +1606,13 @@ impl Preview {
                 radiusY: 12.0,
             };
             unsafe {
+                // Follow the document edge, not the viewport. Painting a fixed
+                // top/bottom band would cover partially scrolled text and images.
+                if !surface.palette.high_contrast()
+                    && scene.background.is_none_or(|(_, _, opacity)| opacity == 0)
+                {
+                    surface.paint_page_margin(page, width, height);
+                }
                 surface
                     .target
                     .DrawRoundedRectangle(&page, &surface.border, 1.0, None);
@@ -2120,6 +2195,44 @@ impl Surface {
         Ok(true)
     }
 
+    fn paint_page_margin(&self, page: D2D1_ROUNDED_RECT, width: f32, height: f32) {
+        // A centered stroke with its inner edge exactly on the page contour
+        // avoids a second full-page fill or a new layer for each scroll frame.
+        let r = page.rect;
+        let margin = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.left - PAGE_EDGE,
+                top: r.top - PAGE_EDGE,
+                right: r.right + PAGE_EDGE,
+                bottom: r.bottom + PAGE_EDGE,
+            },
+            radiusX: page.radiusX + PAGE_EDGE,
+            radiusY: page.radiusY + PAGE_EDGE,
+        };
+        unsafe {
+            // In the middle of a long document both rounded ends are outside
+            // the viewport. Two flat side strips suffice for that common case.
+            let ends_visible = r.top + page.radiusY > 0. || r.bottom - page.radiusY < height;
+            if ends_visible {
+                self.target
+                    .DrawRoundedRectangle(&margin, &self.page_margin, PAGE_EDGE * 2., None);
+            }
+            if !ends_visible || r.left > PAGE_EDGE {
+                for (left, right) in [(0., r.left), (r.right, width)] {
+                    self.target.FillRectangle(
+                        &D2D_RECT_F {
+                            left,
+                            right,
+                            top: 0.,
+                            bottom: height,
+                        },
+                        &self.page_margin,
+                    );
+                }
+            }
+        }
+    }
+
     fn recolor(&mut self, palette: Palette) {
         if self.palette == palette {
             return;
@@ -2129,6 +2242,7 @@ impl Surface {
         unsafe {
             self.ink.SetColor(&palette.ink.d2d(1.0));
             self.border.SetColor(&palette.border.d2d(1.0));
+            self.page_margin.SetColor(&page_margin(palette).d2d(1.0));
             self.muted.SetColor(&palette.muted.d2d(1.0));
             self.marker_ink.SetColor(&palette.accent.d2d(1.0));
             self.marker_fill
@@ -2396,6 +2510,14 @@ fn fit_graphic(slot: D2D_RECT_F, size: (f32, f32), centered: bool) -> D2D_RECT_F
         top,
         right: left + width,
         bottom: top + height,
+    }
+}
+
+fn page_margin(palette: Palette) -> Color {
+    if palette.dark {
+        palette.chrome
+    } else {
+        palette.chrome.mix(palette.border, 9)
     }
 }
 

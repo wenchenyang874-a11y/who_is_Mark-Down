@@ -4,7 +4,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
         Input::Ime::{GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext},
-        WindowsAndMessaging::SendMessageW,
+        WindowsAndMessaging::{SPI_GETCARETWIDTH, SendMessageW, SystemParametersInfoW},
     },
 };
 
@@ -28,8 +28,21 @@ const SCI_STYLECLEARALL: u32 = 2050;
 const SCI_SETSELFORE: u32 = 2067;
 const SCI_SETSELBACK: u32 = 2068;
 const SCI_SETCARETFORE: u32 = 2069;
+const SCI_SETCARETWIDTH: u32 = 2188;
+const SCI_SETCARETLINEHIGHLIGHTSUBLINE: u32 = 2774;
+const SCI_SETCARETLINEVISIBLEALWAYS: u32 = 2655;
+const SCI_SETELEMENTCOLOUR: u32 = 2753;
+const SCI_RESETELEMENTCOLOUR: u32 = 2755;
+const SC_ELEMENT_SELECTION_INACTIVE_BACK: usize = 17;
+const SC_ELEMENT_CARET_LINE_BACK: usize = 50;
+pub const SCI_POINTYFROMPOSITION: u32 = 2165;
+pub const SCI_POINTXFROMPOSITION: u32 = 2164;
+const SCI_GETLINEENDPOSITION: u32 = 2136;
+const SCI_POSITIONBEFORE: u32 = 2417;
+pub const SCI_TEXTHEIGHT: u32 = 2279;
 const SCI_TEXTWIDTH: u32 = 2276;
 const SCI_SETWRAPMODE: u32 = 2268;
+const SC_WRAP_WHITESPACE: usize = 3;
 const SCI_SETTECHNOLOGY: u32 = 2630;
 const SC_TECHNOLOGY_DEFAULT: usize = 0;
 const SC_TECHNOLOGY_DIRECTWRITE: usize = 1;
@@ -38,7 +51,7 @@ const SCI_EMPTYUNDOBUFFER: u32 = 2175;
 const SCI_SETMARGINS: u32 = 2252;
 const SCI_GETEOLMODE: u32 = 2030;
 pub const SCI_LINEFROMPOSITION: u32 = 2166;
-const SCI_POSITIONFROMLINE: u32 = 2167;
+pub const SCI_POSITIONFROMLINE: u32 = 2167;
 const SCI_LINELENGTH: u32 = 2350;
 const SCI_GETLINE: u32 = 2153;
 const SCI_GETREADONLY: u32 = 2140;
@@ -49,6 +62,7 @@ pub const SCI_GETFIRSTVISIBLELINE: u32 = 2152;
 pub const SCI_DOCLINEFROMVISIBLE: u32 = 2221;
 const SCI_VISIBLEFROMDOCLINE: u32 = 2220;
 const SCI_SETFIRSTVISIBLELINE: u32 = 2613;
+const SCI_SCROLLVERTICAL: u32 = 2817;
 pub const SCI_LINESONSCREEN: u32 = 2370;
 const SCI_GETLINECOUNT: u32 = 2154;
 const SCI_WRAPCOUNT: u32 = 2235;
@@ -65,9 +79,11 @@ const SCI_GETSELECTIONS: u32 = 2570;
 const SCI_SELECTIONISRECTANGLE: u32 = 2372;
 const SCI_REPLACETARGETMINIMAL: u32 = 2779;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View {
-    first_line: usize,
+    // History follows the active caret. Reading positions and reloads keep
+    // the top source line and its wrapped row even if the caret is offscreen.
+    top: Option<(usize, usize)>,
     caret: usize,
     anchor: usize,
 }
@@ -85,9 +101,38 @@ pub fn configure(editor: HWND) {
     call(editor, SCI_SETMARGINS, 1, 0);
     call(editor, SCI_SETMARGINTYPEN, 0, 1);
     update_gutter(editor, true);
-    call(editor, SCI_SETWRAPMODE, 1, 0);
+    // SC_WRAP_WORD also breaks at style boundaries. Our deferred color pass
+    // would change the wrap count without updating Scintilla's display rows,
+    // leaving magenta phantom rows or clipping text. Keep the unstyled break
+    // rules (whitespace, then character fallback) independent of color runs.
+    call(editor, SCI_SETWRAPMODE, SC_WRAP_WHITESPACE, 0);
     call(editor, SCI_SETVSCROLLBAR, 0, 0);
     call(editor, SCI_SETHSCROLLBAR, 0, 0);
+    // Let Scintilla paint below selection and search indicators. Highlight
+    // just the active display row, even for a paragraph many screens long.
+    call(editor, SCI_SETCARETLINEHIGHLIGHTSUBLINE, 1, 0);
+    call(editor, SCI_SETCARETLINEVISIBLEALWAYS, 1, 0);
+    update_caret_width(editor);
+}
+
+fn caret_width(dpi: u32, system: u32) -> usize {
+    ((dpi.max(96) * 2 + 48) / 96).max(system).min(20) as usize
+}
+
+pub fn update_caret_width(editor: HWND) {
+    let mut system = 1_u32;
+    let dpi = unsafe {
+        // Preserve a wider accessibility preference and the native blink
+        // period. Scintilla expects a physical pixel width.
+        let _ = SystemParametersInfoW(
+            SPI_GETCARETWIDTH,
+            0,
+            Some((&raw mut system).cast()),
+            Default::default(),
+        );
+        windows::Win32::UI::HiDpi::GetDpiForWindow(editor)
+    };
+    call(editor, SCI_SETCARETWIDTH, caret_width(dpi, system), 0);
 }
 
 pub fn scroll_state(editor: HWND) -> (usize, usize, usize) {
@@ -131,7 +176,8 @@ pub fn set_font(editor: HWND, font: &Font) {
     // Scintilla's DirectWrite backend uses the system font collection. The
     // process-private GDI resource is scoped to bundled-font selections.
     call(editor, SCI_SETTECHNOLOGY, technology, 0);
-    for style in [0, 32, 33] {
+    // All source styles must keep identical metrics, including bundled GDI fonts.
+    for style in [0, 32, 33].into_iter().chain(crate::source_style::ids()) {
         call(editor, SCI_STYLESETFONT, style, family.as_ptr() as isize);
         call(editor, SCI_STYLESETSIZE, style, font.points as isize);
     }
@@ -163,33 +209,76 @@ pub fn update_gutter(editor: HWND, force: bool) {
 }
 
 pub fn set_palette(editor: HWND, palette: Palette) {
+    for (style, ink) in crate::source_style::colors(palette) {
+        call(editor, SCI_STYLESETFORE, style, ink.rgb().0 as isize);
+        call(
+            editor,
+            SCI_STYLESETBACK,
+            style,
+            palette.editor.rgb().0 as isize,
+        );
+    }
     for style in [0, 32, 33] {
         let ink = if style == 33 {
-            palette.muted
+            palette.gutter_ink()
         } else {
             palette.ink
         };
-        let background = if style == 33 {
-            palette.chrome
-        } else {
-            palette.editor
-        };
         call(editor, SCI_STYLESETFORE, style, ink.rgb().0 as isize);
-        call(editor, SCI_STYLESETBACK, style, background.rgb().0 as isize);
+        call(
+            editor,
+            SCI_STYLESETBACK,
+            style,
+            palette.editor.rgb().0 as isize,
+        );
     }
+    // A forced selection foreground makes Scintilla split text runs at both
+    // selection edges. GDI then rounds glyph origins differently on wrapped
+    // rows, shifting even unselected text. Tint only the background in normal
+    // themes. Respect a distinct system text colour in high contrast mode.
+    let selection = palette.source_selection();
     call(
         editor,
         SCI_SETSELFORE,
-        1,
+        usize::from(palette.high_contrast() && palette.ink != palette.selected_ink),
         palette.selected_ink.rgb().0 as isize,
     );
+    call(editor, SCI_SETSELBACK, 1, selection.rgb().0 as isize);
     call(
         editor,
-        SCI_SETSELBACK,
-        1,
-        palette.selection.rgb().0 as isize,
+        SCI_SETCARETFORE,
+        palette.caret_ink().rgb().0 as usize,
+        0,
     );
-    call(editor, SCI_SETCARETFORE, palette.ink.rgb().0 as usize, 0);
+    if palette.high_contrast() {
+        call(
+            editor,
+            SCI_RESETELEMENTCOLOUR,
+            SC_ELEMENT_SELECTION_INACTIVE_BACK,
+            0,
+        );
+        call(
+            editor,
+            SCI_RESETELEMENTCOLOUR,
+            SC_ELEMENT_CARET_LINE_BACK,
+            0,
+        );
+    } else {
+        let inactive = selection.mix(palette.editor, 25);
+        call(
+            editor,
+            SCI_SETELEMENTCOLOUR,
+            SC_ELEMENT_SELECTION_INACTIVE_BACK,
+            (0xff00_0000 | inactive.rgb().0) as isize,
+        );
+        let color = 0xff00_0000 | palette.caret_line().rgb().0;
+        call(
+            editor,
+            SCI_SETELEMENTCOLOUR,
+            SC_ELEMENT_CARET_LINE_BACK,
+            color as isize,
+        );
+    }
 }
 
 pub fn set_text(editor: HWND, text: &str) {
@@ -366,29 +455,102 @@ pub fn first_source_line(editor: HWND) -> usize {
 }
 
 pub fn view(editor: HWND) -> View {
+    let first_line = first_source_line(editor);
+    let top = call(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    let wrapped = (top - call(editor, SCI_VISIBLEFROMDOCLINE, first_line, 0)).max(0) as usize;
     View {
-        first_line: first_source_line(editor),
+        top: Some((first_line, wrapped)),
         caret: call(editor, SCI_GETCURRENTPOS, 0, 0).max(0) as usize,
         anchor: call(editor, SCI_GETANCHOR, 0, 0).max(0) as usize,
     }
 }
 
 impl View {
+    pub fn centered(Selection { caret, anchor }: Selection) -> Self {
+        Self {
+            top: None,
+            caret,
+            anchor,
+        }
+    }
+
     pub fn reading(first_line: usize, caret: usize) -> Self {
         Self {
-            first_line,
+            top: Some((first_line, 0)),
             caret,
             anchor: caret,
         }
     }
 }
 
-pub fn restore_view(editor: HWND, text: &str, view: View) {
+pub fn restore_view(editor: HWND, text: &str, view: View, new_document: bool) {
     let anchor = text.floor_char_boundary(view.anchor.min(text.len()));
     let caret = text.floor_char_boundary(view.caret.min(text.len()));
     call(editor, SCI_SETSEL, anchor, caret as isize);
+    let Some((first_line, wrapped)) = view.top else {
+        center_rows(editor, caret, None, new_document);
+        return;
+    };
     let lines = call(editor, SCI_GETLINECOUNT, 0, 0).max(1) as usize;
-    scroll_to_source(editor, view.first_line.min(lines - 1));
+    let line = first_line.min(lines - 1);
+    let start = call(editor, SCI_VISIBLEFROMDOCLINE, line, 0).max(0) as usize;
+    let offset = if wrapped > 0 {
+        let count = call(editor, SCI_WRAPCOUNT, line, 0).max(1) as usize;
+        wrapped.min(count - 1)
+    } else {
+        0
+    };
+    scroll_display(editor, start + offset);
+}
+
+pub fn line_end(editor: HWND, line: usize) -> usize {
+    call(editor, SCI_GETLINEENDPOSITION, line, 0).max(0) as usize
+}
+
+pub fn reveal_source(editor: HWND, span: &std::ops::Range<usize>) {
+    // The exclusive end can coincide with the next wrap. The last character
+    // may be multibyte, so ask Scintilla for its start rather than subtracting 1.
+    let last = if span.is_empty() {
+        span.start
+    } else {
+        call(editor, SCI_POSITIONBEFORE, span.end, 0) as usize
+    };
+    center_rows(editor, span.start, Some(last), false);
+}
+
+fn center_rows(editor: HWND, caret: usize, last: Option<usize>, new_document: bool) {
+    // SCI_VERTICALCENTRECARET centers the first row of a logical line.
+    // Measure the actual wrapped caret row after restoring the selection.
+    // Scintilla clamps the new top at EOF without adding trailing space.
+    let height = call(editor, SCI_TEXTHEIGHT, 0, 0).max(1);
+    let row = |pos: usize| call(editor, SCI_POINTYFROMPOSITION, 0, pos as isize).div_euclid(height);
+    let first = row(caret);
+    let page = call(editor, SCI_LINESONSCREEN, 0, 0).max(1);
+    let rows = if let Some(last) = last {
+        let end = row(last);
+        if first >= 0 && end < page {
+            return; // All highlighted rows are visible. Keep the reading position.
+        }
+        (end - first + 1).max(1)
+    } else {
+        1
+    };
+    let top = call(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    // Keep the clicked position visible even when the range exceeds a page.
+    let target = top + first - (page - rows + 1).max(0) / 2;
+    if new_document {
+        // SCI_SETTEXT leaves the display map temporarily one row per line.
+        // Keep the provisional top at or before the caret's logical line.
+        // A real scroll clears Scintilla's pending wrap anchor, so first
+        // position the viewport, then attach the exact signed row offset.
+        // The normal visible/idle wrap passes refine it without a full reflow.
+        let line = call(editor, SCI_LINEFROMPOSITION, caret, 0) as usize;
+        let start = call(editor, SCI_VISIBLEFROMDOCLINE, line, 0);
+        scroll_display(editor, target.min(start).max(0) as usize);
+        call(editor, SCI_SCROLLVERTICAL, line, target - start);
+    } else if target.max(0) != top {
+        scroll_display(editor, target.max(0) as usize);
+    }
 }
 
 pub fn middle_source_line(editor: HWND) -> usize {
@@ -427,4 +589,13 @@ pub fn replace_marker(editor: HWND, offset: usize, value: u8) -> bool {
 
 pub(crate) fn call(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe { SendMessageW(window, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
+}
+
+#[test]
+fn caret_scales_and_respects_a_wider_system_setting() {
+    assert_eq!(caret_width(96, 1), 2);
+    assert_eq!(caret_width(120, 1), 3);
+    assert_eq!(caret_width(144, 1), 3);
+    assert_eq!(caret_width(192, 1), 4);
+    assert_eq!(caret_width(96, 6), 6);
 }

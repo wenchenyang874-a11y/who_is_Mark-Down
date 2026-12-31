@@ -41,7 +41,9 @@ pub enum Response {
     Saved(u64, Result<FileVersion, Failure>),
     Parsed {
         revision: u64,
-        layout: Layout,
+        layout: Option<Layout>,
+        editor_headings: Vec<wimd_markdown::Heading>,
+        styles: crate::source_style::Map,
         elapsed_ms: f64,
     },
     SettingsLoaded(Result<(Settings, bool), Failure>),
@@ -71,7 +73,8 @@ pub enum Response {
 
 #[derive(Default)]
 struct Queue {
-    pending: Option<(u64, Arc<String>)>,
+    pending: Option<(u64, Arc<String>, bool)>,
+    submitted: Option<(u64, bool)>,
     closing: bool,
 }
 
@@ -162,13 +165,27 @@ impl Worker {
                 if state.closing {
                     return;
                 }
-                let (revision, text) = state.pending.take().unwrap();
+                let (revision, text, need_layout) = state.pending.take().unwrap();
                 drop(state);
                 let start = Instant::now();
-                let layout = Layout::from_document(&Document::parse(&text));
+                // The editor and preview must agree about fences and UTF-8 offsets.
+                // Editor-only mode needs neither layout nor code-block highlighting.
+                let mut document = Document::parse(&text);
+                let styles = crate::source_style::Map::from_document(&document);
+                let layout = need_layout.then(|| Layout::from_document(&document));
+                // Ctrl+P in editor-only mode can use the parsed headings without
+                // forcing a preview layout or parsing the source a second time.
+                let editor_headings = if need_layout {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut document.headings)
+                };
+                drop(document);
                 if !parser.send(Response::Parsed {
                     revision,
                     layout,
+                    editor_headings,
+                    styles,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }) {
                     return;
@@ -185,9 +202,20 @@ impl Worker {
         }
     }
 
-    pub fn submit(&self, revision: u64, text: Arc<String>) {
+    pub fn submit(&self, revision: u64, text: Arc<String>, need_layout: bool) {
         let (lock, wake) = &*self.queue;
-        lock.lock().unwrap().pending = Some((revision, text));
+        let mut queue = lock.lock().unwrap();
+        // Restore, resize and mode changes can request the same revision while
+        // it is being parsed. A style-only request must not displace a layout.
+        if queue
+            .submitted
+            .is_some_and(|(old, full)| old == revision && (full || !need_layout))
+        {
+            return;
+        }
+        queue.submitted = Some((revision, need_layout));
+        queue.pending = Some((revision, text, need_layout));
+        drop(queue);
         wake.notify_one();
     }
 

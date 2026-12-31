@@ -22,7 +22,7 @@ mod feedback;
 #[path = "motion/panes.rs"]
 mod panes;
 
-pub use feedback::{after_preview, navigate, picture, task};
+pub use feedback::{after_preview, navigate, picture, source_jump, task};
 pub use panes::{mode, sidebar};
 
 pub const TIMER: usize = 0x6d31;
@@ -189,21 +189,48 @@ pub fn stop_owner(hwnd: HWND) {
         stop()
     }
 }
-pub fn input(msg: u32) {
-    if matches!(
+fn interrupts(msg: u32, key: usize) -> bool {
+    // Holding Alt over a reverse jump produces repeated WM_SYSKEYDOWN.
+    // A modifier alone changes no content or geometry. Keep dispatching it
+    // normally, and let the actual shortcut, click, edit or scroll cancel.
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        return !matches!(key, 0x10..=0x12 | 0xa0..=0xa5); // Shift, Ctrl, Alt (including L/R)
+    }
+    matches!(
         msg,
         WM_LBUTTONDOWN
             | WM_RBUTTONDOWN
             | WM_MBUTTONDOWN
             | WM_NCLBUTTONDOWN
-            | WM_KEYDOWN
-            | WM_SYSKEYDOWN
             | WM_CHAR
             | WM_MOUSEWHEEL
             | WM_MOUSEHWHEEL
             | WM_IME_STARTCOMPOSITION
-    ) {
+    )
+}
+
+pub fn input(msg: u32, key: usize) {
+    if interrupts(msg, key) {
         stop()
+    }
+}
+
+#[test]
+fn modifier_repeats_keep_motion_but_real_input_interrupts() {
+    for key in [0x10, 0x11, 0x12, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5] {
+        assert!(!interrupts(WM_SYSKEYDOWN, key));
+        assert!(!interrupts(WM_KEYDOWN, key));
+    }
+    assert!(!interrupts(WM_SYSKEYUP, 0x12));
+    assert!(interrupts(WM_SYSKEYDOWN, 0x25));
+    assert!(interrupts(WM_KEYDOWN, 0x27));
+    for msg in [
+        WM_LBUTTONDOWN,
+        WM_MOUSEWHEEL,
+        WM_CHAR,
+        WM_IME_STARTCOMPOSITION,
+    ] {
+        assert!(interrupts(msg, 0x12));
     }
 }
 pub fn shutdown(host: HWND) {

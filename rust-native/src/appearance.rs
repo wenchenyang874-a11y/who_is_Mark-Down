@@ -226,6 +226,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secondary_text_stays_readable_and_system_contrast_wins() {
+        for theme in Theme::ALL {
+            let p = theme.palette();
+            assert!(p.secondary().contrast(p.chrome) >= 4.5, "{theme:?}");
+            assert!(p.gutter_ink().contrast(p.editor) >= 4.5, "{theme:?}");
+            assert!(p.surround().luminance() < p.chrome.luminance());
+            assert!(p.chrome.luminance() < p.editor.luminance());
+            assert!(p.quiet_border().contrast(p.chrome) < p.border.contrast(p.chrome));
+            let system = Palette {
+                high_contrast: true,
+                ..p
+            };
+            assert_eq!(system.quiet_border(), system.border);
+            assert_eq!(system.surround(), system.chrome);
+            assert_eq!(system.gutter_ink(), system.ink);
+            assert_eq!(system.secondary(), system.ink);
+            assert!(crate::source_style::colors(system).all(|(_, ink)| ink == system.ink));
+        }
+    }
+
+    #[test]
+    fn caret_stands_out_on_paper_highlight_and_selection() {
+        for theme in Theme::ALL {
+            let p = theme.palette();
+            let row = p.caret_line();
+            let caret = p.caret_ink();
+            assert!(row.contrast(p.editor) > 1.06, "{theme:?}");
+            assert!(row.contrast(p.editor) < p.selection.contrast(p.editor));
+            assert!(caret.contrast(row) > p.ink.contrast(row), "{theme:?}");
+            assert!(caret.contrast(p.selection) >= 4.5, "{theme:?}");
+            assert!(
+                caret.mix(p.accent, 24).contrast(row.mix(p.accent, 24)) >= 4.5,
+                "{theme:?}"
+            );
+            assert!(
+                crate::source_style::colors(p).all(|(_, c)| c.contrast(row) >= 4.5),
+                "{theme:?}"
+            );
+            let system = Palette {
+                high_contrast: true,
+                ..p
+            };
+            assert_eq!(system.caret_line(), system.editor);
+            assert_eq!(system.caret_ink(), system.ink);
+        }
+    }
+
+    #[test]
+    fn syntax_stays_readable_on_selection_without_changing_glyph_runs() {
+        for theme in Theme::ALL {
+            let p = theme.palette();
+            let selected = p.source_selection();
+            assert!(selected.contrast(p.caret_line()) > 1.1, "{theme:?}");
+            assert!(p.ink.contrast(selected) >= 4.5, "{theme:?}");
+            for (_, ink) in crate::source_style::colors(p) {
+                assert!(ink.contrast(selected) >= 4.5, "{theme:?} {ink:?}");
+            }
+            let system = Palette {
+                high_contrast: true,
+                ..p
+            };
+            assert_eq!(system.source_selection(), system.selection);
+        }
+    }
+
+    #[test]
     fn release_colors_survive_selection_changes() {
         for theme in Theme::ALL {
             let p = theme.palette();
@@ -469,6 +535,12 @@ impl Color {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
+    pub fn contrast(self, other: Self) -> f32 {
+        let a = self.luminance() + 0.05;
+        let b = other.luminance() + 0.05;
+        a.max(b) / a.min(b)
+    }
+
     fn system(index: SYS_COLOR_INDEX) -> Self {
         let rgb = unsafe { GetSysColor(index) }.to_le_bytes();
         Self([rgb[0], rgb[1], rgb[2]])
@@ -560,6 +632,86 @@ fn palette(name: &'static str, dark: bool, colors: [u32; 7]) -> Palette {
 }
 
 impl Palette {
+    pub fn surround(self) -> Color {
+        if self.high_contrast {
+            self.chrome
+        } else if self.dark {
+            self.chrome.mix(Color::hex(0), 15)
+        } else {
+            self.chrome.mix(self.border, 13)
+        }
+    }
+
+    pub fn gutter_ink(self) -> Color {
+        // Line numbers share the paper. Use the least contrast needed for
+        // legibility, particularly in dark themes with a bright secondary ink.
+        self.readable_ink(
+            self.muted.mix(self.editor, if self.dark { 27 } else { 2 }),
+            self.editor,
+        )
+    }
+
+    pub fn caret_line(self) -> Color {
+        if self.high_contrast {
+            self.editor
+        } else {
+            self.editor.mix(self.accent, if self.dark { 11 } else { 8 })
+        }
+    }
+
+    pub fn caret_ink(self) -> Color {
+        if self.high_contrast {
+            self.ink
+        } else {
+            let extreme = Color::hex(if self.dark { 0xffffff } else { 0 });
+            self.ink.mix(extreme, 60)
+        }
+    }
+
+    // Auxiliary chrome uses the same one-pixel masks and hit rectangles as
+    // the pane outlines. Only their contrast changes, never the geometry.
+    pub fn quiet_border(self) -> Color {
+        if self.high_contrast {
+            self.border
+        } else {
+            self.border.mix(self.chrome, 43)
+        }
+    }
+
+    pub fn secondary(self) -> Color {
+        if self.high_contrast {
+            self.ink
+        } else {
+            self.muted.mix(self.ink, 22)
+        }
+    }
+
+    pub fn source_selection(self) -> Color {
+        if self.high_contrast {
+            self.selection
+        } else {
+            self.selection.mix(self.editor, 24)
+        }
+    }
+
+    pub fn source_ink(self, base: Color) -> Color {
+        // Selection has the strongest background tint. Resolve contrast
+        // once for every token, including the paper and the caret row.
+        self.readable_ink(base, self.source_selection())
+    }
+
+    fn readable_ink(self, base: Color, paper: Color) -> Color {
+        if !self.high_contrast {
+            for amount in [0, 12, 24, 36, 48, 64, 80] {
+                let ink = base.mix(self.ink, amount);
+                if ink.contrast(paper) >= 4.5 {
+                    return ink;
+                }
+            }
+        }
+        self.ink
+    }
+
     pub fn navigation(self) -> Color {
         if self.high_contrast {
             self.editor
@@ -660,12 +812,13 @@ struct Brushes {
     palette: Palette,
     chrome: HBRUSH,
     paper: HBRUSH,
+    surround: HBRUSH,
 }
 
 impl Drop for Brushes {
     fn drop(&mut self) {
         unsafe {
-            for brush in [self.chrome, self.paper] {
+            for brush in [self.chrome, self.paper, self.surround] {
                 let _ = DeleteObject(brush.into());
             }
         }
@@ -685,6 +838,7 @@ pub fn activate(palette: Palette) {
                     palette,
                     chrome: CreateSolidBrush(palette.chrome.rgb()),
                     paper: CreateSolidBrush(palette.editor.rgb()),
+                    surround: CreateSolidBrush(palette.surround().rgb()),
                 }
             });
         }
@@ -693,6 +847,15 @@ pub fn activate(palette: Palette) {
 
 pub fn current() -> Palette {
     BRUSHES.with_borrow(|slot| slot.as_ref().map_or(LIGHT, |brushes| brushes.palette))
+}
+
+pub fn surround_brush() -> HBRUSH {
+    BRUSHES.with_borrow(|slot| {
+        slot.as_ref().map_or_else(
+            || unsafe { GetSysColorBrush(COLOR_BTNFACE) },
+            |b| b.surround,
+        )
+    })
 }
 
 pub fn brush(paper: bool) -> HBRUSH {
@@ -709,9 +872,13 @@ pub fn brush(paper: bool) -> HBRUSH {
 }
 
 pub fn control_color(dc: HDC, paper: bool) -> LRESULT {
+    control_ink(dc, paper, current().ink)
+}
+
+pub fn control_ink(dc: HDC, paper: bool, ink: Color) -> LRESULT {
     let palette = current();
     unsafe {
-        SetTextColor(dc, palette.ink.rgb());
+        SetTextColor(dc, ink.rgb());
         SetBkColor(
             dc,
             if paper {
@@ -1061,6 +1228,8 @@ fn paint_command(parameter: LPARAM, viewer: bool) -> LRESULT {
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
     let base = if sidebar_control {
         palette.navigation()
+    } else if id == crate::sidebar::SIDEBAR_TOGGLE {
+        palette.surround()
     } else {
         palette.chrome
     };

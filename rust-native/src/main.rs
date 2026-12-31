@@ -46,6 +46,7 @@ mod scrollbar;
 mod search;
 mod settings;
 mod sidebar;
+mod source_style;
 mod theme_frame;
 use theme_frame::motion;
 mod update;
@@ -123,6 +124,8 @@ const HEADING_ONE: usize = 176;
 const HEADING_TWO: usize = 177;
 const HEADING_THREE: usize = 178;
 const COMMAND_MENU: usize = 190;
+const BACK: usize = 847;
+const FORWARD: usize = 848;
 const TOOLBAR_HEIGHT: i32 = 56;
 const SIDEBAR_SPLITTER: usize = 158;
 const SS_OWNERDRAW: WINDOW_STYLE = WINDOW_STYLE(0x000d);
@@ -528,7 +531,7 @@ unsafe fn run(
                 -1 => return Err(Error::from_thread()),
                 0 => break,
                 _ => {
-                    motion::input(message.message);
+                    motion::input(message.message, message.wParam.0);
                     if !update::route(&message) && !shortcut(host, &message) {
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
@@ -597,6 +600,19 @@ fn present_first_frame(host: HWND, fallback: bool) -> Result<()> {
     Ok(())
 }
 
+fn secondary_label(child: HWND) -> bool {
+    // Static controls can request their brushes during a synchronous layout.
+    APP.with(|slot| {
+        let Ok(app) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(w) = app.as_ref().map(|app| app.window) else {
+            return false;
+        };
+        [w.left_label, w.right_label, w.path, w.stats, w.cursor].contains(&child)
+    })
+}
+
 fn make_menu() -> Result<HMENU> {
     unsafe {
         let menu = CreatePopupMenu()?;
@@ -607,7 +623,7 @@ fn make_menu() -> Result<HMENU> {
                     (NEW, w!("新建")),
                     (NEW_WINDOW, w!("新窗口")),
                     (OPEN, w!("打开…")),
-                    (QUICK, w!("快速打开…")),
+                    (QUICK, w!("快速跳转…")),
                     (WORKSPACE, w!("打开工作区文件夹…")),
                     (RELOAD, w!("重新加载")),
                     (SAVE, w!("保存")),
@@ -641,6 +657,8 @@ fn make_menu() -> Result<HMENU> {
             (
                 w!("视图(&V)"),
                 vec![
+                    (BACK, w!("后退\tAlt+←")),
+                    (FORWARD, w!("前进\tAlt+→")),
                     (format_bar::TOGGLE, w!("显示或隐藏格式栏")),
                     (CYCLE, w!("循环切换")),
                     (SPLIT, w!("编辑 + 预览")),
@@ -741,6 +759,17 @@ fn shortcut(host: HWND, message: &MSG) -> bool {
         return true;
     }
     if message.message == WM_SYSKEYDOWN && message.lParam.0 & (1 << 29) != 0 {
+        if matches!(message.wParam.0, 0x25 | 0x27)
+            && unsafe { GetKeyState(0x11) >= 0 && GetKeyState(0x10) >= 0 }
+            && !editor::composing(message.hwnd)
+        {
+            let id = if message.wParam.0 == 0x25 {
+                BACK
+            } else {
+                FORWARD
+            };
+            return unsafe { PostMessageW(Some(host), WM_COMMAND, WPARAM(id), LPARAM(0)).is_ok() };
+        }
         let menu = match message.wParam.0 {
             0x46 => Some(0),
             0x45 => Some(1),
@@ -835,6 +864,8 @@ fn command(id: usize) {
         format_bar::FIRST..=format_bar::TOGGLE => format_bar::command(id),
         COMMAND_MENU => open_menu(None),
         QUICK => quick_open::show(),
+        BACK => app::jump::travel(app::jump::Direction::Back),
+        FORWARD => app::jump::travel(app::jump::Direction::Forward),
         HTML => html_export::start(),
         STATS => productivity::statistics(),
         DUP | DELETE_LINE | UP_LINE | DOWN_LINE => productivity::line(id),
@@ -1075,11 +1106,13 @@ fn layout_window(host: HWND, cause: LayoutCause) {
         find_mode,
         formats_enabled,
         scope_changed,
+        (editor_shown, preview_shown),
     )) = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let mode = app.settings.mode;
         let narrow = mode == Mode::Split && area.width < area.scale(660);
         let old_scope = app.find.preview;
+        let previous = (app.show_editor, app.show_preview);
         app.show_editor =
             mode == Mode::Editor || mode == Mode::Split && (!narrow || !app.narrow_preview);
         app.show_preview =
@@ -1105,6 +1138,10 @@ fn layout_window(host: HWND, cause: LayoutCause) {
             app.find.mode,
             app.settings.formats,
             old_scope != app.find.preview,
+            (
+                !previous.0 && app.show_editor,
+                !previous.1 && app.show_preview,
+            ),
         ))
     })
     else {
@@ -1548,6 +1585,13 @@ fn layout_window(host: HWND, cause: LayoutCause) {
         }
     }
     finish_pane_layout(window);
+    if editor_shown {
+        app::style_source();
+    }
+    if preview_shown && matches!(cause, LayoutCause::Regular) {
+        // Widening a narrow split can reveal a preview after editor-only parsing.
+        app::submit_preview();
+    }
     if scope_changed {
         find_bar::request(search::Action::Count, true);
     }
@@ -1707,17 +1751,39 @@ unsafe extern "system" fn main_proc(
             WM_ERASEBKGND => {
                 let mut area = RECT::default();
                 if GetClientRect(window, &mut area).is_ok() {
-                    FillRect(HDC(wparam.0 as *mut _), &area, appearance::brush(false));
                     let dpi = GetDpiForWindow(window).max(96) as i32;
                     let dc = HDC(wparam.0 as *mut _);
                     let palette = appearance::current();
+                    let footer = (area.bottom - 30 * dpi / 96).max(0);
+                    FillRect(
+                        dc,
+                        &RECT {
+                            bottom: footer,
+                            ..area
+                        },
+                        appearance::surround_brush(),
+                    );
+                    FillRect(
+                        dc,
+                        &RECT {
+                            top: footer,
+                            ..area
+                        },
+                        appearance::brush(false),
+                    );
                     caption::paint(window, dc);
                     for (index, frame) in FRAMES.get().into_iter().enumerate() {
                         if frame.right <= frame.left {
                             continue;
                         }
-                        chrome_paint::frame(dc, frame, dpi, palette.chrome, palette.border);
-                        if matches!(index, 1 | 2) {
+                        let pane = matches!(index, 1 | 2);
+                        let edge = if pane {
+                            palette.border
+                        } else {
+                            palette.quiet_border()
+                        };
+                        chrome_paint::frame(dc, frame, dpi, palette.chrome, edge);
+                        if pane {
                             let y = frame.top + 37 * dpi / 96;
                             appearance::fill(
                                 dc,
@@ -1727,7 +1793,7 @@ unsafe extern "system" fn main_proc(
                                     top: y,
                                     bottom: y + 1,
                                 },
-                                palette.border,
+                                palette.quiet_border(),
                             );
                         }
                     }
@@ -1742,6 +1808,15 @@ unsafe extern "system" fn main_proc(
             }
             WM_CTLCOLORBTN => return appearance::button_background(),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                // Keep status messages (including failed saves) at full contrast.
+                let child = HWND(lparam.0 as *mut _);
+                if message == WM_CTLCOLORSTATIC && secondary_label(child) {
+                    return appearance::control_ink(
+                        HDC(wparam.0 as *mut _),
+                        false,
+                        appearance::current().secondary(),
+                    );
+                }
                 return appearance::control_color(
                     HDC(wparam.0 as *mut _),
                     message != WM_CTLCOLORSTATIC,
@@ -1749,6 +1824,11 @@ unsafe extern "system" fn main_proc(
             }
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
                 motion::stop();
+                if message == WM_SETTINGCHANGE
+                    && let Some(ed) = APP.with_borrow(|s| s.as_ref().map(|a| a.window.editor))
+                {
+                    editor::update_caret_width(ed);
+                }
                 app::system_appearance_changed();
                 motion::warm();
                 return DefWindowProcW(window, message, wparam, lparam);
@@ -1798,6 +1878,7 @@ unsafe extern "system" fn main_proc(
                 if let Some(windows) = APP.with_borrow(|slot| slot.as_ref().map(|app| app.window)) {
                     apply_chrome_fonts(windows);
                     editor::update_gutter(windows.editor, true);
+                    editor::update_caret_width(windows.editor);
                 }
                 // Coverage masks and icon bitmaps are rasterized for one
                 // physical scale; drop them so the new monitor rebuilds its
@@ -1838,6 +1919,7 @@ unsafe extern "system" fn main_proc(
             WM_NOTIFY if lparam.0 != 0 => {
                 let notification = lparam.0 as *mut NMHDR;
                 if (*notification).code == editor::SCN_UPDATEUI {
+                    app::style_source();
                     app::editor_scrolled();
                     footer::cursor();
                     find_bar::paint_source();
@@ -2248,7 +2330,8 @@ unsafe extern "system" fn splitter_proc(
                 let mut area = RECT::default();
                 if GetClientRect(window, &mut area).is_ok() {
                     let palette = appearance::current();
-                    chrome_paint::buffered(dc, &area, palette.chrome, |dc| {
+                    let base = palette.surround();
+                    chrome_paint::buffered(dc, &area, base, |dc| {
                         let step = if GetCapture() == window {
                             FADE_STEPS
                         } else {
@@ -2265,9 +2348,7 @@ unsafe extern "system" fn splitter_proc(
                                 top: inset,
                                 bottom: area.bottom - inset,
                             };
-                            let ink = palette
-                                .chrome
-                                .mix(palette.accent, (step * 100 / FADE_STEPS) as u16);
+                            let ink = base.mix(palette.accent, (step * 100 / FADE_STEPS) as u16);
                             chrome_paint::rounded(dc, &line, 1.5, dpi, ink, None);
                         }
                     });
@@ -2435,8 +2516,17 @@ unsafe extern "system" fn preview_proc(
                 app::wheel((wparam.0 >> 16) as i16);
             }
             WM_LBUTTONDOWN => {
-                let _ = SetFocus(Some(window));
                 let (x, y) = preview_point(window, lparam);
+                if GetKeyState(0x12) < 0 && GetKeyState(0x11) >= 0 {
+                    APP.with_borrow_mut(|s| {
+                        if let Some(a) = s.as_mut() {
+                            a.source_click = Some((a.revision, x, y));
+                        }
+                    });
+                    SetCapture(window);
+                    return LRESULT(0);
+                }
+                let _ = SetFocus(Some(window));
                 if app::preview_begin_selection(x, y) {
                     SetCapture(window);
                 }
@@ -2472,7 +2562,7 @@ unsafe extern "system" fn preview_proc(
                 let mut point = screen;
                 if ScreenToClient(window, &mut point).as_bool() {
                     let dpi = GetDpiForWindow(window).max(96) as f32;
-                    app::preview_picture_menu(
+                    app::preview_context_menu(
                         point.x as f32 * 96.0 / dpi,
                         point.y as f32 * 96.0 / dpi,
                         screen,
@@ -2501,6 +2591,21 @@ unsafe extern "system" fn preview_proc(
             }
             WM_LBUTTONUP => {
                 let (x, y) = preview_point(window, lparam);
+                if let Some((revision, down_x, down_y)) =
+                    APP.with_borrow_mut(|s| s.as_mut()?.source_click.take())
+                {
+                    if GetCapture() == window {
+                        let _ = ReleaseCapture();
+                    }
+                    if (x - down_x).abs() <= 4.
+                        && (y - down_y).abs() <= 4.
+                        && let Some((current, span)) = app::jump::hit(down_x, down_y)
+                        && current == revision
+                    {
+                        app::jump::edit_at(revision, span);
+                    }
+                    return LRESULT(0);
+                }
                 let selected = app::preview_end_selection(x, y);
                 if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window {
                     let _ = ReleaseCapture();

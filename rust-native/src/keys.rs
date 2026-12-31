@@ -7,10 +7,10 @@ pub type Bindings = BTreeMap<usize, u16>;
 const CTRL: u16 = 256;
 const SHIFT: u16 = 512;
 const BOTH: u16 = CTRL | SHIFT;
-const ACTIONS: &[(usize, &str, u16)] = &[
+pub(crate) const ACTIONS: &[(usize, &str, u16)] = &[
     (NEW, "新建", CTRL | 78),
     (NEW_WINDOW, "新窗口", BOTH | 78),
-    (QUICK, "快速打开", CTRL | 80),
+    (QUICK, "快速跳转", CTRL | 80),
     (DUP, "复制当前行", CTRL | 68),
     (DELETE_LINE, "删除当前行", BOTH | 68),
     (STATS, "文档统计", 0),

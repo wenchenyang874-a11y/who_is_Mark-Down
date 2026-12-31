@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,6 +42,7 @@ thread_local! {
     pub static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+pub(crate) mod jump;
 #[path = "picture_scroll.rs"]
 mod picture_scroll;
 pub use picture_scroll::SCROLL_TIMER;
@@ -56,6 +58,8 @@ pub struct App {
     pub worker: Worker,
     pub renderer: Option<Preview>,
     pub layout: Arc<Layout>,
+    editor_headings: Vec<wimd_markdown::Heading>,
+    history: jump::History,
     pub preview_start: usize,
     pub preview_offset: f32,
     preview_extents: HashMap<usize, f32>,
@@ -98,6 +102,7 @@ pub struct App {
     pub preview_selection: Option<Selection>,
     pub preview_keyboard: Option<usize>,
     preview_drag: Option<(Position, f32, f32)>,
+    pub source_click: Option<(u64, f32, f32)>,
     image_epoch: u64,
     options_origin: Settings,
     options_touched: bool,
@@ -110,6 +115,7 @@ pub struct App {
     recovered_draft: bool,
     restart_source: Option<(PathBuf, std::fs::File)>,
     source_cache: Option<Arc<String>>,
+    source_styles: Option<Rc<crate::source_style::Viewport>>,
     draft_active: bool,
     draft_jobs: usize,
     draft_timer: bool,
@@ -140,6 +146,7 @@ pub enum Intent {
     New,
     Open(PathBuf, Option<PathBuf>),
     Link(PathBuf, String),
+    History(jump::Direction),
     Reload(PathBuf),
     Close,
 }
@@ -151,6 +158,7 @@ struct OpenRequest {
     boundary: Option<PathBuf>,
     restore_view: Option<editor::View>,
     fragment: Option<String>,
+    travel: Option<jump::Direction>,
 }
 struct SaveRequest {
     operation: u64,
@@ -160,6 +168,16 @@ struct SaveRequest {
 }
 
 impl App {
+    pub(crate) fn chapters(&self) -> Option<&[wimd_markdown::Heading]> {
+        if self.parsed_revision == Some(self.revision) {
+            Some(self.layout.headings())
+        } else {
+            self.source_styles
+                .as_ref()
+                .map(|_| self.editor_headings.as_slice())
+        }
+    }
+
     pub fn new(window: Window, diagnostics: Diagnostics, root: Option<PathBuf>) -> Self {
         let appearance_ready = root.is_none();
         let worker = Worker::new(window.host, diagnostics.log.clone());
@@ -174,6 +192,8 @@ impl App {
             worker,
             renderer: None,
             layout: Arc::default(),
+            editor_headings: Vec::new(),
+            history: jump::History::default(),
             preview_start: 0,
             preview_offset: 0.0,
             preview_extents: HashMap::new(),
@@ -216,6 +236,7 @@ impl App {
             preview_selection: None,
             preview_keyboard: None,
             preview_drag: None,
+            source_click: None,
             image_epoch: 0,
             options_origin: Settings::default(),
             options_touched: false,
@@ -228,6 +249,7 @@ impl App {
             recovered_draft: false,
             restart_source: None,
             source_cache: None,
+            source_styles: None,
             draft_active: false,
             draft_jobs: 0,
             draft_timer: false,
@@ -925,21 +947,29 @@ fn perform(intent: Intent) {
     match intent {
         Intent::New => {
             cancel_open();
+            jump::leave_document(None, None, None);
             apply_text("", None, None, None);
             status("已新建文档。");
         }
         Intent::Open(path, boundary) => open(path, boundary),
-        Intent::Link(path, fragment) => load(path, None, false, Some(fragment)),
-        Intent::Reload(path) => load(path, None, true, None),
+        Intent::Link(path, fragment) => load(path, None, false, Some(fragment), None),
+        Intent::History(direction) => jump::open_target(direction),
+        Intent::Reload(path) => load(path, None, true, None, None),
         Intent::Close => close(),
     }
 }
 
 pub fn open(path: PathBuf, boundary: Option<PathBuf>) {
-    load(path, boundary, false, None);
+    load(path, boundary, false, None, None);
 }
 
-fn load(path: PathBuf, boundary: Option<PathBuf>, restore: bool, fragment: Option<String>) {
+fn load(
+    path: PathBuf,
+    boundary: Option<PathBuf>,
+    restore: bool,
+    fragment: Option<String>,
+    travel: Option<jump::Direction>,
+) {
     let saved_view = if restore {
         APP.with_borrow(|slot| slot.as_ref().map(|app| app.window.editor))
             .map(editor::view)
@@ -956,6 +986,7 @@ fn load(path: PathBuf, boundary: Option<PathBuf>, restore: bool, fragment: Optio
             boundary,
             restore_view: saved_view,
             fragment,
+            travel,
         };
         app.latest_open = Some(operation);
         app.diagnostics
@@ -1094,6 +1125,7 @@ fn apply_text(
         app.setting_text = true;
         app.suppress_scroll = true;
         app.source_cache = None;
+        app.source_styles = None;
         app.revision += 1;
         app.saved = saved;
         app.caret_line = None;
@@ -1110,6 +1142,8 @@ fn apply_text(
         app.recovered_draft = false;
         app.saving_old_revision = None;
         app.layout = Arc::default();
+        app.editor_headings.clear();
+        app.history.pending = None;
         app.preview_start = 0;
         app.preview_offset = 0.0;
         app.preview_extents.clear();
@@ -1135,7 +1169,7 @@ fn apply_text(
     sidebar::reset_document();
     editor::set_text(editor, text);
     if let Some(view) = restore_view {
-        editor::restore_view(editor, text, view);
+        editor::restore_view(editor, text, view, true);
     }
     let editor_line = editor::first_source_line(editor);
     let caret_line = editor::call(
@@ -1177,6 +1211,8 @@ pub fn edited() {
             return None;
         }
         app.source_cache = None;
+        app.source_styles = None;
+        app.history.pending = None;
         app.revision += 1;
         app.schedule_draft();
         Some(app.window.host)
@@ -1221,29 +1257,49 @@ pub fn source_snapshot(editor: HWND) -> Arc<String> {
     text
 }
 
+pub fn style_source() {
+    // Scintilla can send notifications during styling. Never retain the APP
+    // borrow across a control message, including queries for wrapped lines.
+    let Some((editor, styles)) = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        if !app.show_editor || app.setting_text || app.closing {
+            return None;
+        }
+        Some((app.window.editor, app.source_styles.clone()?))
+    }) else {
+        return;
+    };
+    styles.update(editor);
+}
+
 pub fn submit_preview() {
     let requested = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
-        if (!app.show_preview
-            && app.settings.sidebar != SidebarMode::Outline
-            && app.pending_fragment.is_none()
-            && !app.pending_reader)
-            || app.closing
+        let need_layout = app.show_preview
+            || app.settings.sidebar == SidebarMode::Outline
+            || app.pending_fragment.is_some()
+            || app.pending_reader;
+        if app.closing
             || app.parsed_revision == Some(app.revision)
+            || (!need_layout && app.source_styles.is_some())
         {
             return None;
         }
-        Some((app.window.editor, app.revision))
+        Some((app.window.editor, app.revision, need_layout))
     });
-    if let Some((editor, revision)) = requested {
+    if let Some((editor, revision, need_layout)) = requested {
         let text = source_snapshot(editor);
         APP.with_borrow(|slot| {
             if let Some(app) = slot.as_ref() {
                 app.diagnostics.log.event(
-                    "preview_requested",
+                    if need_layout {
+                        "preview_requested"
+                    } else {
+                        "source_style_requested"
+                    },
                     json!({"revision": revision, "bytes": text.len()}),
                 );
-                app.worker.submit(revision, text);
+                app.worker.submit(revision, text, need_layout);
             }
         });
     }
@@ -1359,6 +1415,8 @@ pub fn receive_work() {
             Response::Parsed {
                 revision,
                 layout,
+                editor_headings,
+                styles,
                 elapsed_ms,
             } => {
                 let result = APP.with_borrow_mut(|slot| {
@@ -1367,6 +1425,12 @@ pub fn receive_work() {
                         app.diagnostics.log.event("preview_superseded", json!({"revision": revision}));
                         return None;
                     }
+                    app.source_styles = Some(Rc::new(crate::source_style::Viewport::new(styles)));
+                    app.editor_headings = editor_headings;
+                    let Some(layout) = layout else {
+                        app.diagnostics.log.event("source_styled", json!({"revision":revision,"parse_ms":elapsed_ms}));
+                        return None;
+                    };
                     let anchor = app.layout.blocks().get(app.preview_start).map_or(app.editor_line, |block| block.source.start_line);
                     app.preview_start = layout.row_at_line(anchor);
                     app.preview_offset = 0.0;
@@ -1383,8 +1447,11 @@ pub fn receive_work() {
                     app.preview_drag = None;
                     app.layout = Arc::new(layout);
                     app.update_preview_rows();
+                    jump::apply_pending(app);
                     Some((app.show_preview, app.pending_fragment.take().map(|fragment| app.layout.line_for_fragment(&fragment))))
                 });
+                style_source();
+                crate::quick_open::parsed();
                 let Some((redraw, fragment)) = result else {
                     continue;
                 };
@@ -1432,10 +1499,20 @@ pub fn receive_work() {
                         request.revision == app.revision,
                         request.restore_view,
                         request.fragment,
+                        request.boundary,
+                        request.travel,
                     ))
                 });
                 match (current, loaded) {
-                    (Some((true, restore_view, fragment)), Ok(value)) => {
+                    (Some((true, restore_view, fragment, boundary, travel)), Ok(value)) => {
+                        // Do not consume history until the existing stale-open,
+                        // cancellation and unsaved-edit checks have all passed.
+                        let destination = if restore_view.is_none() {
+                            jump::leave_document(Some(&value.version.path), boundary, travel)
+                        } else {
+                            None
+                        };
+                        let restore_view = destination.as_ref().map(|p| p.view).or(restore_view);
                         // Only successful opens adopt the preference. F5 and automatic
                         // reloads carry an editor view and must not reset a manual switch.
                         if restore_view.is_none()
@@ -1473,13 +1550,16 @@ pub fn receive_work() {
                             Some(editor::View::reading(line, caret))
                         });
                         apply_text(&value.text, Some(value.version), restore_view, fragment);
+                        if let Some(place) = destination {
+                            jump::loaded(place);
+                        }
                         status("文档已打开。");
                     }
-                    (Some((true, _, _)), Err(error)) => {
+                    (Some((true, ..)), Err(error)) => {
                         sidebar::restore_recent_selection();
                         report("打开失败", operation, &error)
                     }
-                    (Some((false, _, _)), _) => status("打开期间文档已有新的编辑，保留当前内容。"),
+                    (Some((false, ..)), _) => status("打开期间文档已有新的编辑，保留当前内容。"),
                     (None, _) => (),
                 }
             }
@@ -1841,12 +1921,11 @@ pub fn receive_work() {
 fn set_view_after_restore(host: HWND) {
     layout(host);
     publish_outline();
+    submit_preview();
     if APP.with_borrow(|slot| {
         slot.as_ref()
-            .is_some_and(|app| app.show_preview || app.settings.sidebar == SidebarMode::Outline)
+            .is_some_and(|app| !app.show_preview && app.settings.sidebar != SidebarMode::Outline)
     }) {
-        submit_preview();
-    } else {
         APP.with_borrow(|slot| {
             if let Some(app) = slot.as_ref() {
                 app.diagnostics
@@ -1887,6 +1966,8 @@ fn saved(operation: u64, result: Result<FileVersion, Failure>) {
             }
         }
         let old_style = app.effective_number_style();
+        app.history
+            .saved_as(app.saved.as_ref().map(|s| &s.path), &version.path);
         app.saved = Some(version);
         if old_style != app.effective_number_style() {
             app.preview_fits = false;
@@ -2387,7 +2468,16 @@ pub fn reveal_match(row: usize) {
 }
 
 fn navigate_to_heading(revision: u64, line: usize, stage: &'static str) {
+    let record = stage != "preview_document_link"
+        && APP.with_borrow(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.revision == revision && a.parsed_revision == Some(revision))
+        });
+    let previous = if record { jump::begin() } else { None };
     navigate_to_row(revision, line, stage, None);
+    if record {
+        jump::finish(previous);
+    }
 }
 fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<usize>) {
     let target = APP.with_borrow_mut(|slot| {
@@ -2397,21 +2487,29 @@ fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<
         }
         app.suppress_scroll = true;
         let previously_folded = app.folded.len();
-        app.layout.reveal(line, &mut app.folded);
-        app.picture_scroll.motion=None;
-        app.preview_start = row.unwrap_or_else(||app.layout.row_at_line(line));
+        let move_caret = row.is_none();
+        app.picture_scroll.motion = None;
+        app.preview_start = row.unwrap_or_else(|| app.layout.row_at_line(line));
         app.preview_offset = 0.0;
-        app.layout.reveal_details(app.preview_start, &mut app.details);
-        app.update_preview_rows();
+        // For visible targets, keep measured row heights and the picture
+        // scroll index. Rebuild only if a hidden ancestor must be opened.
+        if app.visible_rows.binary_search(&app.preview_start).is_err() {
+            app.layout.reveal(line, &mut app.folded);
+            app.layout.reveal_details(app.preview_start, &mut app.details);
+            app.update_preview_rows();
+        } else {
+            app.preview_frame = Frame::default();
+            app.preview_keyboard = None;
+        }
         app.diagnostics.log.event(
             stage,
             json!({"revision": revision, "line": line, "row": app.preview_start, "revealed": previously_folded - app.folded.len()}),
         );
         let overlay = app.sidebar_overlay;
         app.sidebar_overlay = false;
-        Some((app.window, overlay, app.preview_start))
+        Some((app.window, overlay, app.preview_start, move_caret))
     });
-    let Some((window, overlay, row)) = target else {
+    let Some((window, overlay, row, heading)) = target else {
         status("当前文档的目录正在更新，请稍候。");
         return;
     };
@@ -2423,22 +2521,32 @@ fn navigate_to_row(revision: u64, line: usize, stage: &'static str, row: Option<
             }
         });
     }
+    if heading
+        && let Ok(pos) = usize::try_from(editor::call(
+            window.editor,
+            editor::SCI_POSITIONFROMLINE,
+            line,
+            0,
+        ))
+    {
+        editor::select(
+            window.editor,
+            editing::Selection {
+                anchor: pos,
+                caret: pos,
+            },
+        );
+    }
     editor::scroll_to_source(window.editor, line);
-    let actual = editor::first_source_line(window.editor);
-    APP.with_borrow_mut(|slot| {
-        if let Some(app) = slot.as_mut() {
-            app.editor_line = actual;
-            app.suppress_scroll = false;
-        }
-    });
-    let chapter = stage == "outline_navigate";
+    jump::sync_view(window.editor);
+    let chapter = matches!(stage, "outline_navigate" | "quick_heading");
     let old = chapter.then(sidebar::chapter_marker).flatten();
     sidebar::follow(line);
     if overlay {
         focus_current();
     }
     if chapter {
-        crate::motion::navigate(window, revision, line, row, old);
+        crate::motion::navigate(window, revision, line, row, old, stage == "quick_heading");
     }
     invalidate_preview();
     queue_images();
@@ -2545,27 +2653,39 @@ pub fn preview_click(x: f32, y: f32) {
     apply_preview_action(preview_target(x, y));
 }
 
-pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
+pub fn preview_context_menu(x: f32, y: f32, screen: POINT) {
+    let source = jump::hit(x, y);
     let hit = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
         (app.parsed_revision == Some(app.revision)).then_some(())?;
         Some((
             app.window.host,
             app.revision,
-            app.preview_frame.picture_at(x, y)?.clone(),
+            app.preview_frame.picture_at(x, y).cloned(),
         ))
     });
     let Some((owner, revision, hit)) = hit else {
         return;
     };
+    if hit.is_none() && source.is_none() {
+        return;
+    }
     let command = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("查看图片"));
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("复制图片"));
-        if hit.link.is_some() {
-            let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开链接"));
+        if let Some(hit) = &hit {
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("查看图片"));
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("复制图片"));
+            if hit.link.is_some() {
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开链接"));
+            }
+            viewer::append_save_items(menu);
         }
-        viewer::append_save_items(menu);
+        if source.is_some() {
+            if hit.is_some() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("在源文中编辑\tAlt+单击"));
+        }
         crate::command_menu::context(menu, owner, screen)
     };
     if !APP.with_borrow(|slot| {
@@ -2574,6 +2694,13 @@ pub fn preview_picture_menu(x: f32, y: f32, screen: POINT) {
     }) {
         return;
     }
+    if command == 4 {
+        if let Some((revision, span)) = source {
+            jump::edit_at(revision, span);
+        }
+        return;
+    }
+    let Some(hit) = hit else { return };
     match command {
         801..=803 => APP.with_borrow_mut(|s| {
             let Some(a) = s.as_mut() else { return };
@@ -2893,6 +3020,7 @@ pub fn preview_end_selection(x: f32, y: f32) -> bool {
 pub fn clear_preview_capture() {
     APP.with_borrow_mut(|slot| {
         if let Some(app) = slot.as_mut() {
+            app.source_click = None;
             app.preview_drag = None;
             app.code_drag = None;
         }
@@ -3050,7 +3178,18 @@ fn follow_preview_link(destination: &str) {
             .map_or_else(|| "#".to_owned(), |value| format!("#{value}"));
         Some((path, fragment))
     }) {
-        request(Intent::Link(path, fragment));
+        let same = APP.with_borrow(|s| {
+            s.as_ref()
+                .and_then(|a| a.saved.as_ref())
+                .is_some_and(|file| crate::navigation::same_recent(&file.path, &path))
+        });
+        if same {
+            // A relative link to this file should preserve unsaved edits and
+            // join the same history as a bare fragment. The fragment starts with '#'.
+            follow_preview_link(&fragment);
+        } else {
+            request(Intent::Link(path, fragment));
+        }
         return;
     }
     let Some(uri) = preview_actions::external_uri(destination) else {

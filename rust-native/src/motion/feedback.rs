@@ -1,5 +1,11 @@
 //! Derive overlay geometry from the current editor and the last painted preview.
 use super::*;
+use std::ops::Range;
+
+// Jump feedback needs to survive the user's gaze moving between panes.
+// Keep the short outline, task and chapter-marker animations independent.
+const JUMP_HOLD: f32 = 1.10;
+const JUMP_END: f32 = 1.80;
 
 fn scaled(host: HWND, control: HWND, b: D2D_RECT_F) -> Option<RECT> {
     let p = rect(host, control)?;
@@ -14,29 +20,79 @@ fn scaled(host: HWND, control: HWND, b: D2D_RECT_F) -> Option<RECT> {
     };
     (r.right > r.left && r.bottom > r.top).then_some(r)
 }
-fn source(host: HWND, ed: HWND, pos: usize, marker: bool) -> Option<RECT> {
+fn task_marker(host: HWND, ed: HWND, pos: usize) -> Option<RECT> {
     let p = rect(host, ed)?;
-    let line = editor::call(ed, 2166, pos, 0) as usize; // SCI_LINEFROMPOSITION
-    let height = editor::call(ed, 2279, line, 0) as i32; // SCI_TEXTHEIGHT
-    let top = p.top + editor::call(ed, 2165, 0, pos as isize) as i32; // SCI_POINTYFROMPOSITION
-    let x = p.left + editor::call(ed, 2164, 0, pos as isize) as i32; // SCI_POINTXFROMPOSITION
+    let line = editor::call(ed, editor::SCI_LINEFROMPOSITION, pos, 0) as usize;
+    let height = editor::call(ed, editor::SCI_TEXTHEIGHT, line, 0) as i32;
+    let top = p.top + editor::call(ed, editor::SCI_POINTYFROMPOSITION, 0, pos as isize) as i32;
+    let x = p.left + editor::call(ed, editor::SCI_POINTXFROMPOSITION, 0, pos as isize) as i32;
     if height <= 0 || top < p.top || top + height > p.bottom || x < p.left || x >= p.right {
         return None;
     }
-    let half = if marker { height / 2 } else { 0 };
-    let right = if marker {
-        x + height
-    } else {
-        let end = editor::call(ed, 2136, line, 0); // SCI_GETLINEENDPOSITION
-        let last = editor::call(ed, 2164, 0, end) as i32 + p.left;
-        if last > x { last } else { p.right }
-    };
     Some(RECT {
-        left: (x - half).max(p.left),
-        right: right.min(p.right),
+        left: (x - height / 2).max(p.left),
+        right: (x + height).min(p.right),
         top,
         bottom: top + height,
     })
+}
+
+// Point hits and formulas share one geometry path. Scintilla reports the
+// actual display coordinates, including soft wraps, blank lines and tabs.
+fn source_areas(w: Window, span: Range<usize>) -> [Option<RECT>; 3] {
+    let ed = w.editor;
+    let Some(mut p) = rect(w.host, ed) else {
+        return [None; 3];
+    };
+    let x = |pos: usize| {
+        p.left + editor::call(ed, editor::SCI_POINTXFROMPOSITION, 0, pos as isize) as i32
+    };
+    let point = |pos: usize| POINT {
+        x: x(pos),
+        y: p.top + editor::call(ed, editor::SCI_POINTYFROMPOSITION, 0, pos as isize) as i32,
+    };
+    let first = point(span.start);
+    let mut end = point(span.end);
+    let height = editor::call(ed, editor::SCI_TEXTHEIGHT, 0, 0) as i32;
+    if span.is_empty() {
+        end.x = p.right; // Blank lines still need a visible destination.
+    } else if first.y != end.y {
+        let first_line = editor::call(ed, editor::SCI_LINEFROMPOSITION, span.start, 0) as usize;
+        let last_line = editor::call(ed, editor::SCI_LINEFROMPOSITION, span.end, 0) as usize;
+        let origin = editor::call(ed, editor::SCI_POSITIONFROMLINE, first_line, 0) as usize;
+        p.left = x(origin).max(p.left);
+        // Preserve the single full-width band for fenced display math only.
+        // A single logical line, however long, ends at its final glyph.
+        if first_line != last_line
+            && first.x == p.left
+            && span.end == editor::line_end(ed, last_line)
+        {
+            end.x = p.right;
+        }
+    }
+    highlight_rows(p, first, end, height)
+}
+
+fn highlight_rows(p: RECT, first: POINT, end: POINT, height: i32) -> [Option<RECT>; 3] {
+    let clip = |left: i32, top: i32, right: i32, bottom: i32| {
+        let area = RECT {
+            left: left.max(p.left),
+            right: right.min(p.right),
+            top: top.max(p.top),
+            bottom: bottom.min(p.bottom),
+        };
+        (area.left < area.right && area.top < area.bottom).then_some(area)
+    };
+    if first.y == end.y || (first.x == p.left && end.x == p.right) {
+        return [clip(first.x, first.y, end.x, end.y + height), None, None];
+    }
+    // The end x belongs to the last display row, even when it is left of
+    // the caret. No overlap or per-row allocations for long paragraphs.
+    [
+        clip(first.x, first.y, p.right, first.y + height),
+        clip(p.left, first.y + height, p.right, end.y),
+        clip(p.left, end.y, end.x, end.y + height),
+    ]
 }
 
 impl Scene<'_> {
@@ -52,6 +108,7 @@ struct Heading {
     line: usize,
     row: usize,
     old: Option<RECT>,
+    quick: bool,
 }
 
 thread_local! {
@@ -62,7 +119,22 @@ pub(super) fn cancel() {
     HEADING.set(None);
 }
 
-pub fn navigate(w: Window, revision: u64, line: usize, row: usize, old: Option<RECT>) {
+pub fn source_jump(w: Window, span: Range<usize>) {
+    if !active(w.host) {
+        return;
+    }
+    let areas = source_areas(w, span);
+    if areas.iter().any(Option::is_some) {
+        play(w.host, "source_jump", |s| {
+            for area in areas.into_iter().flatten() {
+                s.highlight(area, JUMP_HOLD, JUMP_END)?;
+            }
+            s.show(JUMP_END)
+        });
+    }
+}
+
+pub fn navigate(w: Window, revision: u64, line: usize, row: usize, old: Option<RECT>, quick: bool) {
     if !active(w.host) {
         return;
     }
@@ -71,6 +143,7 @@ pub fn navigate(w: Window, revision: u64, line: usize, row: usize, old: Option<R
         line,
         row,
         old,
+        quick,
     }));
     if !unsafe { IsWindowVisible(w.preview) }.as_bool() {
         after_preview()
@@ -85,6 +158,7 @@ pub fn after_preview() {
         line,
         row,
         old,
+        quick,
     }) = HEADING.take()
     else {
         return;
@@ -96,19 +170,24 @@ pub fn after_preview() {
     }) else {
         return;
     };
-    let start = editor::call(w.editor, 2167, line, 0);
-    let src = if start >= 0 {
-        source(w.host, w.editor, start as usize, false)
+    let start = editor::call(w.editor, editor::SCI_POSITIONFROMLINE, line, 0);
+    let src = if let Ok(start) = usize::try_from(start) {
+        source_areas(w, start..editor::line_end(w.editor, line))
     } else {
-        None
+        [None; 3]
     };
     let dest = bounds.and_then(|b| scaled(w.host, w.preview, b));
-    if src.is_none() && dest.is_none() {
+    if src.iter().all(Option::is_none) && dest.is_none() {
         return;
     }
     play(w.host, "heading", |s| {
-        for rect in [src, dest].into_iter().flatten() {
-            s.highlight(rect, 0.12, 0.59)?;
+        let (hold, end) = if quick {
+            (JUMP_HOLD, JUMP_END)
+        } else {
+            (0.12, 0.59)
+        };
+        for rect in src.into_iter().chain([dest]).flatten() {
+            s.highlight(rect, hold, end)?;
         }
         if let Some((a, b)) = old
             .zip(crate::sidebar::chapter_marker())
@@ -134,7 +213,7 @@ pub fn after_preview() {
             }
             fade(&s.graphics.device, &marker, 1., 0.15, 0.2)?;
         }
-        s.show(0.59)
+        s.show(end)
     })
 }
 
@@ -194,7 +273,7 @@ pub fn task(w: Window, offset: usize, hit: D2D_RECT_F, checked: bool) {
     let Some(p) = scaled(w.host, w.preview, hit) else {
         return;
     };
-    let target = source(w.host, w.editor, offset, true);
+    let target = task_marker(w.host, w.editor, offset);
     play(w.host, "task", |s| unsafe {
         let d = &s.graphics.device;
         s.highlight(p, 0.045, 0.26)?;
@@ -317,4 +396,63 @@ pub fn picture(
         fade(d, &scene.root, 1., 0.21, duration)?;
         scene.show(duration)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_short_continuation_can_end_left_of_the_clicked_character() {
+        let bounds = area(46, 0, 385, 515);
+        let first = POINT { x: 190, y: 60 };
+        let end = POINT { x: 95, y: 80 };
+        assert_eq!(
+            highlight_rows(bounds, first, end, 20),
+            [
+                Some(area(190, 60, 385, 80)),
+                None,
+                Some(area(46, 80, 95, 100))
+            ]
+        );
+        assert_eq!(
+            highlight_rows(bounds, POINT { x: 62, y: 80 }, end, 20),
+            [Some(area(62, 80, 95, 100)), None, None]
+        );
+    }
+
+    #[test]
+    fn long_ranges_exclude_the_gutter_and_clip_at_the_viewport() {
+        let bounds = area(46, 20, 385, 155);
+        let first = POINT { x: 109, y: 40 };
+        assert_eq!(
+            highlight_rows(bounds, first, POINT { x: 88, y: 120 }, 20),
+            [
+                Some(area(109, 40, 385, 60)),
+                Some(area(46, 60, 385, 120)),
+                Some(area(46, 120, 88, 140))
+            ]
+        );
+        assert_eq!(
+            highlight_rows(bounds, first, POINT { x: 88, y: 40000 }, 20),
+            [
+                Some(area(109, 40, 385, 60)),
+                Some(area(46, 60, 385, 155)),
+                None
+            ]
+        );
+        assert_eq!(
+            highlight_rows(bounds, POINT { x: 46, y: 0 }, POINT { x: 385, y: 180 }, 20),
+            [Some(bounds), None, None]
+        );
+    }
 }

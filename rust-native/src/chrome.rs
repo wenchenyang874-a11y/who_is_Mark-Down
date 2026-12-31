@@ -93,7 +93,7 @@ pub fn footer_line(dc: HDC, area: RECT, footer_height: i32, inset: i32) {
         top: area.bottom - footer_height,
         bottom: area.bottom - footer_height + 1,
     };
-    appearance::fill(dc, &edge, appearance::current().border);
+    appearance::fill(dc, &edge, appearance::current().quiet_border());
 }
 
 pub fn style_tips(tips: HWND, owner: HWND, area: &crate::Geometry) {
